@@ -18,6 +18,11 @@ dependencies = [
 dev = [
     "pytest>=8.0",
 ]
+vision = [
+    "pillow>=10.0",
+    "opencv-python-headless>=4.8",
+    "imageio>=2.31",
+]
 
 [project.scripts]
 glint = "glint.serve:cli_main"
