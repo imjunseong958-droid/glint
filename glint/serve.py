@@ -77,7 +77,7 @@ def merge_patch(target: Any, patch: Any) -> Any:
 
 
 class GlintPosteriorAdapter:
-    """Posterior v2 render model adapter running GLINT 0001 on CPU or CUDA."""
+    """Posterior v2 render model adapter running GLINT 0002 on CPU or CUDA."""
 
     NAME = "glint"
 
@@ -127,6 +127,11 @@ class GlintPosteriorAdapter:
                 "device": str(self.device),
                 "checkpoint_loaded": self.checkpoint_loaded,
                 "linear_hdr_tangent": self.cfg.linear_hdr_tangent,
+                "strang_fix_ewa": self.cfg.strang_fix_ewa,
+                "fisher_exposure_norm": self.cfg.fisher_exposure_norm,
+                "dual_woodbury_proj": self.cfg.dual_woodbury_proj,
+                "frozen_tangent_bridge": self.cfg.frozen_tangent_bridge,
+                "gn_retract_steps": self.cfg.gn_retract_steps,
             },
         }
 
@@ -285,6 +290,7 @@ class GlintPosteriorAdapter:
             prev_mem = None
 
         paired_refs = self._resolve_paired_refs(stream_c, slab_reader)
+        retract_obs = footage_t if (footage_t is not None and not (mode == "harmonize" and harmonize_obs)) else None
         out_rgb_t, next_mem = self.matcher.sample_ode(
             l_init_t,
             cond_phys,
@@ -295,6 +301,7 @@ class GlintPosteriorAdapter:
             entity_id=entity_t,
             paired_refs=paired_refs,
             steps=nfe,
+            y_obs_linear=retract_obs,
         )
 
         if continuity not in ("drag_preview", "edit_delta"):
@@ -380,7 +387,7 @@ class _Session:
 
 
 class PosteriorService:
-    """Standalone Posterior v2 service hosting GLINT 0001."""
+    """Standalone Posterior v2 service hosting GLINT 0002."""
 
     def __init__(self, data_dir: str | Path, adapter: GlintPosteriorAdapter) -> None:
         self.root = Path(data_dir)

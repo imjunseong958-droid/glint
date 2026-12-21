@@ -1,14 +1,19 @@
-"""GLINT 0001 3-Stage Curriculum Trainer (Stage 1 Single-Frame, Stage 2 Causal Rollout, Stage 3 ReFlow).
+"""GLINT 0002 3-Stage Curriculum Trainer (Stage 1 Single-Frame, Stage 2 Causal Rollout, Stage 3 ReFlow).
 
 Includes:
-- Exponential Moving Average (EMA) weights,
-- Fixed validation evaluation (`PSNR` on sub-Nyquist + unobserved pixels, `E_obs == 0` audit),
-- Automatic `.kmdl` v2 capsule export for the best validation checkpoint.
+- Kaggle GPU (`T4 x2`) runtime thread pinning & cuDNN/TF32 tuning (`configure_kaggle_runtime`),
+- Batched Stage 1/3 GPU training + Cosine Annealing LR + Exponential Moving Average (EMA),
+- Fixed validation evaluation (`log-MSE` on sub-Nyquist + unobserved pixels, `E_obs == 0` audit,
+  and post-ODE Gauss-Newton linear-HDR drift),
+- Automatic `.kmdl` v2 capsule export (`f16` or `f32`) for the trained EMA checkpoint.
 """
 
 from __future__ import annotations
 
 import copy
+import math
+import os
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -16,12 +21,32 @@ from typing import Any
 import torch
 
 from glint.baseline import compute_metric_nyquist_base
-from glint.data import Kpb2SequenceDataset, make_synthetic_sequence
+from glint.data import Kpb2SequenceDataset, collate_frame_batch, make_synthetic_sequence
 from glint.flow import GlintFlowMatcher
 from glint.kmdl import export_glint_to_kmdl
 from glint.model import pack_conditioning_tensors, warp_feature_backward
 from glint.projector import LogRadianceCodec
-from glint.spec import GlintConfig
+from glint.spec import GLINT_MODEL_VERSION, GlintConfig
+
+
+def configure_kaggle_runtime(*, num_workers: int = 1) -> dict[str, Any]:
+    """Configure CPU threads and CUDA/cuDNN settings cleanly for single- or dual-GPU Kaggle runs."""
+    cpu_cnt = os.cpu_count() or 4
+    threads = max(1, cpu_cnt // max(1, int(num_workers)))
+    os.environ["OMP_NUM_THREADS"] = str(threads)
+    os.environ["MKL_NUM_THREADS"] = str(threads)
+    torch.set_num_threads(threads)
+    cuda_avail = torch.cuda.is_available()
+    if cuda_avail:
+        torch.backends.cudnn.benchmark = True
+        torch.backends.cuda.matmul.allow_tf32 = True
+        torch.backends.cudnn.allow_tf32 = True
+    return {
+        "cpu_count": cpu_cnt,
+        "torch_threads": threads,
+        "cuda_available": cuda_avail,
+        "gpu_count": torch.cuda.device_count() if cuda_avail else 0,
+    }
 
 
 @dataclass
@@ -30,15 +55,21 @@ class TrainConfig:
     stage1_steps: int = 200
     stage2_steps: int = 100
     stage3_steps: int = 60
+    batch_size: int = 1
     lr: float = 3e-4
     weight_decay: float = 1e-4
     ema_decay: float = 0.995
+    cosine_lr: bool = True
     seq_frames: int = 4
     height: int = 32
     width: int = 32
     grad_clip: float = 1.0
     seed: int = 42
     device: str = "cpu"
+    rich_hdr_data: bool = False
+    log_every: int = 0
+    val_every: int = 0
+    kmdl_dtype: str = "f16"
     out_kmdl: str | None = None
 
 
@@ -113,6 +144,7 @@ def evaluate_matcher(
     mse_init = 0.0
     mse_pred = 0.0
     max_obs_err = 0.0
+    rel_hdr_ewa_err = 0.0
     count = 0
     for seq in val_sequences:
         prev_mem = None
@@ -128,6 +160,7 @@ def evaluate_matcher(
                     motion_bwd.to(device) if motion_bwd is not None else None,
                     disocc.to(device) if disocc is not None else None,
                 )
+            footage_dev = sample["footage_rgb"].to(device) if sample.get("footage_rgb") is not None else None
             pred, next_mem = matcher.sample_ode(
                 l_init,
                 cond_phys,
@@ -144,9 +177,10 @@ def evaluate_matcher(
                 ),
                 paired_refs=sample.get("paired_refs"),
                 steps=nfe_steps,
+                y_obs_linear=footage_dev,
+                y_obs_already_filtered=True,
             )
             prev_mem = next_mem
-            # Measure active sub-Nyquist + unobserved MSE in log-radiance space.
             u_tgt = LogRadianceCodec.encode(target)
             u_init = LogRadianceCodec.encode(l_init)
             u_pred = LogRadianceCodec.encode(pred)
@@ -159,6 +193,12 @@ def evaluate_matcher(
             if bool(hard_lock.any()):
                 obs_diff = (pred - l_init).abs()[hard_lock.expand_as(pred)].max().item()
                 max_obs_err = max(max_obs_err, float(obs_diff))
+            sub_hard = gates["hard_obs"] & gates["sub_nyquist"]
+            if footage_dev is not None and gates["has_sub_nyquist"] and bool(sub_hard.any()):
+                pred_low = matcher.projector.apply_ewa(pred, gates["ewa_weights"], gates["gather_indices"])
+                sub3 = sub_hard.expand_as(pred_low)
+                err = ((pred_low - footage_dev).abs() / (1.0 + footage_dev.abs()))[sub3].mean().item()
+                rel_hdr_ewa_err += float(err)
             count += 1
     denom = max(1, count)
     avg_init = mse_init / denom
@@ -169,6 +209,7 @@ def evaluate_matcher(
         "val_log_mse_pred": avg_pred,
         "val_improvement_pct": gain_pct,
         "val_max_obs_err": max_obs_err,
+        "val_subnyquist_rel_hdr_err": rel_hdr_ewa_err / denom,
     }
 
 
@@ -177,7 +218,7 @@ def train_glint(
     *,
     kpb2_paths: list[str | Path] | None = None,
 ) -> tuple[GlintFlowMatcher, dict[str, Any]]:
-    """Run the full 3-stage GLINT 0001 curriculum (Stage 1 -> Stage 2 -> Stage 3 ReFlow)."""
+    """Run the full 3-stage GLINT 0002 curriculum (Stage 1 -> Stage 2 -> Stage 3 ReFlow)."""
     torch.manual_seed(tcfg.seed)
     device = torch.device(tcfg.device)
     mcfg = GlintConfig.preset(tcfg.preset)
@@ -186,16 +227,28 @@ def train_glint(
     optimizer = torch.optim.AdamW(
         matcher.parameters(), lr=tcfg.lr, weight_decay=tcfg.weight_decay
     )
+    total_steps = max(1, tcfg.stage1_steps + tcfg.stage2_steps + tcfg.stage3_steps)
+    scheduler = (
+        torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=total_steps, eta_min=tcfg.lr * 0.05)
+        if tcfg.cosine_lr
+        else None
+    )
 
     dataset = Kpb2SequenceDataset(kpb2_paths) if kpb2_paths else None
     val_seqs = (
-        [dataset[i] for i in range(min(2, len(dataset)))]
+        [dataset[i] for i in range(min(3, len(dataset)))]
         if dataset is not None and len(dataset) > 0
         else [
             make_synthetic_sequence(
-                tcfg.seq_frames, tcfg.height, tcfg.width, seed=9000 + i, device=device, projector=matcher.projector
+                tcfg.seq_frames,
+                tcfg.height,
+                tcfg.width,
+                seed=9000 + i,
+                device=device,
+                projector=matcher.projector,
+                rich_hdr=tcfg.rich_hdr_data,
             )
-            for i in range(2)
+            for i in range(3 if tcfg.rich_hdr_data else 2)
         ]
     )
 
@@ -209,16 +262,40 @@ def train_glint(
             seed=tcfg.seed + step,
             device=device,
             projector=matcher.projector,
+            rich_hdr=tcfg.rich_hdr_data,
         )
 
-    history: list[dict[str, float]] = []
-    global_step = 0
+    def fetch_batch(base_step: int) -> dict[str, Any]:
+        bs = max(1, int(tcfg.batch_size))
+        samples = []
+        for bi in range(bs):
+            seq = fetch_seq(base_step * bs + bi)
+            samples.append(seq[(base_step + bi) % len(seq)])
+        return collate_frame_batch(samples)
 
-    # Stage 1: Single-frame sub-Nyquist & micro-texture residual flow matching.
+    history: list[dict[str, float]] = []
+    val_history: list[dict[str, float]] = []
+    global_step = 0
+    t_start = time.perf_counter()
+
+    def maybe_log_and_val(stage: int, local_step: int, loss_val: float) -> None:
+        if tcfg.log_every > 0 and (global_step % tcfg.log_every == 0 or global_step == total_steps):
+            lr_now = optimizer.param_groups[0]["lr"]
+            elapsed = time.perf_counter() - t_start
+            print(
+                f"[GLINT {GLINT_MODEL_VERSION} {tcfg.preset} | S{stage} step {local_step + 1} "
+                f"({global_step}/{total_steps})] loss={loss_val:.5f} lr={lr_now:.2e} t={elapsed:.1f}s",
+                flush=True,
+            )
+        if tcfg.val_every > 0 and global_step % tcfg.val_every == 0:
+            vm = evaluate_matcher(ema_matcher, val_seqs, device, nfe_steps=mcfg.nfe_steps)
+            val_history.append({"global_step": float(global_step), **vm})
+            matcher.train()
+
+    # Stage 1: Single-frame sub-Nyquist & micro-texture residual flow matching (batched).
     matcher.train()
     for step in range(tcfg.stage1_steps):
-        seq = fetch_seq(step)
-        sample = seq[step % len(seq)]
+        sample = fetch_batch(step)
         l_init, target, cond_phys, gates = _prepare_step_inputs(matcher, sample, device)
         optimizer.zero_grad(set_to_none=True)
         loss, metrics = matcher.compute_training_loss(
@@ -240,13 +317,16 @@ def train_glint(
         loss.backward()
         torch.nn.utils.clip_grad_norm_(matcher.parameters(), tcfg.grad_clip)
         optimizer.step()
+        if scheduler is not None:
+            scheduler.step()
         _update_ema(ema_matcher, matcher, tcfg.ema_decay, global_step)
         global_step += 1
-        history.append({"stage": 1.0, "step": float(step), **metrics})
+        history.append({"stage": 1.0, "step": float(global_step), **metrics})
+        maybe_log_and_val(1, step, metrics["loss"])
 
     # Stage 2: Causal multi-frame rollout with motion-warped 4D memory & cuts.
     for step in range(tcfg.stage2_steps):
-        seq = fetch_seq(10_000 + step)
+        seq = fetch_seq(100_000 + step)
         optimizer.zero_grad(set_to_none=True)
         prev_mem = None
         total_loss = torch.zeros((), device=device)
@@ -285,17 +365,21 @@ def train_glint(
         total_loss.backward()
         torch.nn.utils.clip_grad_norm_(matcher.parameters(), tcfg.grad_clip)
         optimizer.step()
+        if scheduler is not None:
+            scheduler.step()
         _update_ema(ema_matcher, matcher, tcfg.ema_decay, global_step)
         global_step += 1
-        history.append({"stage": 2.0, "step": float(step), "loss": float(total_loss.detach().item())})
+        lv = float(total_loss.detach().item())
+        history.append({"stage": 2.0, "step": float(global_step), "loss": lv})
+        maybe_log_and_val(2, step, lv)
 
     # Stage 3: 1-2 NFE ReFlow straight-trajectory distillation from frozen EMA teacher.
     if tcfg.stage3_steps > 0:
         teacher = copy.deepcopy(ema_matcher).eval()
         for step in range(tcfg.stage3_steps):
-            seq = fetch_seq(20_000 + step)
-            sample = seq[step % len(seq)]
+            sample = fetch_batch(200_000 + step)
             l_init, _, cond_phys, gates = _prepare_step_inputs(matcher, sample, device)
+            footage_dev = sample["footage_rgb"].to(device) if sample.get("footage_rgb") is not None else None
             optimizer.zero_grad(set_to_none=True)
             loss, metrics = matcher.compute_reflow_distill_loss(
                 teacher,
@@ -313,29 +397,43 @@ def train_glint(
                     sample["entity_id"].to(device) if sample.get("entity_id") is not None else None
                 ),
                 paired_refs=sample.get("paired_refs"),
+                y_obs_linear=footage_dev,
             )
             loss.backward()
             torch.nn.utils.clip_grad_norm_(matcher.parameters(), tcfg.grad_clip)
             optimizer.step()
+            if scheduler is not None:
+                scheduler.step()
             _update_ema(ema_matcher, matcher, tcfg.ema_decay, global_step)
             global_step += 1
-            history.append({"stage": 3.0, "step": float(step), **metrics})
+            history.append({"stage": 3.0, "step": float(global_step), **metrics})
+            maybe_log_and_val(3, step, metrics["loss"])
 
     val_metrics = evaluate_matcher(ema_matcher, val_seqs, device, nfe_steps=mcfg.nfe_steps)
+    val_history.append({"global_step": float(global_step), **val_metrics})
     report: dict[str, Any] = {
+        "version": GLINT_MODEL_VERSION,
         "preset": tcfg.preset,
         "params": ema_matcher.net.num_parameters(),
         "fp16_mb": round(ema_matcher.net.footprint_bytes_fp16() / (1024 * 1024), 3),
         "val": val_metrics,
         "steps_run": len(history),
+        "wall_sec": round(time.perf_counter() - t_start, 2),
         "last_loss": history[-1]["loss"] if history else 0.0,
+        "history": history,
+        "val_history": val_history,
     }
     if tcfg.out_kmdl:
         export_info = export_glint_to_kmdl(
             ema_matcher.net,
             mcfg,
             tcfg.out_kmdl,
+            dtype=tcfg.kmdl_dtype,
             extra_metadata={"preset": tcfg.preset},
         )
-        report["kmdl"] = {"path": export_info["path"], "sha256": export_info["sha256"]}
+        report["kmdl"] = {
+            "path": export_info["path"],
+            "sha256": export_info["sha256"],
+            "bytes": export_info["bytes"],
+        }
     return ema_matcher, report
