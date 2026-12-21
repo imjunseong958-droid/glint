@@ -1976,3 +1976,292 @@ def test_channels_last_4d_fno_autocast_and_triton_fallback(
     expected = torch.sum(a.reshape(2, 2, 3, 8, 8) * b.reshape(2, 2, 3, 8, 8), dim=(2, 3, 4), keepdim=True, dtype=torch.float64)
     assert dot.dtype == torch.float64 and torch.allclose(dot, expected, atol=1e-12, rtol=1e-12)
 
+
+def _ddp_subgraph_compile_worker(rank: int, world_size: int, port: int, results_q: object) -> None:
+    import os
+
+    from torch.nn.parallel import DistributedDataParallel as DDP
+
+    from glint.canonical_ref import PairedRefTensor
+    from glint.model import GlintVelocityNet
+
+    os.environ["MASTER_ADDR"] = "127.0.0.1"
+    os.environ["MASTER_PORT"] = str(port)
+    torch.distributed.init_process_group(backend="gloo", rank=rank, world_size=world_size)
+    try:
+        torch.manual_seed(77)
+        cfg = GlintConfig.nano()
+        raw_net = GlintVelocityNet(cfg)
+        with torch.no_grad():
+            raw_net.out_proj.weight.normal_(0.0, 0.02)
+        compiled_graphs: list[int] = []
+        if hasattr(torch, "compile"):
+            torch._dynamo.reset()
+            aot_fn = getattr(torch._dynamo, "lookup_backend", None)
+            base_backend = aot_fn("aot_eager") if callable(aot_fn) else None
+
+            def _count_aot_backend(gm: object, example_inputs: object) -> object:
+                compiled_graphs.append(len(list(gm.graph.nodes)))  # type: ignore[attr-defined]
+                if base_backend is not None:
+                    return base_backend(gm, example_inputs)
+                return gm.forward  # type: ignore[attr-defined]
+
+            raw_net.compile_subgraphs(backend=_count_aot_backend, fullgraph=True)
+
+        ddp_net = DDP(raw_net, gradient_as_bucket_view=True, find_unused_parameters=False)
+
+        # Deliberately feed DIFFERENT numbers of paired_refs across ranks AND across steps,
+        # plus toggle prev_mem None -> Tensor (the exact Kaggle 2xT4 recompilation storm trigger).
+        ref_counts = [1, 3, 2, 4] if rank == 0 else [3, 1, 4, 2]
+        prev_mem: torch.Tensor | None = None
+        for step_i, n_refs in enumerate(ref_counts):
+            ddp_net.zero_grad(set_to_none=True)
+            g = torch.Generator().manual_seed(1000 + rank * 97 + step_i)
+            x_t = torch.randn((4, 3, 32, 32), generator=g)
+            cond = torch.randn((4, 29, 32, 32), generator=g)
+            t = torch.full((4,), 0.2 + 0.15 * step_i)
+            mode_id = torch.zeros((4,), dtype=torch.long)
+            canon = torch.randn((4, 3, 32, 32), generator=g) * 0.2
+            ent = torch.arange(1, 5, dtype=torch.long).view(4, 1, 1, 1).expand(4, 1, 32, 32).contiguous()
+            refs = [
+                PairedRefTensor(
+                    entity_id=bi + 1,
+                    ref_rgb=torch.rand((1, 3, 16, 16), generator=g) + 0.1,
+                    ref_canonical_xyz=torch.randn((1, 3, 16, 16), generator=g) * 0.2,
+                    batch_idx=bi,
+                    batch_size=4,
+                )
+                for bi in range(n_refs)
+            ]
+            raw_v, next_mem = ddp_net(
+                x_t,
+                t,
+                cond,
+                mode_id,
+                prev_mem=prev_mem,
+                canonical_xyz=canon,
+                entity_id=ent,
+                paired_refs=refs,
+            )
+            loss = raw_v.pow(2).mean() + 0.01 * next_mem.pow(2).mean()
+            loss.backward()
+            prev_mem = next_mem.detach() if (step_i % 2 == 0) else None
+            if step_i == 0:
+                step0_compiled = len(compiled_graphs)
+
+        recompiles_after_step0 = len(compiled_graphs) - step0_compiled
+        stem_grad_sum = float(raw_net.stem.weight.grad.abs().sum().item())
+        results_q.put((rank, step0_compiled, recompiles_after_step0, stem_grad_sum))  # type: ignore[attr-defined]
+    finally:
+        torch.distributed.destroy_process_group()
+
+
+def test_subgraph_compile_zero_recompiles_sm_gate_and_torch_caches(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Regression guard for Kaggle 2xT4 0%-GPU compile stalls, SM warning, and kernel cache warning:
+    1. `GlintVelocityNet.compile_subgraphs` compiles with `fullgraph=True` (0 graph breaks) and
+       triggers 0 recompilations across varying `len(paired_refs)` (0..4) and `prev_mem` transitions,
+       while preserving bit-exact `state_dict` keys, numerical/gradient parity, and `copy.deepcopy`.
+    2. `_should_enable_inductor_compile` skips T4 (SM 7.5, 40 SMs < 68) and L4 (58 SMs), enables
+       A100 (108 SMs), and honors `GLINT_FORCE_COMPILE` / `GLINT_DISABLE_COMPILE`.
+    3. `_ensure_writable_torch_caches` pre-creates `PYTORCH_KERNEL_CACHE_PATH` and idempotent
+       per-rank DDP cache directories.
+    4. 2-rank DDP (`gloo`) with `compile_subgraphs` (`aot_eager`, `fullgraph=True`) synchronizes
+       identical gradients across ranks with different `len(paired_refs)` and zero recompilations.
+    5. `train_glint` logs Step 1 immediately even when `log_every` is large (e.g. 80).
+    """
+    import copy
+    import socket
+    import tempfile
+    from types import SimpleNamespace
+
+    import torch.multiprocessing as mp
+
+    from glint.canonical_ref import PairedRefTensor
+    from glint.model import GlintVelocityNet
+    from glint.train import _ensure_writable_torch_caches, _should_enable_inductor_compile
+
+    # 1. Zero-graph-break, zero-recompilation subgraph compilation + numerical/gradient parity.
+    torch.manual_seed(42)
+    cfg = GlintConfig.nano()
+    net_eager = GlintVelocityNet(cfg)
+    with torch.no_grad():
+        net_eager.out_proj.weight.normal_(0.0, 0.02)
+    net_comp = copy.deepcopy(net_eager)
+
+    if hasattr(torch, "compile"):
+        torch._dynamo.reset()
+        compiled_graphs: list[int] = []
+
+        def _count_backend(gm: object, _example_inputs: object) -> object:
+            compiled_graphs.append(len(list(gm.graph.nodes)))  # type: ignore[attr-defined]
+            return gm.forward  # type: ignore[attr-defined]
+
+        net_comp.compile_subgraphs(backend=_count_backend, fullgraph=True)
+        assert net_comp.is_compiled is True
+        assert list(net_comp.state_dict().keys()) == list(net_eager.state_dict().keys())
+
+        # Deep-copying a compiled net must succeed and return a clean uncompiled copy.
+        copied = copy.deepcopy(net_comp)
+        assert copied.is_compiled is False and net_comp.is_compiled is True
+
+        prev_e: torch.Tensor | None = None
+        prev_c: torch.Tensor | None = None
+        for step_i, n_refs in enumerate((0, 1, 3, 2, 4, 1, 0, 3)):
+            net_eager.zero_grad(set_to_none=True)
+            net_comp.zero_grad(set_to_none=True)
+            x_t = torch.randn((4, 3, 32, 32))
+            cond = torch.randn((4, 29, 32, 32))
+            t = torch.linspace(0.1, 0.9, 4)
+            mode_id = torch.tensor([0, 1, 0, 2], dtype=torch.long)
+            canon = torch.randn((4, 3, 32, 32)) * 0.2
+            ent = torch.arange(1, 5, dtype=torch.long).view(4, 1, 1, 1).expand(4, 1, 32, 32).contiguous()
+            refs = (
+                [
+                    PairedRefTensor(
+                        entity_id=bi + 1,
+                        ref_rgb=torch.rand((1, 3, 16, 16)) + 0.1,
+                        ref_canonical_xyz=torch.randn((1, 3, 16, 16)) * 0.2,
+                        batch_idx=bi,
+                        batch_size=4,
+                    )
+                    for bi in range(n_refs)
+                ]
+                if n_refs > 0
+                else None
+            )
+
+            ve, me = net_eager(
+                x_t, t, cond, mode_id, prev_mem=prev_e, canonical_xyz=canon, entity_id=ent, paired_refs=refs
+            )
+            vc, mc = net_comp(
+                x_t, t, cond, mode_id, prev_mem=prev_c, canonical_xyz=canon, entity_id=ent, paired_refs=refs
+            )
+            assert torch.allclose(ve, vc, atol=1e-5, rtol=1e-5)
+            assert torch.allclose(me, mc, atol=1e-5, rtol=1e-5)
+
+            (ve.pow(2).mean() + 0.05 * me.pow(2).mean()).backward()
+            (vc.pow(2).mean() + 0.05 * mc.pow(2).mean()).backward()
+            assert torch.allclose(net_eager.stem.weight.grad, net_comp.stem.weight.grad, atol=1e-5, rtol=1e-5)
+            assert torch.allclose(net_eager.out_proj.weight.grad, net_comp.out_proj.weight.grad, atol=1e-5, rtol=1e-5)
+
+            # Alternate None, contiguous Tensor, and non-contiguous Tensor for prev_mem.
+            if step_i % 3 == 0:
+                prev_e = me.detach()
+                prev_c = mc.detach()
+            elif step_i % 3 == 1:
+                prev_e = me.detach().permute(0, 2, 3, 1).contiguous().permute(0, 3, 1, 2)
+                prev_c = mc.detach().permute(0, 2, 3, 1).contiguous().permute(0, 3, 1, 2)
+            else:
+                prev_e = None
+                prev_c = None
+
+        # Exactly 2 compiled graphs total (encoder + decoder) across all 8 steps -> ZERO recompilations!
+        assert len(compiled_graphs) == 2, f"Expected 2 compiled subgraphs (0 recompiles), got {compiled_graphs}"
+        assert all(n > 50 for n in compiled_graphs), f"Unexpected tiny compiled graphs: {compiled_graphs}"
+
+        # `.kmdl` export/reload works identically from a subgraph-compiled network.
+        kmdl_p = tmp_path / "compiled_subgraphs.kmdl"
+        export_glint_to_kmdl(net_comp, cfg, kmdl_p, dtype="f32")
+        cfg_re, sd_re, _ = load_glint_from_kmdl(kmdl_p)
+        assert cfg_re == cfg and len(sd_re) == len(net_eager.state_dict())
+        net_comp.disable_compile()
+        assert net_comp.is_compiled is False
+
+    # 2. SM-aware TorchInductor compile gate (T4 vs L4 vs A100 + env overrides).
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.delenv("GLINT_FORCE_COMPILE", raising=False)
+    monkeypatch.delenv("GLINT_DISABLE_COMPILE", raising=False)
+
+    monkeypatch.setattr(
+        torch.cuda,
+        "get_device_properties",
+        lambda _dev: SimpleNamespace(name="Tesla T4", major=7, minor=5, multi_processor_count=40),
+    )
+    ok_t4, reason_t4 = _should_enable_inductor_compile(torch.device("cuda:0"))
+    assert ok_t4 is False and "Tesla T4" in reason_t4 and "40 SMs" in reason_t4
+
+    monkeypatch.setenv("GLINT_FORCE_COMPILE", "1")
+    ok_t4_forced, _ = _should_enable_inductor_compile(torch.device("cuda:0"))
+    assert ok_t4_forced is True
+    monkeypatch.delenv("GLINT_FORCE_COMPILE", raising=False)
+
+    monkeypatch.setattr(
+        torch.cuda,
+        "get_device_properties",
+        lambda _dev: SimpleNamespace(name="NVIDIA L4", major=8, minor=9, multi_processor_count=58),
+    )
+    ok_l4, _ = _should_enable_inductor_compile(torch.device("cuda:0"))
+    assert ok_l4 is False
+
+    monkeypatch.setattr(
+        torch.cuda,
+        "get_device_properties",
+        lambda _dev: SimpleNamespace(name="NVIDIA A100-SXM4-40GB", major=8, minor=0, multi_processor_count=108),
+    )
+    ok_a100, _ = _should_enable_inductor_compile(torch.device("cuda:0"))
+    assert ok_a100 is True
+
+    monkeypatch.setenv("GLINT_DISABLE_COMPILE", "1")
+    ok_a100_off, _ = _should_enable_inductor_compile(torch.device("cuda:0"))
+    assert ok_a100_off is False
+    monkeypatch.delenv("GLINT_DISABLE_COMPILE", raising=False)
+
+    # 3. Writable torch kernel / per-rank DDP cache pre-creation (idempotent).
+    monkeypatch.setattr(tempfile, "gettempdir", lambda: str(tmp_path))
+    monkeypatch.delenv("PYTORCH_KERNEL_CACHE_PATH", raising=False)
+    monkeypatch.delenv("TORCHINDUCTOR_CACHE_DIR", raising=False)
+    monkeypatch.delenv("TRITON_CACHE_DIR", raising=False)
+
+    single_paths = _ensure_writable_torch_caches(local_rank=None, ddp_active=False)
+    k_single = Path(single_paths["PYTORCH_KERNEL_CACHE_PATH"])
+    assert k_single.is_dir() and k_single == tmp_path / "glint_torch_kernels"
+
+    monkeypatch.delenv("PYTORCH_KERNEL_CACHE_PATH", raising=False)
+    ddp_paths_1 = _ensure_writable_torch_caches(local_rank=1, ddp_active=True)
+    ddp_paths_2 = _ensure_writable_torch_caches(local_rank=1, ddp_active=True)
+    assert Path(ddp_paths_1["PYTORCH_KERNEL_CACHE_PATH"]).is_dir()
+    assert Path(ddp_paths_1["TORCHINDUCTOR_CACHE_DIR"]).name == "rank_1"
+    assert ddp_paths_2["TORCHINDUCTOR_CACHE_DIR"] == ddp_paths_1["TORCHINDUCTOR_CACHE_DIR"]
+    assert ddp_paths_2["TRITON_CACHE_DIR"] == ddp_paths_1["TRITON_CACHE_DIR"]
+
+    nested_k = tmp_path / "custom_nested" / "torch" / "kernels"
+    monkeypatch.setenv("PYTORCH_KERNEL_CACHE_PATH", str(nested_k))
+    _ensure_writable_torch_caches(local_rank=0, ddp_active=False)
+    assert nested_k.is_dir()
+
+    # 4. 2-rank DDP (`gloo`) + `compile_subgraphs` (`aot_eager`, `fullgraph=True`) gradient parity & 0 recompiles.
+    if torch.distributed.is_available():
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+            s.bind(("127.0.0.1", 0))
+            port = int(s.getsockname()[1])
+        ctx = mp.get_context("spawn")
+        q = ctx.Queue()
+        mp.spawn(_ddp_subgraph_compile_worker, args=(2, port, q), nprocs=2, join=True)
+        res = {r: (s0, rc, gs) for r, s0, rc, gs in (q.get(timeout=10), q.get(timeout=10))}
+        assert res[0][0] >= 2 and res[1][0] >= 2, f"Expected compiled subgraphs on step 0, got {res}"
+        assert res[0][1] == 0 and res[1][1] == 0, f"Unexpected recompilations after step 0 under DDP: {res}"
+        assert abs(res[0][2] - res[1][2]) < 1e-4 and res[0][2] > 0.0, f"DDP grads diverged: {res}"
+
+    # 5. Immediate Step-1 logging when `log_every` is large (e.g. Kaggle LOG_EVERY=80).
+    capsys.readouterr()
+    _, rep_log = train_glint(
+        TrainConfig(
+            preset="nano",
+            stage1_steps=2,
+            stage2_steps=0,
+            stage3_steps=0,
+            batch_size=1,
+            height=24,
+            width=24,
+            device="cpu",
+            use_amp=False,
+            log_every=80,
+        )
+    )
+    out_txt = capsys.readouterr().out
+    assert rep_log["steps_run"] == 2
+    assert "S1 step 1 (1/2)" in out_txt and "S1 step 2 (2/2)" in out_txt
+
+

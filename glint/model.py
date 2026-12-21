@@ -406,12 +406,88 @@ class GlintVelocityNet(nn.Module):
         # Exact zero-init homotopy: step 0 produces identically zero residual velocity!
         nn.init.zeros_(self.out_proj.weight)
         nn.init.zeros_(self.out_proj.bias)
+        # Optional compiled pure-tensor subgraphs (kept outside `self._modules` / `state_dict`).
+        object.__setattr__(self, "_compiled_encode", None)
+        object.__setattr__(self, "_compiled_decode", None)
+
+    def __getstate__(self) -> dict[str, Any]:
+        state = dict(super().__getstate__())
+        state["_compiled_encode"] = None
+        state["_compiled_decode"] = None
+        return state
+
+    def compile_subgraphs(
+        self,
+        *,
+        mode: str | None = "default",
+        **compile_kwargs: Any,
+    ) -> "GlintVelocityNet":
+        """Compile only the static-shape, zero-graph-break encoder and decoder subgraphs.
+
+        Keeps dynamic-length `CanonicalRefFusion` (`paired_refs`) and complex-FFT
+        `SpectralFnoBlock2d` outside compiled boundaries so TorchDynamo never triggers
+        recompilation storms when `len(paired_refs)` or `prev_mem` varies across steps or
+        DDP ranks.
+        """
+        if not hasattr(torch, "compile"):
+            return self
+        kwargs = dict(compile_kwargs)
+        if mode is not None and kwargs.get("backend", "inductor") == "inductor":
+            kwargs["mode"] = mode
+        enc = torch.compile(self._encode_stem_to_l2, **kwargs)
+        dec = torch.compile(self._decode_from_l3, **kwargs)
+        object.__setattr__(self, "_compiled_encode", enc)
+        object.__setattr__(self, "_compiled_decode", dec)
+        return self
+
+    def disable_compile(self) -> "GlintVelocityNet":
+        """Disable compiled subgraphs and revert to eager execution."""
+        object.__setattr__(self, "_compiled_encode", None)
+        object.__setattr__(self, "_compiled_decode", None)
+        return self
+
+    @property
+    def is_compiled(self) -> bool:
+        return self._compiled_encode is not None and self._compiled_decode is not None
 
     def num_parameters(self) -> int:
         return sum(p.numel() for p in self.parameters())
 
     def footprint_bytes_fp16(self) -> int:
         return self.num_parameters() * 2
+
+    def _encode_stem_to_l2(
+        self,
+        inp: torch.Tensor,
+        t: torch.Tensor,
+        mode_idx: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        c_emb = self.time_mlp(t) + self.mode_emb(mode_idx)
+        h0 = self.enc0(self.stem(inp), c_emb)
+        h1 = self.enc1(self.down1(h0), c_emb)
+        h2 = self.enc2(self.down2(h1), c_emb)
+        return h0, h1, h2, c_emb
+
+    def _decode_from_l3(
+        self,
+        h3: torch.Tensor,
+        h2: torch.Tensor,
+        h1: torch.Tensor,
+        h0: torch.Tensor,
+        c_emb: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        h3 = self.mid2(h3, c_emb)
+
+        u2 = F.interpolate(h3, size=h2.shape[-2:], mode="bilinear", align_corners=False)
+        u2 = self.dec2(self.up2_proj(torch.cat([u2, h2], dim=1)), c_emb)
+        u1 = F.interpolate(u2, size=h1.shape[-2:], mode="bilinear", align_corners=False)
+        u1 = self.dec1(self.up1_proj(torch.cat([u1, h1], dim=1)), c_emb)
+        u0 = F.interpolate(u1, size=h0.shape[-2:], mode="bilinear", align_corners=False)
+        u0 = self.dec0(self.up0_proj(torch.cat([u0, h0], dim=1)), c_emb)
+
+        raw_v = self.out_proj(u0)
+        next_mem = torch.tanh(self.mem_head(u0))
+        return raw_v, next_mem
 
     def forward(
         self,
@@ -429,29 +505,33 @@ class GlintVelocityNet(nn.Module):
         if prev_mem is None:
             prev_mem = torch.zeros((b, self.cfg.mem_dim, h, w), device=x_t.device, dtype=x_t.dtype)
 
-        c_emb = self.time_mlp(t) + self.mode_emb(mode_id.to(device=x_t.device, non_blocking=True))
+        mode_idx = (
+            mode_id if mode_id.device == x_t.device else mode_id.to(device=x_t.device, non_blocking=True)
+        )
         inp = torch.cat([x_t, cond_phys, prev_mem], dim=1)
-        if inp.is_cuda and self.stem.weight.is_contiguous(memory_format=torch.channels_last):
+        use_nhwc = inp.is_cuda and self.stem.weight.is_contiguous(memory_format=torch.channels_last)
+        if use_nhwc:
             inp = inp.to(memory_format=torch.channels_last)
+        else:
+            inp = inp.contiguous()
 
-        h0 = self.enc0(self.stem(inp), c_emb)
-        h1 = self.enc1(self.down1(h0), c_emb)
-        h2 = self.enc2(self.down2(h1), c_emb)
+        enc_fn = self._compiled_encode if self._compiled_encode is not None else self._encode_stem_to_l2
+        h0, h1, h2, c_emb = enc_fn(inp, t, mode_idx)
+
         if self.ref_fusion is not None and paired_refs:
             h2 = self.ref_fusion(h2, canonical_xyz, entity_id, paired_refs)
+            if use_nhwc and not h2.is_contiguous(memory_format=torch.channels_last):
+                h2 = h2.to(memory_format=torch.channels_last)
+            elif not use_nhwc and not h2.is_contiguous():
+                h2 = h2.contiguous()
 
         h3 = self.mid1(self.down3(h2), c_emb)
         if self.mid_fno is not None:
             h3 = self.mid_fno(h3)
-        h3 = self.mid2(h3, c_emb)
+        if use_nhwc and not h3.is_contiguous(memory_format=torch.channels_last):
+            h3 = h3.to(memory_format=torch.channels_last)
+        elif not use_nhwc and not h3.is_contiguous():
+            h3 = h3.contiguous()
 
-        u2 = F.interpolate(h3, size=h2.shape[-2:], mode="bilinear", align_corners=False)
-        u2 = self.dec2(self.up2_proj(torch.cat([u2, h2], dim=1)), c_emb)
-        u1 = F.interpolate(u2, size=h1.shape[-2:], mode="bilinear", align_corners=False)
-        u1 = self.dec1(self.up1_proj(torch.cat([u1, h1], dim=1)), c_emb)
-        u0 = F.interpolate(u1, size=h0.shape[-2:], mode="bilinear", align_corners=False)
-        u0 = self.dec0(self.up0_proj(torch.cat([u0, h0], dim=1)), c_emb)
-
-        raw_v = self.out_proj(u0)
-        next_mem = torch.tanh(self.mem_head(u0))
-        return raw_v, next_mem
+        dec_fn = self._compiled_decode if self._compiled_decode is not None else self._decode_from_l3
+        return dec_fn(h3, h2, h1, h0, c_emb)

@@ -21,6 +21,7 @@ import contextlib
 import copy
 import math
 import os
+import tempfile
 import time
 from collections import deque
 from concurrent.futures import Future, ThreadPoolExecutor
@@ -52,13 +53,111 @@ from glint.spec import GLINT_MODEL_VERSION, GlintConfig
 from glint.triton_ops import triton_available
 
 
+# PyTorch TorchInductor's `is_big_gpu()` requires >= 68 SMs (Ampere+ class) to enable
+# Triton GEMM/conv templates. On smaller Turing/Ada GPUs (e.g. Kaggle Tesla T4: SM 7.5,
+# 40 SMs), Inductor emits `Not enough SMs to use max_autotune_gemm mode`, disables GEMM
+# templates, and spends minutes compiling on low-vCPU hosts while the GPU idles at 0%.
+_INDUCTOR_MIN_MAJOR: int = 8
+_INDUCTOR_MIN_SMS: int = 68
+
+
+def _ensure_writable_torch_caches(
+    *,
+    local_rank: int | None = None,
+    ddp_active: bool = False,
+) -> dict[str, str]:
+    """Pre-create writable PyTorch CUDA kernel cache (and per-rank compile caches under DDP).
+
+    PyTorch's CUDA jiterator (`jit_utils.cpp`) uses non-recursive `mkdir()` on
+    `PYTORCH_KERNEL_CACHE_PATH` (default `$HOME/.cache/torch/kernels`), which fails inside
+    fresh Kaggle containers where `/root/.cache/torch` does not exist yet — emitting a
+    `UserWarning` and disabling CUDA kernel caching. Creating a writable directory before the
+    first CUDA op fixes the warning and restores caching; per-rank Inductor/Triton subdirs
+    also prevent cross-rank file lock contention under DDP.
+    """
+    paths: dict[str, str] = {}
+    rank_suffix = f"rank_{int(local_rank)}" if (ddp_active and local_rank is not None) else ""
+
+    kernel_env = os.environ.get("PYTORCH_KERNEL_CACHE_PATH", "").strip()
+    if kernel_env:
+        kernel_dir = Path(kernel_env)
+    else:
+        base_k = Path(tempfile.gettempdir()) / "glint_torch_kernels"
+        kernel_dir = (base_k / rank_suffix) if rank_suffix else base_k
+    try:
+        kernel_dir.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        kernel_dir = Path(tempfile.gettempdir()) / f"glint_torch_kernels_{os.getpid()}"
+        kernel_dir.mkdir(parents=True, exist_ok=True)
+    os.environ["PYTORCH_KERNEL_CACHE_PATH"] = str(kernel_dir)
+    paths["PYTORCH_KERNEL_CACHE_PATH"] = str(kernel_dir)
+
+    if ddp_active and rank_suffix:
+        for env_key, folder in (
+            ("TORCHINDUCTOR_CACHE_DIR", "glint_torchinductor"),
+            ("TRITON_CACHE_DIR", "glint_triton_cache"),
+        ):
+            existing = os.environ.get(env_key, "").strip()
+            if existing:
+                base_p = Path(existing)
+                target_dir = base_p if base_p.name == rank_suffix else (base_p / rank_suffix)
+            else:
+                target_dir = Path(tempfile.gettempdir()) / folder / rank_suffix
+            try:
+                target_dir.mkdir(parents=True, exist_ok=True)
+                os.environ[env_key] = str(target_dir)
+                paths[env_key] = str(target_dir)
+            except OSError:
+                pass
+
+    return paths
+
+
+def _should_enable_inductor_compile(device: torch.device) -> tuple[bool, str]:
+    """Decide whether TorchInductor `torch.compile` is net-beneficial on `device`.
+
+    Honors `GLINT_DISABLE_COMPILE=1` (always disable) and `GLINT_FORCE_COMPILE=1` (override
+    SM-count guard on smaller GPUs such as Tesla T4).
+    """
+    if os.environ.get("GLINT_DISABLE_COMPILE", "").strip().lower() in ("1", "true", "yes"):
+        return False, "disabled via GLINT_DISABLE_COMPILE=1"
+    if device.type != "cuda" or not torch.cuda.is_available():
+        return False, f"device `{device}` is not CUDA"
+    if not hasattr(torch, "compile"):
+        return False, "torch.compile unavailable in this PyTorch build"
+    if os.environ.get("GLINT_FORCE_COMPILE", "").strip().lower() in ("1", "true", "yes"):
+        return True, "forced via GLINT_FORCE_COMPILE=1"
+    try:
+        props = torch.cuda.get_device_properties(device)
+        major = int(getattr(props, "major", 0))
+        minor = int(getattr(props, "minor", 0))
+        sm_count = int(getattr(props, "multi_processor_count", 0))
+        gpu_name = str(getattr(props, "name", device))
+    except Exception as err:
+        return False, f"unable to query CUDA device properties ({err})"
+    if major < _INDUCTOR_MIN_MAJOR or sm_count < _INDUCTOR_MIN_SMS:
+        return (
+            False,
+            f"{gpu_name} (SM {major}.{minor}, {sm_count} SMs < {_INDUCTOR_MIN_SMS} SM Inductor threshold); "
+            "using eager NHWC cuDNN + FP16 AMP + Triton EWA/PCG for immediate full GPU occupancy "
+            "(set GLINT_FORCE_COMPILE=1 to override)",
+        )
+    return True, f"{gpu_name} (SM {major}.{minor}, {sm_count} SMs)"
+
+
 def configure_kaggle_runtime(*, num_workers: int = 1) -> dict[str, Any]:
-    """Configure CPU threads and CUDA/cuDNN settings cleanly for single- or dual-GPU Kaggle runs."""
+    """Configure CPU threads, kernel caches, and CUDA/cuDNN settings cleanly for Kaggle runs."""
     cpu_cnt = os.cpu_count() or 4
     threads = max(1, cpu_cnt // max(1, int(num_workers)))
     os.environ["OMP_NUM_THREADS"] = str(threads)
     os.environ["MKL_NUM_THREADS"] = str(threads)
     os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
+    env_ws = int(os.environ.get("WORLD_SIZE", "1") or "1")
+    ddp_env = env_ws > 1 or int(num_workers) > 1
+    if ddp_env or cpu_cnt <= 4:
+        os.environ.setdefault("TORCHINDUCTOR_COMPILE_THREADS", "1")
+    local_rank = int(os.environ.get("LOCAL_RANK", "0") or "0") if env_ws > 1 else None
+    cache_paths = _ensure_writable_torch_caches(local_rank=local_rank, ddp_active=env_ws > 1)
     torch.set_num_threads(threads)
     cuda_avail = torch.cuda.is_available()
     if cuda_avail:
@@ -70,6 +169,7 @@ def configure_kaggle_runtime(*, num_workers: int = 1) -> dict[str, Any]:
         "torch_threads": threads,
         "cuda_available": cuda_avail,
         "gpu_count": torch.cuda.device_count() if cuda_avail else 0,
+        "kernel_cache_dir": cache_paths.get("PYTORCH_KERNEL_CACHE_PATH", ""),
     }
 
 
@@ -1020,6 +1120,7 @@ def train_glint(
     if ddp_active:
         rank = int(os.environ.get("RANK", "0"))
         local_rank = int(os.environ.get("LOCAL_RANK", str(rank)))
+        _ensure_writable_torch_caches(local_rank=local_rank, ddp_active=True)
         if torch.cuda.is_available():
             torch.cuda.set_device(local_rank)
             device = torch.device(f"cuda:{local_rank}")
@@ -1037,6 +1138,8 @@ def train_glint(
             owns_pg = True
     else:
         device = torch.device(tcfg.device)
+        if device.type == "cuda":
+            _ensure_writable_torch_caches(local_rank=None, ddp_active=False)
 
     is_main = rank == 0
     nb_cuda = device.type == "cuda"
@@ -1068,13 +1171,31 @@ def train_glint(
         raw_net = matcher.net
         amp_active = bool(tcfg.use_amp) and nb_cuda
         compiled_active = False
-        if bool(tcfg.use_compile) and nb_cuda and hasattr(torch, "compile"):
-            try:
-                matcher.net = torch.compile(matcher.net, mode="default")
-                matcher._texture_loss_fn = torch.compile(matcher._texture_loss_fn, mode="default")
-                compiled_active = True
-            except Exception as err:
-                warnings_list.append(f"torch.compile unavailable ({err}); falling back to eager CUDA.")
+        if bool(tcfg.use_compile) and nb_cuda:
+            allow_compile, compile_reason = _should_enable_inductor_compile(device)
+            if allow_compile:
+                try:
+                    # Avoid Inductor SubprocPool fork-after-CUDA/NCCL/threads & low-vCPU thrash.
+                    if ddp_active or (os.cpu_count() or 4) <= 4:
+                        try:
+                            import torch._inductor.config as inductor_cfg
+
+                            inductor_cfg.compile_threads = 1
+                        except Exception:
+                            pass
+                    raw_net.compile_subgraphs(mode="default")
+                    matcher._texture_loss_fn = torch.compile(matcher._texture_loss_fn, mode="default")
+                    compiled_active = True
+                except Exception as err:
+                    raw_net.disable_compile()
+                    warnings_list.append(f"torch.compile unavailable ({err}); falling back to eager CUDA.")
+            else:
+                warnings_list.append(f"Skipping torch.compile: {compile_reason}.")
+                if is_main and tcfg.log_every > 0:
+                    print(
+                        f"[GLINT {GLINT_MODEL_VERSION} {tcfg.preset}] Skipping torch.compile: {compile_reason}",
+                        flush=True,
+                    )
 
         ddp_net: Any | None = None
         if ddp_active:
@@ -1087,7 +1208,7 @@ def train_glint(
             if nb_cuda:
                 ddp_kwargs["device_ids"] = [local_rank]
                 ddp_kwargs["output_device"] = local_rank
-            ddp_net = DDP(matcher.net, **ddp_kwargs)
+            ddp_net = DDP(raw_net, **ddp_kwargs)
             # Skip FP16 comm compression while FP16 GradScaler is active: scaled gradients
             # (initial scale 65536 > FP16 max 65504) can overflow to inf during all-reduce.
             if nb_cuda and not amp_active:
@@ -1210,8 +1331,14 @@ def train_glint(
         cache_warmup_sec = 0.0
         if img_dataset is not None and len(img_dataset) > 0 and nb_cuda:
             t_warm0 = time.perf_counter()
-            img_dataset.warmup_cache(max_workers=2 if ddp_active else 4)
+            warmed_n = img_dataset.warmup_cache(max_workers=2 if ddp_active else 4)
             cache_warmup_sec = time.perf_counter() - t_warm0
+            if is_main and tcfg.log_every > 0:
+                print(
+                    f"[GLINT {GLINT_MODEL_VERSION} {tcfg.preset}] Warmed RAM FP16 cache "
+                    f"({warmed_n} files in {cache_warmup_sec:.1f}s); starting training...",
+                    flush=True,
+                )
 
         # Measure FNO spectral mode coverage at the effective training resolution.
         if val_seqs and val_seqs[0] and val_seqs[0][0].get("direct_radiance") is not None:
@@ -1425,7 +1552,9 @@ def train_glint(
             nonlocal win_data_sec, win_gpu_sec, win_steps, win_samples
             if not is_main:
                 return
-            if tcfg.log_every > 0 and (global_step % tcfg.log_every == 0 or global_step == total_steps):
+            if tcfg.log_every > 0 and (
+                global_step == 1 or global_step % tcfg.log_every == 0 or global_step == total_steps
+            ):
                 lr_now = optimizer.param_groups[0]["lr"]
                 elapsed = time.perf_counter() - t_start
                 w_steps = max(1, win_steps)
@@ -1765,9 +1894,9 @@ def train_glint(
         # Stage 3: 1-2 NFE ReFlow straight-trajectory distillation from frozen EMA teacher.
         if tcfg.stage3_steps > 0:
             teacher = copy.deepcopy(ema_matcher).eval()
-            if compiled_active and tcfg.stage3_steps >= 40 and hasattr(torch, "compile"):
+            if compiled_active and tcfg.stage3_steps >= 80:
                 try:
-                    teacher.net = torch.compile(teacher.net, mode="default")
+                    _unwrap_module(teacher.net).compile_subgraphs(mode="default")
                 except Exception:
                     pass
             s3_jobs = _build_single_frame_jobs(tcfg.stage3_steps, base_offset=200_000)
