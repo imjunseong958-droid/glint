@@ -1563,4 +1563,75 @@ def test_checkpoint_resume_finetune_kmdl_pt_and_cli(tmp_path: Path) -> None:
     assert rc == 0 and cli_ft.is_file()
 
 
+def test_kpb2_wire_format_matches_industrial_kerf_64b_header() -> None:
+    """`glint.kpb2` must match Industrial Kerf's canonical 64-byte KPB2 v2 binary header byte-for-byte."""
+    import struct
+    import numpy as np
+    from glint import kpb2
+
+    assert kpb2.HEADER_LEN == 64
+    assert kpb2.HEADER_STRUCT.size == 64
+    assert kpb2.ALIGN == 64
+
+    rgb = np.linspace(0.1, 1.5, 1 * 3 * 5 * 3, dtype=np.float32).reshape(1, 3, 5, 3)
+    raw_req = kpb2.encode(
+        "request",
+        {"size": [5, 3], "stream_c": {}},
+        [{"name": "direct_radiance", "dtype": "f16", "shape": [1, 3, 5, 3], "data": rgb}],
+        seq_id=42,
+        continuity="edit_delta",
+    )
+    assert len(raw_req) % 64 == 0
+    (
+        magic,
+        version,
+        total_len,
+        manifest_off,
+        manifest_len,
+        data_off,
+        data_len,
+        seq_id,
+        cont_code,
+        zero_pad,
+        flags,
+    ) = struct.unpack_from("<4sIQQQQQQB3sI", raw_req, 0)
+    assert magic == b"KPRQ"
+    assert version == 2
+    assert total_len == len(raw_req)
+    assert manifest_off == 64
+    assert data_off % 64 == 0 and data_off >= 64 + manifest_len
+    assert data_len % 64 == 0 and data_off + data_len == total_len
+    assert seq_id == 42
+    assert cont_code == kpb2.CONTINUITY_CODE["edit_delta"]
+    assert zero_pad == b"\x00\x00\x00"
+    assert flags == 0
+
+    parsed = kpb2.parse(raw_req, expected_kind="request")
+    assert parsed.seq_id == 42 and parsed.continuity == "edit_delta"
+    np.testing.assert_allclose(parsed.array("direct_radiance"), rgb.astype(np.float16))
+
+    # Non-zero flags must be refused (matches Kerf's Kpb2Error::UnknownFlags).
+    bad_flags = bytearray(raw_req)
+    struct.pack_into("<I", bad_flags, 60, 1)
+    with pytest.raises(kpb2.Kpb2Error):
+        kpb2.parse(bytes(bad_flags), expected_kind="request")
+
+    # File containers must forbid slabs and zero out header continuity code.
+    raw_file = kpb2.encode(
+        "file",
+        {"frames": 1, "size": [5, 3], "stream_c": [{}]},
+        [{"name": "direct_radiance", "dtype": "f16", "shape": [1, 3, 5, 3], "data": rgb}],
+        continuity="cut",
+    )
+    assert raw_file[56] == 0
+    parsed_file = kpb2.parse(raw_file, expected_kind="file")
+    parsed_file.verify_hashes()
+    with pytest.raises(kpb2.Kpb2Error):
+        kpb2.encode(
+            "file",
+            {"frames": 1, "size": [5, 3], "stream_c": [{}]},
+            [{"name": "direct_radiance", "dtype": "f16", "shape": [1, 3, 5, 3], "slab": "a" * 64}],
+        )
+
+
 
