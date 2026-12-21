@@ -26,6 +26,24 @@ from glint.projector import LogRadianceCodec
 from glint.spec import GLINT_IN_PHYS_CHANNELS, GLINT_MODES, GlintConfig
 
 
+_WARP_GRID_CACHE: dict[tuple[int, int, torch.device, torch.dtype], tuple[torch.Tensor, torch.Tensor]] = {}
+
+
+def _get_warp_grid(
+    h: int, w: int, device: torch.device, dtype: torch.dtype
+) -> tuple[torch.Tensor, torch.Tensor]:
+    key = (h, w, device, dtype)
+    cached = _WARP_GRID_CACHE.get(key)
+    if cached is not None:
+        return cached
+    ys = torch.arange(h, device=device, dtype=dtype)
+    xs = torch.arange(w, device=device, dtype=dtype)
+    gy, gx = torch.meshgrid(ys, xs, indexing="ij")
+    if len(_WARP_GRID_CACHE) < 16:
+        _WARP_GRID_CACHE[key] = (gy, gx)
+    return gy, gx
+
+
 def warp_feature_backward(
     prev_feat: torch.Tensor,
     motion_bwd: torch.Tensor | None,
@@ -36,9 +54,7 @@ def warp_feature_backward(
     if motion_bwd is None:
         warped = prev_feat
     else:
-        ys = torch.arange(h, device=prev_feat.device, dtype=prev_feat.dtype)
-        xs = torch.arange(w, device=prev_feat.device, dtype=prev_feat.dtype)
-        gy, gx = torch.meshgrid(ys, xs, indexing="ij")
+        gy, gx = _get_warp_grid(h, w, prev_feat.device, prev_feat.dtype)
         flow = torch.nan_to_num(motion_bwd, nan=0.0, posinf=0.0, neginf=0.0)
         src_x = gx.unsqueeze(0) + flow[:, 0]
         src_y = gy.unsqueeze(0) + flow[:, 1]
@@ -83,9 +99,7 @@ def warp_unit_noise_backward(
         warped = prev_noise
         in_bounds = torch.ones((b, 1, h, w), device=dev, dtype=dt)
     else:
-        ys = torch.arange(h, device=dev, dtype=dt)
-        xs = torch.arange(w, device=dev, dtype=dt)
-        gy, gx = torch.meshgrid(ys, xs, indexing="ij")
+        gy, gx = _get_warp_grid(h, w, dev, dt)
         flow = torch.nan_to_num(motion_bwd.to(device=dev, dtype=dt), nan=0.0, posinf=0.0, neginf=0.0)
         src_x = gx.unsqueeze(0) + flow[:, 0]
         src_y = gy.unsqueeze(0) + flow[:, 1]
@@ -117,14 +131,16 @@ class SinusoidalTimeEmb(nn.Module):
     def __init__(self, dim: int) -> None:
         super().__init__()
         self.dim = int(dim)
-
-    def forward(self, t: torch.Tensor) -> torch.Tensor:
         half = self.dim // 2
         freqs = torch.exp(
             -math.log(10_000.0)
-            * torch.arange(half, device=t.device, dtype=t.dtype)
+            * torch.arange(half, dtype=torch.float32)
             / max(1, half - 1)
         )
+        self.register_buffer("freqs", freqs, persistent=False)
+
+    def forward(self, t: torch.Tensor) -> torch.Tensor:
+        freqs = self.freqs.to(device=t.device, dtype=t.dtype)
         args = t.view(-1, 1) * freqs.unsqueeze(0)
         emb = torch.cat([torch.sin(args), torch.cos(args)], dim=-1)
         if self.dim % 2 == 1:
@@ -179,12 +195,19 @@ class SpectralFnoBlock2d(nn.Module):
 
     @staticmethod
     def _cmul_1d(x_ft: torch.Tensor, w_ri: torch.Tensor) -> torch.Tensor:
-        # x_ft: [B, G, Cg, S, M], w_ri: [G, Cg, Cg, M, 2]
-        wr = w_ri[..., 0]
-        wi = w_ri[..., 1]
-        xr, xi = x_ft.real, x_ft.imag
-        out_r = torch.einsum("bgism,giom->bgosm", xr, wr) - torch.einsum("bgism,giom->bgosm", xi, wi)
-        out_i = torch.einsum("bgism,giom->bgosm", xr, wi) + torch.einsum("bgism,giom->bgosm", xi, wr)
+        # x_ft: [B, G, Cg, S, M], w_ri: [G, Cg, Cg, M, 2] -> cuBLAS batched GEMM (`torch.bmm`).
+        b, g, cg, s, m = x_ft.shape
+        gm = g * m
+        bs = b * s
+        # Rearrange to [G*M, B*S, Cg] and [G*M, Cg, Cg] for direct batched matmul.
+        xr = x_ft.real.permute(1, 4, 0, 3, 2).reshape(gm, bs, cg)
+        xi = x_ft.imag.permute(1, 4, 0, 3, 2).reshape(gm, bs, cg)
+        wr = w_ri[..., 0].permute(0, 3, 1, 2).reshape(gm, cg, cg)
+        wi = w_ri[..., 1].permute(0, 3, 1, 2).reshape(gm, cg, cg)
+        out_r = torch.bmm(xr, wr) - torch.bmm(xi, wi)
+        out_i = torch.bmm(xr, wi) + torch.bmm(xi, wr)
+        out_r = out_r.view(g, m, b, s, cg).permute(2, 0, 4, 3, 1)
+        out_i = out_i.view(g, m, b, s, cg).permute(2, 0, 4, 3, 1)
         return torch.complex(out_r, out_i)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
@@ -192,7 +215,8 @@ class SpectralFnoBlock2d(nn.Module):
         g = self.groups
         cg = c // g
         x_norm = self.norm(x)
-        xg = x_norm.float().view(b, g, cg, h, w)
+        # `.reshape` safely handles `channels_last` (NHWC) feature maps without stride errors.
+        xg = x_norm.float().reshape(b, g, cg, h, w)
 
         # 1D spectral mixing along width (X)
         fx = torch.fft.rfft(xg, dim=-1, norm="ortho")
@@ -366,8 +390,10 @@ class GlintVelocityNet(nn.Module):
         if prev_mem is None:
             prev_mem = torch.zeros((b, self.cfg.mem_dim, h, w), device=x_t.device, dtype=x_t.dtype)
 
-        c_emb = self.time_mlp(t) + self.mode_emb(mode_id.to(device=x_t.device))
+        c_emb = self.time_mlp(t) + self.mode_emb(mode_id.to(device=x_t.device, non_blocking=True))
         inp = torch.cat([x_t, cond_phys, prev_mem], dim=1)
+        if inp.is_cuda and self.stem.weight.is_contiguous(memory_format=torch.channels_last):
+            inp = inp.to(memory_format=torch.channels_last)
 
         h0 = self.enc0(self.stem(inp), c_emb)
         h1 = self.enc1(self.down1(h0), c_emb)

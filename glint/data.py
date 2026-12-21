@@ -21,6 +21,7 @@ from collections import OrderedDict
 import math
 import os
 import re
+import threading
 from pathlib import Path
 from typing import Any
 
@@ -339,6 +340,7 @@ def collate_frame_batch(samples: list[dict[str, Any]]) -> dict[str, Any]:
             for i, mv in zip(missing_idxs, torch.stack(max_tensors).tolist()):
                 packed_max[i] = int(mv)
 
+        bs_total = len(samples)
         for i, s in enumerate(samples):
             eid = s["entity_id"]
             refs = s.get("paired_refs") or []
@@ -354,6 +356,8 @@ def collate_frame_batch(samples: list[dict[str, Any]]) -> dict[str, Any]:
                         ref_rgb=ref.ref_rgb,
                         ref_canonical_xyz=ref.ref_canonical_xyz,
                         ref_mask=ref.ref_mask,
+                        batch_idx=i,
+                        batch_size=bs_total,
                     )
                 )
             cur_offset += max(16, max_e + 1)
@@ -400,27 +404,27 @@ class Kpb2SequenceDataset(Dataset):
     """
 
     def __init__(self, paths: list[str | Path], *, max_cached_files: int = 32) -> None:
-        from collections import OrderedDict
-
         self.paths = [Path(p) for p in paths]
         self.max_cached_files = max(1, int(max_cached_files))
         self._cache: OrderedDict[int, dict[str, Any]] = OrderedDict()
         self._verified: set[int] = set()
+        self._lock = threading.Lock()
 
     def __len__(self) -> int:
         return len(self.paths)
 
     def _load_file(self, idx: int) -> dict[str, Any]:
-        cached = self._cache.get(idx)
-        if cached is not None:
-            self._cache.move_to_end(idx)
-            return cached
+        with self._lock:
+            cached = self._cache.get(idx)
+            if cached is not None:
+                self._cache.move_to_end(idx)
+                return cached
+            already_verified = idx in self._verified
 
         raw = self.paths[idx].read_bytes()
         container = kpb2.parse(raw, expected_kind="file")
-        if idx not in self._verified:
+        if not already_verified:
             container.verify_hashes()
-            self._verified.add(idx)
 
         manifest = container.manifest
         n_frames = int(manifest["frames"])
@@ -439,6 +443,46 @@ class Kpb2SequenceDataset(Dataset):
                 continue
             loaded_arrays[ent["name"]] = container.array(ent["name"])
 
+        ent_arr = loaded_arrays.get("entity_id")
+        max_entity_id = int(ent_arr.max()) if (ent_arr is not None and ent_arr.size > 0) else 0
+
+        # Pre-decode per-frame paired_refs once per cached file to avoid re-unpacking bytes every step.
+        decoded_refs_cache: dict[tuple[str, str, str, int, int, int], PairedRefTensor] = {}
+        frame_paired_refs: list[list[PairedRefTensor]] = []
+        for t_i in range(n_frames):
+            sc = stream_cs[t_i]
+            refs_t: list[PairedRefTensor] = []
+            for pref in sc.get("paired_refs") or []:
+                rw, rh = int(pref["size"][0]), int(pref["size"][1])
+                rgb_sha = str(pref.get("ref_rgb", ""))
+                xyz_sha = str(pref.get("ref_canonical_xyz", ""))
+                mask_sha = str(pref.get("ref_mask", "") or "")
+                eid_val = int(pref.get("entity_id", 0))
+                if rgb_sha not in ref_slices or xyz_sha not in ref_slices:
+                    continue
+                ckey = (rgb_sha, xyz_sha, mask_sha, rw, rh, eid_val)
+                cached_ref = decoded_refs_cache.get(ckey)
+                if cached_ref is None:
+                    rgb_arr = kpb2.unpack_array("f16", ref_slices[rgb_sha][1], [1, rh, rw, 3]).astype(np.float32)
+                    xyz_arr = kpb2.unpack_array("f32", ref_slices[xyz_sha][1], [1, rh, rw, 3]).astype(np.float32)
+                    mask_t = None
+                    if mask_sha and mask_sha in ref_slices:
+                        m_arr = kpb2.unpack_array("u8", ref_slices[mask_sha][1], [1, rh, rw, 1])
+                        mask_t = (
+                            torch.from_numpy(m_arr.astype(np.float32) / 255.0)
+                            .permute(0, 3, 1, 2)
+                            .contiguous()
+                        )
+                    cached_ref = PairedRefTensor(
+                        entity_id=eid_val,
+                        ref_rgb=torch.from_numpy(rgb_arr).permute(0, 3, 1, 2).contiguous(),
+                        ref_canonical_xyz=torch.from_numpy(xyz_arr).permute(0, 3, 1, 2).contiguous(),
+                        ref_mask=mask_t,
+                    )
+                    decoded_refs_cache[ckey] = cached_ref
+                refs_t.append(cached_ref)
+            frame_paired_refs.append(refs_t)
+
         target_indices = [
             t
             for t in range(n_frames)
@@ -455,11 +499,15 @@ class Kpb2SequenceDataset(Dataset):
             "aniso_weighted": aniso_weighted,
             "ref_slices": ref_slices,
             "loaded_arrays": loaded_arrays,
+            "frame_paired_refs": frame_paired_refs,
+            "max_entity_id": max_entity_id,
             "target_indices": target_indices,
         }
-        self._cache[idx] = entry
-        while len(self._cache) > self.max_cached_files:
-            self._cache.popitem(last=False)
+        with self._lock:
+            self._verified.add(idx)
+            self._cache[idx] = entry
+            while len(self._cache) > self.max_cached_files:
+                self._cache.popitem(last=False)
         return entry
 
     def num_frames(self, idx: int) -> int:
@@ -475,7 +523,6 @@ class Kpb2SequenceDataset(Dataset):
         width, height = info["size"]
         sc = info["stream_cs"][t_idx]
         loaded_arrays = info["loaded_arrays"]
-        ref_slices = info["ref_slices"]
 
         def frame_tensor(name: str, dtype: torch.dtype = torch.float32) -> torch.Tensor | None:
             arr = loaded_arrays.get(name)
@@ -488,31 +535,7 @@ class Kpb2SequenceDataset(Dataset):
         policy = sc.get("policy") or {}
         mode = str(policy.get("mode", "forward"))
         role = (sc.get("extra") or {}).get("role")
-        paired_refs: list[PairedRefTensor] = []
-        for pref in sc.get("paired_refs") or []:
-            rw, rh = int(pref["size"][0]), int(pref["size"][1])
-            rgb_item = ref_slices.get(pref.get("ref_rgb", ""))
-            xyz_item = ref_slices.get(pref.get("ref_canonical_xyz", ""))
-            if rgb_item is None or xyz_item is None:
-                continue
-            rgb_arr = kpb2.unpack_array("f16", rgb_item[1], [1, rh, rw, 3]).astype(np.float32)
-            xyz_arr = kpb2.unpack_array("f32", xyz_item[1], [1, rh, rw, 3]).astype(np.float32)
-            mask_t = None
-            if pref.get("ref_mask") in ref_slices:
-                m_arr = kpb2.unpack_array("u8", ref_slices[pref["ref_mask"]][1], [1, rh, rw, 1])
-                mask_t = (
-                    torch.from_numpy(m_arr.astype(np.float32) / 255.0)
-                    .permute(0, 3, 1, 2)
-                    .contiguous()
-                )
-            paired_refs.append(
-                PairedRefTensor(
-                    entity_id=int(pref.get("entity_id", 0)),
-                    ref_rgb=torch.from_numpy(rgb_arr).permute(0, 3, 1, 2).contiguous(),
-                    ref_canonical_xyz=torch.from_numpy(xyz_arr).permute(0, 3, 1, 2).contiguous(),
-                    ref_mask=mask_t,
-                )
-            )
+        paired_refs = list(info["frame_paired_refs"][t_idx])
 
         precision_t = frame_tensor("precision")
         anisotropy_t = frame_tensor("anisotropy")
@@ -537,6 +560,7 @@ class Kpb2SequenceDataset(Dataset):
             "disocclusion": frame_tensor("disocclusion"),
             "canonical_xyz": frame_tensor("canonical_xyz"),
             "entity_id": frame_tensor("entity_id", dtype=torch.long),
+            "_max_entity_id": info["max_entity_id"],
             "paired_refs": paired_refs,
             "mode_id": torch.tensor([MODE_TO_ID.get(mode, 0)], dtype=torch.long),
             "continuity": str((sc.get("clock") or {}).get("continuity", "continuous")),
@@ -984,13 +1008,13 @@ def guided_filter_log_hdr(
     linear_rgb: torch.Tensor,
     *,
     radius: int = 4,
-    eps: float = 0.02,
+    eps: float | torch.Tensor = 0.02,
 ) -> torch.Tensor:
     """Edge-preserving O(HW) Self-Guided Filter (He et al. 2013) in signed log-radiance space.
 
     Strips high-frequency surface micro-texture (`var << eps`) while keeping sharp structural
     and shadow edges (`var >> eps`), yielding a Layer 1+2-like shading proxy without Gaussian blur
-    haloing or fake indirect-pass pollution.
+    haloing or fake indirect-pass pollution. Supports scalar or per-batch `[B, 1, 1, 1]` `eps`.
     """
     _, _, h, w = linear_rgb.shape
     if min(h, w) <= 1:
@@ -1005,10 +1029,148 @@ def guided_filter_log_hdr(
     mean_u = _box(u)
     mean_uu = _box(u * u)
     var_u = torch.clamp(mean_uu - mean_u * mean_u, min=0.0)
-    a = var_u / (var_u + max(float(eps), 1e-6))
+    eps_t = torch.clamp(eps, min=1e-6) if isinstance(eps, torch.Tensor) else max(float(eps), 1e-6)
+    a = var_u / (var_u + eps_t)
     b = (1.0 - a) * mean_u
     u_base = _box(a) * u + _box(b)
     return torch.clamp(LogRadianceCodec.decode(u_base), min=1e-4)
+
+
+def prepare_homography_grids_batched(
+    h: int,
+    w: int,
+    scale_min: torch.Tensor,
+    scale_max: torch.Tensor,
+    theta: torch.Tensor,
+    out_rot: torch.Tensor,
+    persp_x: torch.Tensor,
+    persp_y: torch.Tensor,
+    *,
+    supersample: int = 4,
+    dtype: torch.dtype = torch.float32,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, int]:
+    """Precompute batched projective homography analytical pullback `G = J^T J` and sampling grids.
+
+    Accepts 1D `[B]` parameter tensors on target device and returns:
+      - `anisotropy`: `[B, 3, H, W]` exact analytical `(g11, g12, g22)`,
+      - `grids_inv`:  `[B, K^2, H, W, 2]` sensor quadrature grids (`H^{-1}`),
+      - `grid_fwd`:   `[B, H, W, 2]` reprojection grid (`H`),
+      - `n_taps`:     `K^2`.
+    """
+    dev = scale_min.device
+    b = int(scale_min.shape[0])
+    cx = 0.5 * float(w - 1)
+    cy = 0.5 * float(h - 1)
+
+    ct, st = torch.cos(theta.float()), torch.sin(theta.float())
+    cp, sp = torch.cos(out_rot.float()), torch.sin(out_rot.float())
+    smin = scale_min.float()
+    smax = scale_max.float()
+
+    # A = R_out @ diag(smin, smax) @ R_neg, computed closed-form across B without tiny 2x2 loops.
+    # R_neg = [[ct, st], [-st, ct]], R_out = [[cp, -sp], [sp, cp]]
+    a00 = cp * smin * ct + sp * smax * st
+    a01 = cp * smin * st - sp * smax * ct
+    a10 = sp * smin * ct - cp * smax * st
+    a11 = sp * smin * st + cp * smax * ct
+
+    px = persp_x.float() / max(float(w), 1.0)
+    py = persp_y.float() / max(float(h), 1.0)
+    zeros = torch.zeros_like(px)
+    ones = torch.ones_like(px)
+
+    m_fwd = torch.stack(
+        [
+            torch.stack([a00, a01, zeros], dim=-1),
+            torch.stack([a10, a11, zeros], dim=-1),
+            torch.stack([px, py, ones], dim=-1),
+        ],
+        dim=1,
+    )  # [B, 3, 3]
+    m_inv = torch.linalg.inv(m_fwd)  # [B, 3, 3]
+
+    ys = torch.arange(h, device=dev, dtype=torch.float32) - cy
+    xs = torch.arange(w, device=dev, dtype=torch.float32) - cx
+    yc, xc = torch.meshgrid(ys, xs, indexing="ij")
+    xc_b = xc.unsqueeze(0)  # [1, H, W]
+    yc_b = yc.unsqueeze(0)
+
+    a00_v, a01_v = a00.view(b, 1, 1), a01.view(b, 1, 1)
+    a10_v, a11_v = a10.view(b, 1, 1), a11.view(b, 1, 1)
+    px_v, py_v = px.view(b, 1, 1), py.view(b, 1, 1)
+
+    # 1. Forward map target -> anchor and exact analytical Jacobian J = d(u, v)/d(x, y).
+    u_p = a00_v * xc_b + a01_v * yc_b
+    v_p = a10_v * xc_b + a11_v * yc_b
+    w_p = torch.clamp(px_v * xc_b + py_v * yc_b + 1.0, min=0.25)
+    inv_w = 1.0 / w_p
+    inv_w2 = inv_w * inv_w
+
+    u_anchor = u_p * inv_w + cx
+    v_anchor = v_p * inv_w + cy
+
+    j00 = (a00_v * w_p - u_p * px_v) * inv_w2
+    j01 = (a01_v * w_p - u_p * py_v) * inv_w2
+    j10 = (a10_v * w_p - v_p * px_v) * inv_w2
+    j11 = (a11_v * w_p - v_p * py_v) * inv_w2
+
+    g11 = j00 * j00 + j10 * j10
+    g12 = j00 * j01 + j10 * j11
+    g22 = j01 * j01 + j11 * j11
+    anisotropy = torch.stack([g11, g12, g22], dim=1).to(dtype=dtype)  # [B, 3, H, W]
+
+    nx_f = (2.0 * (u_anchor + 0.5) / max(1, w)) - 1.0
+    ny_f = (2.0 * (v_anchor + 0.5) / max(1, h)) - 1.0
+    grid_fwd = torch.stack([nx_f, ny_f], dim=-1).to(dtype=dtype)  # [B, H, W, 2]
+
+    # 2. Vectorized K x K sub-pixel sensor quadrature grids [B, K^2, H, W, 2].
+    k_ss = max(1, int(supersample))
+    offs = (torch.arange(k_ss, device=dev, dtype=torch.float32) + 0.5) / float(k_ss) - 0.5
+    du_g, dv_g = torch.meshgrid(offs, offs, indexing="ij")
+    du = du_g.reshape(1, -1, 1, 1)  # [1, Taps, 1, 1]
+    dv = dv_g.reshape(1, -1, 1, 1)
+    n_taps = int(du.shape[1])
+
+    uc = xc.view(1, 1, h, w) + du  # [1, Taps, H, W]
+    vc = yc.view(1, 1, h, w) + dv
+    mi00, mi01, mi02 = m_inv[:, 0, 0].view(b, 1, 1, 1), m_inv[:, 0, 1].view(b, 1, 1, 1), m_inv[:, 0, 2].view(b, 1, 1, 1)
+    mi10, mi11, mi12 = m_inv[:, 1, 0].view(b, 1, 1, 1), m_inv[:, 1, 1].view(b, 1, 1, 1), m_inv[:, 1, 2].view(b, 1, 1, 1)
+    mi20, mi21, mi22 = m_inv[:, 2, 0].view(b, 1, 1, 1), m_inv[:, 2, 1].view(b, 1, 1, 1), m_inv[:, 2, 2].view(b, 1, 1, 1)
+
+    tx_p = mi00 * uc + mi01 * vc + mi02
+    ty_p = mi10 * uc + mi11 * vc + mi12
+    tw_p = torch.clamp(mi20 * uc + mi21 * vc + mi22, min=0.25)
+    src_x = tx_p / tw_p + cx
+    src_y = ty_p / tw_p + cy
+    nx_i = (2.0 * (src_x + 0.5) / max(1, w)) - 1.0
+    ny_i = (2.0 * (src_y + 0.5) / max(1, h)) - 1.0
+    grids_inv = torch.stack([nx_i, ny_i], dim=-1).to(dtype=dtype)  # [B, Taps, H, W, 2]
+    return anisotropy, grids_inv, grid_fwd, n_taps
+
+
+def apply_homography_grids_batched(
+    target_rgb: torch.Tensor,
+    grids_inv: torch.Tensor,
+    grid_fwd: torch.Tensor,
+    n_taps: int,
+) -> torch.Tensor:
+    """Apply precomputed batched supersampled homography capture & reprojection on `[B, 3, H, W]`."""
+    b, c, h, w = target_rgb.shape
+    # Chunk tap dimension when B * n_taps is large so peak VRAM stays tiny while launching 1-4 kernels.
+    tap_chunk = max(1, min(n_taps, max(1, 64 // max(1, b))))
+    anchor_acc = torch.zeros_like(target_rgb)
+    for t0 in range(0, n_taps, tap_chunk):
+        t1 = min(n_taps, t0 + tap_chunk)
+        k_cur = t1 - t0
+        tgt_exp = target_rgb.unsqueeze(1).expand(b, k_cur, c, h, w).reshape(b * k_cur, c, h, w)
+        g_cur = grids_inv[:, t0:t1].reshape(b * k_cur, h, w, 2)
+        sampled = F.grid_sample(tgt_exp, g_cur, mode="bilinear", padding_mode="border", align_corners=False)
+        anchor_acc = anchor_acc + sampled.view(b, k_cur, c, h, w).sum(dim=1)
+    anchor_img = anchor_acc / float(n_taps)
+    footage_rgb = F.grid_sample(
+        anchor_img, grid_fwd, mode="bilinear", padding_mode="border", align_corners=False
+    )
+    return torch.clamp(footage_rgb, min=0.0)
 
 
 def synthesize_homography_footage(
@@ -1030,88 +1192,22 @@ def synthesize_homography_footage(
       - `footage_rgb`: `[1, 3, H, W]` physically resampled linear-HDR observation (no inverse crime),
       - `anisotropy`:  `[1, 3, H, W]` exact analytical pullback metric `G = J^T J = (g11, g12, g22)`.
     """
-    _, _, h, w = target_rgb.shape
+    b, _, h, w = target_rgb.shape
     dev, dt = target_rgb.device, target_rgb.dtype
-    cx = 0.5 * float(w - 1)
-    cy = 0.5 * float(h - 1)
-
-    ct, st = math.cos(theta), math.sin(theta)
-    cp, sp = math.cos(out_rot), math.sin(out_rot)
-    r_neg = torch.tensor([[ct, st], [-st, ct]], device=dev, dtype=torch.float32)
-    r_out = torch.tensor([[cp, -sp], [sp, cp]], device=dev, dtype=torch.float32)
-    s_mat = torch.tensor([[float(scale_min), 0.0], [0.0, float(scale_max)]], device=dev, dtype=torch.float32)
-    a_lin = r_out @ s_mat @ r_neg
-
-    # Mild perspective tilt bounded so projective denominator w' stays strictly positive everywhere.
-    px = float(persp_x) / max(float(w), 1.0)
-    py = float(persp_y) / max(float(h), 1.0)
-    m_fwd = torch.tensor(
-        [
-            [float(a_lin[0, 0]), float(a_lin[0, 1]), 0.0],
-            [float(a_lin[1, 0]), float(a_lin[1, 1]), 0.0],
-            [px, py, 1.0],
-        ],
-        device=dev,
-        dtype=torch.float32,
+    anisotropy, grids_inv, grid_fwd, n_taps = prepare_homography_grids_batched(
+        h,
+        w,
+        torch.full((b,), float(scale_min), device=dev, dtype=torch.float32),
+        torch.full((b,), float(scale_max), device=dev, dtype=torch.float32),
+        torch.full((b,), float(theta), device=dev, dtype=torch.float32),
+        torch.full((b,), float(out_rot), device=dev, dtype=torch.float32),
+        torch.full((b,), float(persp_x), device=dev, dtype=torch.float32),
+        torch.full((b,), float(persp_y), device=dev, dtype=torch.float32),
+        supersample=supersample,
+        dtype=dt,
     )
-    m_inv = torch.linalg.inv(m_fwd)
-
-    ys = torch.arange(h, device=dev, dtype=torch.float32)
-    xs = torch.arange(w, device=dev, dtype=torch.float32)
-    gy, gx = torch.meshgrid(ys, xs, indexing="ij")
-    xc = gx - cx
-    yc = gy - cy
-
-    # 1. Forward map target -> anchor and exact analytical Jacobian J = d(u, v)/d(x, y).
-    u_p = m_fwd[0, 0] * xc + m_fwd[0, 1] * yc
-    v_p = m_fwd[1, 0] * xc + m_fwd[1, 1] * yc
-    w_p = torch.clamp(px * xc + py * yc + 1.0, min=0.25)
-    inv_w = 1.0 / w_p
-    inv_w2 = inv_w * inv_w
-
-    u_anchor = u_p * inv_w + cx
-    v_anchor = v_p * inv_w + cy
-
-    j00 = (m_fwd[0, 0] * w_p - u_p * px) * inv_w2
-    j01 = (m_fwd[0, 1] * w_p - u_p * py) * inv_w2
-    j10 = (m_fwd[1, 0] * w_p - v_p * px) * inv_w2
-    j11 = (m_fwd[1, 1] * w_p - v_p * py) * inv_w2
-
-    g11 = j00 * j00 + j10 * j10
-    g12 = j00 * j01 + j10 * j11
-    g22 = j01 * j01 + j11 * j11
-    anisotropy = torch.stack([g11, g12, g22], dim=0).unsqueeze(0).to(dtype=dt)
-
-    # 2. Capture virtual anchor camera image via K x K sub-pixel integration over anchor pixel squares.
-    k_ss = max(1, int(supersample))
-    offs = (torch.arange(k_ss, device=dev, dtype=torch.float32) + 0.5) / float(k_ss) - 0.5
-    anchor_acc = torch.zeros_like(target_rgb)
-    n_taps = k_ss * k_ss
-    for du in offs.tolist():
-        uc = xc + du
-        for dv in offs.tolist():
-            vc = yc + dv
-            tx_p = m_inv[0, 0] * uc + m_inv[0, 1] * vc + m_inv[0, 2]
-            ty_p = m_inv[1, 0] * uc + m_inv[1, 1] * vc + m_inv[1, 2]
-            tw_p = torch.clamp(m_inv[2, 0] * uc + m_inv[2, 1] * vc + m_inv[2, 2], min=0.25)
-            src_x = tx_p / tw_p + cx
-            src_y = ty_p / tw_p + cy
-            nx = (2.0 * (src_x + 0.5) / max(1, w)) - 1.0
-            ny = (2.0 * (src_y + 0.5) / max(1, h)) - 1.0
-            grid_inv = torch.stack([nx, ny], dim=-1).unsqueeze(0).to(dtype=dt)
-            anchor_acc = anchor_acc + F.grid_sample(
-                target_rgb, grid_inv, mode="bilinear", padding_mode="border", align_corners=False
-            )
-    anchor_img = anchor_acc / float(n_taps)
-
-    # 3. Reproject anchor camera back onto target pixel grid (matching multi-view reprojection).
-    nx_f = (2.0 * (u_anchor + 0.5) / max(1, w)) - 1.0
-    ny_f = (2.0 * (v_anchor + 0.5) / max(1, h)) - 1.0
-    grid_fwd = torch.stack([nx_f, ny_f], dim=-1).unsqueeze(0).to(dtype=dt)
-    footage_rgb = F.grid_sample(
-        anchor_img, grid_fwd, mode="bilinear", padding_mode="border", align_corners=False
-    )
-    return torch.clamp(footage_rgb, min=0.0), anisotropy
+    footage_rgb = apply_homography_grids_batched(target_rgb, grids_inv, grid_fwd, n_taps)
+    return footage_rgb, anisotropy
 
 
 class RealHdrSelfSupervisedDataset(Dataset):
@@ -1130,6 +1226,10 @@ class RealHdrSelfSupervisedDataset(Dataset):
     4. **Non-Trivial Cross-View Relit `paired_refs` + Causal Motion Sequences**: Applies viewpoint
        and exposure/white-balance shifts to `paired_refs` (with 25% ref dropout) and generates
        multi-frame smooth camera trajectories with exact `motion_bwd`, `disocclusion`, and cuts.
+    5. **High-Throughput GPU Synthesis Mode**: Keeps a thread-safe 4 GiB FP16 RAM cache (zero LRU
+       thrashing on Kaggle's 30 GiB RAM), precomputes static `med_lum`, slices compact sub-crops
+       before FP32/EV work, and runs batched physics synthesis directly on CUDA via
+       `prepare_raw_batch_cpu` + `synthesize_batch_on_device`.
     """
 
     def __init__(
@@ -1143,7 +1243,7 @@ class RealHdrSelfSupervisedDataset(Dataset):
         hdr_sampling_weight: float = 3.0,
         ewa_mix_prob: float = 0.30,
         max_short_side: int = 1024,
-        max_cache_bytes: int = 512 * 1024 * 1024,
+        max_cache_bytes: int = 4 * 1024 * 1024 * 1024,
         seed: int = 42,
         deterministic: bool = False,
     ) -> None:
@@ -1173,41 +1273,77 @@ class RealHdrSelfSupervisedDataset(Dataset):
         self.num_hdr_files = sum(1 for p in self.paths if p.suffix.lower() in TRUE_HDR_EXTENSIONS)
         self.num_sdr_files = len(self.paths) - self.num_hdr_files
 
-        # Byte-bounded FP16 LRU cache prevents OOM when scanning 4K/8K HDRI folders on Kaggle.
-        self._cache: OrderedDict[int, tuple[torch.Tensor, bool, int]] = OrderedDict()
+        # Thread-safe byte-bounded FP16 LRU cache storing (ten_f16, is_hdr, nbytes, med_lum).
+        self._cache: OrderedDict[int, tuple[torch.Tensor, bool, int, float]] = OrderedDict()
         self._cache_bytes = 0
         self._bad_indices: set[int] = set()
+        self._lock = threading.Lock()
+        self._grid_cache: dict[tuple[int, int, torch.device], tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = {}
 
     def __len__(self) -> int:
         return len(self.paths)
 
-    def _load_cached(self, idx: int) -> tuple[torch.Tensor, bool]:
+    @staticmethod
+    def _estimate_med_lum(ten_f32: torch.Tensor) -> float:
+        """Compute static scene median luminance once on image load (strided for large 2K frames)."""
+        _, ih, iw = ten_f32.shape
+        stride = 2 if min(ih, iw) >= 512 else 1
+        sub = ten_f32[:, ::stride, ::stride]
+        lum = 0.2126 * sub[0] + 0.7152 * sub[1] + 0.0722 * sub[2]
+        return max(0.02, min(50.0, float(torch.median(lum).item())))
+
+    def _load_cached_f16(self, idx: int) -> tuple[torch.Tensor, bool, float]:
+        """Thread-safe FP16 cached image lookup returning `(img_f16 [3,H,W], is_true_hdr, med_lum)`."""
         n = len(self.paths)
         for attempt in range(min(n, 8)):
             cand = (idx + attempt) % n
-            if cand in self._bad_indices:
-                continue
-            cached = self._cache.get(cand)
-            if cached is not None:
-                self._cache.move_to_end(cand)
-                return cached[0].float(), cached[1]
+            with self._lock:
+                if cand in self._bad_indices:
+                    continue
+                cached = self._cache.get(cand)
+                if cached is not None:
+                    self._cache.move_to_end(cand)
+                    return cached[0], cached[1], cached[3]
             try:
                 ten, is_hdr = load_linear_hdr_image(
                     self.paths[cand], max_short_side=self.max_short_side
                 )
             except Exception:
-                self._bad_indices.add(cand)
+                with self._lock:
+                    self._bad_indices.add(cand)
                 continue
+            med_lum = self._estimate_med_lum(ten)
             ten_f16 = ten.to(dtype=torch.float16)
             nbytes = int(ten_f16.numel() * ten_f16.element_size())
             if nbytes <= self.max_cache_bytes:
-                while self._cache and (self._cache_bytes + nbytes > self.max_cache_bytes):
-                    _, evicted = self._cache.popitem(last=False)
-                    self._cache_bytes -= evicted[2]
-                self._cache[cand] = (ten_f16, is_hdr, nbytes)
-                self._cache_bytes += nbytes
-            return ten, is_hdr
+                with self._lock:
+                    if cand not in self._cache:
+                        while self._cache and (self._cache_bytes + nbytes > self.max_cache_bytes):
+                            _, evicted = self._cache.popitem(last=False)
+                            self._cache_bytes -= evicted[2]
+                        self._cache[cand] = (ten_f16, is_hdr, nbytes, med_lum)
+                        self._cache_bytes += nbytes
+            return ten_f16, is_hdr, med_lum
         raise RuntimeError(f"Failed to decode any valid image from {len(self.paths)} paths")
+
+    def _load_cached(self, idx: int) -> tuple[torch.Tensor, bool]:
+        ten_f16, is_hdr, _ = self._load_cached_f16(idx)
+        return ten_f16.float(), is_hdr
+
+    def warmup_cache(self, max_workers: int = 4) -> int:
+        """Pre-decode images into RAM cache concurrently before GPU training starts."""
+        from concurrent.futures import ThreadPoolExecutor
+
+        loaded = 0
+        with ThreadPoolExecutor(max_workers=max(1, int(max_workers))) as pool:
+            futs = [pool.submit(self._load_cached_f16, i) for i in range(len(self.paths))]
+            for fut in futs:
+                try:
+                    fut.result()
+                    loaded += 1
+                except Exception:
+                    pass
+        return loaded
 
     def _pick_image_index(self, gen: torch.Generator, seq_index: int) -> int:
         if self.deterministic:
@@ -1217,6 +1353,62 @@ class RealHdrSelfSupervisedDataset(Dataset):
             if u <= cw:
                 return idx
         return len(self.paths) - 1
+
+    def _sub_canvas_margin(self) -> tuple[int, int]:
+        """Return `(max_pan, pad_m)` where `pad_m` covers camera pan AND rotated/zoomed `paired_ref`."""
+        h, w = self.height, self.width
+        max_pan = max(4, min(18, min(h, w) // 6))
+        ref_margin = int(math.ceil(0.22 * max(h, w))) + max_pan // 2
+        pad_m = max(max_pan, ref_margin)
+        return max_pan, pad_m
+
+    def _slice_sub_canvas_f16(
+        self, img_f16: torch.Tensor, gen: torch.Generator
+    ) -> tuple[torch.Tensor, int, int]:
+        """Slice a fixed-size `[3, H + 2*pad_m, W + 2*pad_m]` FP16 sub-canvas BEFORE FP32/EV work.
+
+        Cuts memory traffic by ~15-30x relative to processing full 1024x2048 2K HDRIs on CPU.
+        """
+        h, w = self.height, self.width
+        max_pan, pad_m = self._sub_canvas_margin()
+        sub_h = h + 2 * pad_m
+        sub_w = w + 2 * pad_m
+        _, ih, iw = img_f16.shape
+
+        if ih < sub_h or iw < sub_w:
+            sc = max(float(sub_h) / max(1, ih), float(sub_w) / max(1, iw))
+            nh = max(sub_h, int(math.ceil(ih * sc)))
+            nw = max(sub_w, int(math.ceil(iw * sc)))
+            up = F.interpolate(
+                img_f16.float().unsqueeze(0),
+                size=(nh, nw),
+                mode="bilinear",
+                align_corners=False,
+            ).squeeze(0).to(dtype=torch.float16)
+            img_src = up
+            ih, iw = nh, nw
+        else:
+            img_src = img_f16
+
+        x0_max = max(1, iw - sub_w + 1)
+        y0_max = max(1, ih - sub_h + 1)
+        x0 = int(torch.randint(0, x0_max, (1,), generator=gen).item())
+        y0 = int(torch.randint(0, y0_max, (1,), generator=gen).item())
+        sub = img_src[:, y0 : y0 + sub_h, x0 : x0 + sub_w].contiguous()
+        return sub, max_pan, pad_m
+
+    def _get_hw_grid(self, device: torch.device) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        key = (self.height, self.width, device)
+        cached = self._grid_cache.get(key)
+        if cached is not None:
+            return cached
+        ys = torch.arange(self.height, device=device, dtype=torch.float32)
+        xs = torch.arange(self.width, device=device, dtype=torch.float32)
+        gy, gx = torch.meshgrid(ys, xs, indexing="ij")
+        zero_hw = torch.zeros_like(gx)
+        if len(self._grid_cache) < 8:
+            self._grid_cache[key] = (gy, gx, zero_hw)
+        return gy, gx, zero_hw
 
     @staticmethod
     def _build_regime_masks(
@@ -1283,6 +1475,448 @@ class RealHdrSelfSupervisedDataset(Dataset):
         mode_name = "forward" if float(torch.rand((), generator=gen).item()) < 0.7 else "harmonize"
         return prec, sub_m, unobs_m, mode_name
 
+    def prepare_raw_batch_cpu(
+        self,
+        seq_indices: list[int],
+        *,
+        frame_indices_per_item: list[list[int]] | None = None,
+        pin_memory: bool = False,
+    ) -> dict[str, Any]:
+        """Ultra-lightweight CPU batch prep: slices FP16 sub-crops + RNG metadata (~1ms for B=16).
+
+        Designed to run in a background prefetcher thread while the GPU executes the current step,
+        then hand off to `synthesize_batch_on_device()` for 100% batched CUDA physics synthesis.
+        """
+        b = len(seq_indices)
+        h, w = self.height, self.width
+        max_pan, pad_m = self._sub_canvas_margin()
+        max_step = max(1, self.seq_frames - 1)
+
+        sub_imgs: list[torch.Tensor] = []
+        precs: list[torch.Tensor] = []
+        stretched_masks: list[torch.Tensor] = []
+        is_hdr_l: list[bool] = []
+        med_lum_l: list[float] = []
+        hi_gain_l: list[float] = []
+        ev_scale_l: list[float] = []
+        wb_gain_l: list[torch.Tensor] = []
+        flip_h_l: list[bool] = []
+        flip_v_l: list[bool] = []
+        dx_l: list[float] = []
+        dy_l: list[float] = []
+        has_ref_l: list[bool] = []
+        ref_shift_x_l: list[float] = []
+        ref_shift_y_l: list[float] = []
+        ref_ang_l: list[float] = []
+        ref_zoom_l: list[float] = []
+        ref_relight_l: list[torch.Tensor] = []
+        m_ang_l: list[float] = []
+        m_thr_l: list[float] = []
+        use_ewa_l: list[bool] = []
+        s_min_l: list[float] = []
+        s_max_l: list[float] = []
+        theta_l: list[float] = []
+        out_rot_l: list[float] = []
+        persp_x_l: list[float] = []
+        persp_y_l: list[float] = []
+        gf_radius_l: list[int] = []
+        gf_eps_l: list[float] = []
+        base_tint_l: list[torch.Tensor] = []
+        cut_frame_l: list[int] = []
+        mode_id_l: list[int] = []
+        f_idx_rows: list[list[int]] = []
+
+        for bi, seq_idx in enumerate(seq_indices):
+            gen = torch.Generator().manual_seed(self.seed * 1009 + int(seq_idx) * 7919 + 17)
+            img_idx = self._pick_image_index(gen, seq_idx)
+            img_f16, is_true_hdr, med_lum = self._load_cached_f16(img_idx)
+            sub_f16, _, _ = self._slice_sub_canvas_f16(img_f16, gen)
+            sub_imgs.append(sub_f16)
+
+            is_hdr_l.append(is_true_hdr)
+            med_lum_l.append(med_lum)
+            hi_gain = (
+                1.0
+                if is_true_hdr
+                else math.exp(float(torch.empty(()).uniform_(math.log(0.5), math.log(12.0), generator=gen).item()))
+            )
+            hi_gain_l.append(hi_gain)
+            delta_ev = float(torch.empty(()).uniform_(-2.5, 4.5, generator=gen).item())
+            target_med = 0.18 * (2.0**delta_ev)
+            ev_scale_l.append(target_med / max(med_lum, 0.02))
+            wb_gain_l.append(torch.empty((3, 1, 1)).uniform_(0.90, 1.10, generator=gen))
+            flip_h_l.append(float(torch.rand((), generator=gen).item()) < 0.5)
+            flip_v_l.append(float(torch.rand((), generator=gen).item()) < 0.25)
+
+            dx_px = float(torch.empty(()).uniform_(-3.5, 3.5, generator=gen).item())
+            dy_px = float(torch.empty(()).uniform_(-2.5, 2.5, generator=gen).item())
+            dx_px = max(-float(max_pan) / max_step, min(float(max_pan) / max_step, dx_px))
+            dy_px = max(-float(max_pan) / max_step, min(float(max_pan) / max_step, dy_px))
+            dx_l.append(dx_px)
+            dy_l.append(dy_px)
+
+            has_ref = float(torch.rand((), generator=gen).item()) < 0.75
+            has_ref_l.append(has_ref)
+            if has_ref:
+                ref_shift_x_l.append(float(torch.empty(()).uniform_(-0.5 * max_pan, 0.5 * max_pan, generator=gen).item()))
+                ref_shift_y_l.append(float(torch.empty(()).uniform_(-0.5 * max_pan, 0.5 * max_pan, generator=gen).item()))
+                ref_ang_l.append(float(torch.empty(()).uniform_(-0.22, 0.22, generator=gen).item()))
+                ref_zoom_l.append(float(torch.empty(()).uniform_(0.88, 1.14, generator=gen).item()))
+                ref_relight_l.append(torch.empty((3, 1, 1)).uniform_(0.72, 1.35, generator=gen))
+                m_ang_l.append(float(torch.empty(()).uniform_(0.0, 2.0 * math.pi, generator=gen).item()))
+                m_thr_l.append(float(torch.empty(()).uniform_(-0.55, 0.25, generator=gen).item()))
+            else:
+                ref_shift_x_l.append(0.0)
+                ref_shift_y_l.append(0.0)
+                ref_ang_l.append(0.0)
+                ref_zoom_l.append(1.0)
+                ref_relight_l.append(torch.ones((3, 1, 1)))
+                m_ang_l.append(0.0)
+                m_thr_l.append(0.0)
+
+            prec, stretched_mask, _, mode_name = self._build_regime_masks(h, w, gen)
+            precs.append(prec)
+            stretched_masks.append(stretched_mask)
+            mode_id_l.append(MODE_TO_ID[mode_name])
+
+            use_ewa_l.append(float(torch.rand((), generator=gen).item()) < self.ewa_mix_prob)
+            s_min_l.append(float(torch.empty(()).uniform_(0.25, 0.68, generator=gen).item()))
+            s_max_l.append(float(torch.empty(()).uniform_(0.72, 1.02, generator=gen).item()))
+            theta_l.append(float(torch.empty(()).uniform_(0.0, math.pi, generator=gen).item()))
+            out_rot_l.append(float(torch.empty(()).uniform_(-0.35, 0.35, generator=gen).item()))
+            persp_x_l.append(float(torch.empty(()).uniform_(-0.14, 0.14, generator=gen).item()))
+            persp_y_l.append(float(torch.empty(()).uniform_(-0.14, 0.14, generator=gen).item()))
+
+            gf_radius_l.append(int(torch.randint(3, 8, (1,), generator=gen).item()))
+            gf_eps_l.append(
+                math.exp(float(torch.empty(()).uniform_(math.log(0.008), math.log(0.06), generator=gen).item()))
+            )
+            base_tint_l.append(torch.empty((3, 1, 1)).uniform_(0.92, 1.08, generator=gen))
+
+            cut_f = -1
+            if self.seq_frames >= 3 and not self.deterministic and float(torch.rand((), generator=gen).item()) < 0.15:
+                cut_f = int(torch.randint(1, self.seq_frames, (1,), generator=gen).item())
+            cut_frame_l.append(cut_f)
+
+            if frame_indices_per_item is not None:
+                f_idx_rows.append([int(ti) for ti in frame_indices_per_item[bi]])
+            else:
+                f_idx_rows.append(list(range(self.seq_frames)))
+
+        n_t = len(f_idx_rows[0])
+        continuities_per_t: list[list[str]] = []
+        is_cut_per_t: list[list[bool]] = []
+        for ti in range(n_t):
+            c_row: list[str] = []
+            cut_row: list[bool] = []
+            for bi in range(b):
+                t_val = f_idx_rows[bi][ti]
+                ic = (t_val == 0) or (t_val == cut_frame_l[bi])
+                cut_row.append(ic)
+                c_row.append("cut" if ic else "continuous")
+            continuities_per_t.append(c_row)
+            is_cut_per_t.append(cut_row)
+
+        raw: dict[str, Any] = {
+            "sub_imgs": torch.stack(sub_imgs, dim=0),  # [B, 3, H_sub, W_sub] FP16
+            "prec": torch.cat(precs, dim=0),  # [B, 1, H, W] FP32
+            "stretched_mask": torch.cat(stretched_masks, dim=0),  # [B, 1, H, W] bool
+            "is_true_hdr": torch.tensor(is_hdr_l, dtype=torch.bool),
+            "hi_gain": torch.tensor(hi_gain_l, dtype=torch.float32),
+            "ev_scale": torch.tensor(ev_scale_l, dtype=torch.float32),
+            "wb_gain": torch.stack(wb_gain_l, dim=0),  # [B, 3, 1, 1]
+            "flip_h": torch.tensor(flip_h_l, dtype=torch.bool),
+            "flip_v": torch.tensor(flip_v_l, dtype=torch.bool),
+            "dx_px": torch.tensor(dx_l, dtype=torch.float32),
+            "dy_px": torch.tensor(dy_l, dtype=torch.float32),
+            "dx_list": dx_l,
+            "dy_list": dy_l,
+            "has_ref_list": has_ref_l,
+            "ref_shift_x": torch.tensor(ref_shift_x_l, dtype=torch.float32),
+            "ref_shift_y": torch.tensor(ref_shift_y_l, dtype=torch.float32),
+            "ref_ang": torch.tensor(ref_ang_l, dtype=torch.float32),
+            "ref_zoom": torch.tensor(ref_zoom_l, dtype=torch.float32),
+            "ref_relight": torch.stack(ref_relight_l, dim=0),  # [B, 3, 1, 1]
+            "m_ang": torch.tensor(m_ang_l, dtype=torch.float32),
+            "m_thr": torch.tensor(m_thr_l, dtype=torch.float32),
+            "use_exact_ewa": torch.tensor(use_ewa_l, dtype=torch.bool),
+            "s_min": torch.tensor(s_min_l, dtype=torch.float32),
+            "s_max": torch.tensor(s_max_l, dtype=torch.float32),
+            "theta": torch.tensor(theta_l, dtype=torch.float32),
+            "out_rot": torch.tensor(out_rot_l, dtype=torch.float32),
+            "persp_x": torch.tensor(persp_x_l, dtype=torch.float32),
+            "persp_y": torch.tensor(persp_y_l, dtype=torch.float32),
+            "gf_radius_list": gf_radius_l,
+            "gf_eps": torch.tensor(gf_eps_l, dtype=torch.float32).view(b, 1, 1, 1),
+            "base_tint": torch.stack(base_tint_l, dim=0),  # [B, 3, 1, 1]
+            "mode_id": torch.tensor(mode_id_l, dtype=torch.long),
+            "frame_indices": torch.tensor(f_idx_rows, dtype=torch.float32),  # [B, T]
+            "continuities_per_t": continuities_per_t,
+            "is_cut_per_t": is_cut_per_t,
+            "pad_m": pad_m,
+            "n_t": n_t,
+        }
+        if pin_memory and torch.cuda.is_available():
+            for k, v in raw.items():
+                if isinstance(v, torch.Tensor):
+                    raw[k] = v.pin_memory()
+        return raw
+
+    @torch.no_grad()
+    def synthesize_batch_on_device(
+        self,
+        raw: dict[str, Any],
+        device: torch.device | str,
+        projector: MetricNyquistOrthogonalProjector | None = None,
+        *,
+        allow_sync: bool = False,
+    ) -> list[dict[str, Any]]:
+        """Execute 100% batched GPU physics synthesis (EV, guided filter, 16-tap homography, EWA, refs).
+
+        Returns `list[dict]` (length `T`) of collated device-resident frame batches with precomputed
+        `_gates` and GPU-resident `paired_refs` (eliminating CPU synthesis and duplicate `build_gates`).
+        """
+        dev = torch.device(device)
+        proj = projector or self.projector
+        nb = dev.type == "cuda"
+        h, w = self.height, self.width
+        pad_m = int(raw["pad_m"])
+        n_t = int(raw["n_t"])
+
+        sub_imgs = raw["sub_imgs"].to(dev, dtype=torch.float32, non_blocking=nb)  # [B, 3, Hs, Ws]
+        b, _, ih, iw = sub_imgs.shape
+        is_hdr = raw["is_true_hdr"].to(dev, non_blocking=nb).view(b, 1, 1, 1)
+        hi_gain = raw["hi_gain"].to(dev, non_blocking=nb).view(b, 1, 1, 1)
+        ev_scale = raw["ev_scale"].to(dev, non_blocking=nb).view(b, 1, 1, 1)
+        wb_gain = raw["wb_gain"].to(dev, non_blocking=nb)
+
+        # 1. C^1 SDR highlight expansion + exposure-equivariant HDR scaling + random SE(2) flips on GPU.
+        excess = torch.clamp((sub_imgs - 0.80) / 0.20, min=0.0)
+        expanded = torch.clamp(sub_imgs + hi_gain * (excess * excess), min=0.0)
+        img_lin = torch.where(is_hdr, sub_imgs, expanded)
+        img_hdr = torch.clamp(img_lin * ev_scale * wb_gain, min=1e-4, max=2500.0)
+
+        flip_h = raw["flip_h"].to(dev, non_blocking=nb).view(b, 1, 1, 1)
+        flip_v = raw["flip_v"].to(dev, non_blocking=nb).view(b, 1, 1, 1)
+        img_hdr = torch.where(flip_h, torch.flip(img_hdr, dims=(-1,)), img_hdr)
+        img_hdr = torch.where(flip_v, torch.flip(img_hdr, dims=(-2,)), img_hdr)
+
+        gy, gx, zero_hw = self._get_hw_grid(dev)
+        scale_x = 2.0 / max(1.0, float(w - 1))
+        scale_y = 2.0 / max(1.0, float(h - 1))
+
+        # 2. Batched cross-view + relit paired_refs on GPU (ONE F.grid_sample for entire batch!).
+        has_ref_list: list[bool] = raw["has_ref_list"]
+        paired_refs: list[PairedRefTensor] = []
+        if any(has_ref_list):
+            ref_ang = raw["ref_ang"].to(dev, non_blocking=nb).view(b, 1, 1)
+            ref_zoom = raw["ref_zoom"].to(dev, non_blocking=nb).view(b, 1, 1)
+            rc = torch.cos(ref_ang) * ref_zoom
+            rs = torch.sin(ref_ang) * ref_zoom
+            xc_r = (gx - 0.5 * (w - 1)).unsqueeze(0)
+            yc_r = (gy - 0.5 * (h - 1)).unsqueeze(0)
+            rx_img = pad_m + 0.5 * (w - 1) + rc * xc_r - rs * yc_r + raw["ref_shift_x"].to(dev, non_blocking=nb).view(b, 1, 1)
+            ry_img = pad_m + 0.5 * (h - 1) + rs * xc_r + rc * yc_r + raw["ref_shift_y"].to(dev, non_blocking=nb).view(b, 1, 1)
+            rnx = (2.0 * (rx_img + 0.5) / max(1, iw)) - 1.0
+            rny = (2.0 * (ry_img + 0.5) / max(1, ih)) - 1.0
+            rgrid = torch.stack([rnx, rny], dim=-1)
+            ref_rgb_raw = F.grid_sample(
+                img_hdr, rgrid, mode="bilinear", padding_mode="border", align_corners=False
+            )
+            ref_relight = raw["ref_relight"].to(dev, non_blocking=nb)
+            ref_rgb_all = torch.clamp(ref_rgb_raw * ref_relight, min=1e-4, max=2500.0)
+            ref_canon_all = torch.stack(
+                [
+                    (rx_img - pad_m) * scale_x - 1.0,
+                    (ry_img - pad_m) * scale_y - 1.0,
+                    zero_hw.unsqueeze(0).expand(b, -1, -1),
+                ],
+                dim=1,
+            )
+            m_ang = raw["m_ang"].to(dev, non_blocking=nb).view(b, 1, 1)
+            m_thr = raw["m_thr"].to(dev, non_blocking=nb).view(b, 1, 1)
+            m_proj = (gx.unsqueeze(0) * scale_x - 1.0) * torch.cos(m_ang) + (
+                gy.unsqueeze(0) * scale_y - 1.0
+            ) * torch.sin(m_ang)
+            in_bounds_ref = (rnx.abs() <= 1.0) & (rny.abs() <= 1.0)
+            ref_mask_all = ((m_proj >= m_thr) & in_bounds_ref).to(torch.float32).unsqueeze(1)
+
+            for bi, active_ref in enumerate(has_ref_list):
+                if active_ref:
+                    paired_refs.append(
+                        PairedRefTensor(
+                            entity_id=1 + bi * 16,
+                            ref_rgb=ref_rgb_all[bi : bi + 1],
+                            ref_canonical_xyz=ref_canon_all[bi : bi + 1],
+                            ref_mask=ref_mask_all[bi : bi + 1],
+                            batch_idx=bi,
+                            batch_size=b,
+                        )
+                    )
+
+        # 3. Frame-invariant regimes, homography grids, anisotropy, and Metric-Nyquist gates (ONCE per batch!).
+        prec = raw["prec"].to(dev, non_blocking=nb)
+        stretched_mask = raw["stretched_mask"].to(dev, non_blocking=nb)
+        obs_bool = prec > 0.0
+        footage_alpha = obs_bool.to(dtype=torch.float32)
+
+        s_min = raw["s_min"].to(dev, non_blocking=nb)
+        s_max = raw["s_max"].to(dev, non_blocking=nb)
+        theta = raw["theta"].to(dev, non_blocking=nb)
+        out_rot = raw["out_rot"].to(dev, non_blocking=nb)
+        persp_x = raw["persp_x"].to(dev, non_blocking=nb)
+        persp_y = raw["persp_y"].to(dev, non_blocking=nb)
+        use_exact_ewa = raw["use_exact_ewa"].to(dev, non_blocking=nb).view(b, 1, 1, 1)
+
+        aniso_homog, grids_inv, grid_fwd, n_taps = prepare_homography_grids_batched(
+            h, w, s_min, s_max, theta, out_rot, persp_x, persp_y, supersample=4, dtype=torch.float32
+        )
+
+        # Exact-EWA rotated anisotropy tensor [B, 3, H, W]
+        ct_e, st_e = torch.cos(theta).view(b, 1, 1), torch.sin(theta).view(b, 1, 1)
+        lmin_e = (s_min * s_min).view(b, 1, 1)
+        lmax_e = (s_max * s_max).view(b, 1, 1)
+        g11_e = lmin_e * ct_e * ct_e + lmax_e * st_e * st_e
+        g12_e = (lmin_e - lmax_e) * ct_e * st_e
+        g22_e = lmin_e * st_e * st_e + lmax_e * ct_e * ct_e
+        aniso_ewa_vals = torch.stack([g11_e, g12_e, g22_e], dim=1).expand(b, 3, h, w)
+
+        obs_f = obs_bool[:, 0].to(torch.float32)
+        aniso_id = torch.stack([obs_f, torch.zeros_like(obs_f), obs_f], dim=1)
+        aniso_sub = torch.where(use_exact_ewa, aniso_ewa_vals, aniso_homog)
+        aniso_f = torch.where(stretched_mask.expand(b, 3, h, w), aniso_sub, aniso_id)
+
+        gates = proj.build_gates(
+            prec,
+            aniso_f,
+            (h, w),
+            b,
+            dev,
+            torch.float32,
+            preserve_threshold=5.0,
+            use_nyquist=True,
+            allow_sync=allow_sync,
+        )
+
+        # Disjoint entity IDs matching `paired_refs` (1 + bi * 16)
+        entity_id = (
+            torch.arange(b, device=dev, dtype=torch.long).mul(16).add(1).view(b, 1, 1, 1).expand(b, 1, h, w).contiguous()
+        )
+        mode_id = raw["mode_id"].to(dev, non_blocking=nb)
+        dx_px = raw["dx_px"].to(dev, non_blocking=nb)
+        dy_px = raw["dy_px"].to(dev, non_blocking=nb)
+        dx_list: list[float] = raw["dx_list"]
+        dy_list: list[float] = raw["dy_list"]
+        gf_radius_list: list[int] = raw["gf_radius_list"]
+        gf_eps = raw["gf_eps"].to(dev, non_blocking=nb)
+        base_tint = raw["base_tint"].to(dev, non_blocking=nb)
+        frame_indices = raw["frame_indices"].to(dev, non_blocking=nb)  # [B, T]
+
+        # Group batch indices by guided-filter radius (at most 5 tiny buckets 3..7).
+        rad_groups: dict[int, list[int]] = {}
+        for bi, rv in enumerate(gf_radius_list):
+            rad_groups.setdefault(rv, []).append(bi)
+
+        out_frames: list[dict[str, Any]] = []
+        sub_mask3 = gates["sub_nyquist"].expand(b, 3, h, w)
+        for ti in range(n_t):
+            t_vals = frame_indices[:, ti]  # [B]
+            shift_x = (t_vals * dx_px).view(b, 1, 1)
+            shift_y = (t_vals * dy_px).view(b, 1, 1)
+
+            src_x = pad_m + gx.unsqueeze(0) + shift_x
+            src_y = pad_m + gy.unsqueeze(0) + shift_y
+            nx = (2.0 * (src_x + 0.5) / max(1, iw)) - 1.0
+            ny = (2.0 * (src_y + 0.5) / max(1, ih)) - 1.0
+            grid = torch.stack([nx, ny], dim=-1)
+            target_rgb = torch.clamp(
+                F.grid_sample(img_hdr, grid, mode="bilinear", padding_mode="border", align_corners=False),
+                min=1e-4,
+            )
+
+            # Batched GPU Self-Guided Filter (grouped by integer radius 3..7).
+            if len(rad_groups) == 1:
+                r_only = next(iter(rad_groups))
+                direct_rgb = torch.clamp(
+                    guided_filter_log_hdr(target_rgb, radius=r_only, eps=gf_eps) * base_tint,
+                    min=1e-4,
+                )
+            else:
+                direct_rgb = torch.empty_like(target_rgb)
+                for r_val, idxs in rad_groups.items():
+                    direct_rgb[idxs] = torch.clamp(
+                        guided_filter_log_hdr(target_rgb[idxs], radius=r_val, eps=gf_eps[idxs]) * base_tint[idxs],
+                        min=1e-4,
+                    )
+
+            # Batched GPU projective homography (70%) + Triton EWA (30%), preserving exact hard_lock!
+            degraded_homog = apply_homography_grids_batched(target_rgb, grids_inv, grid_fwd, n_taps)
+            if gates["has_sub_nyquist"]:
+                degraded_ewa = proj.apply_ewa(target_rgb, gates["ewa_weights"], gates["gather_indices"])
+            else:
+                degraded_ewa = target_rgb
+            degraded = torch.where(use_exact_ewa, degraded_ewa, degraded_homog)
+            footage_rgb = torch.where(sub_mask3, degraded, target_rgb) * footage_alpha
+
+            # Vectorized backward optical flow & border disocclusion on GPU (zero per-item kernel launches).
+            is_cut_row: list[bool] = raw["is_cut_per_t"][ti]
+            cont_row: list[str] = raw["continuities_per_t"][ti]
+            not_cut = (
+                ~torch.tensor(is_cut_row, device=dev, dtype=torch.bool)
+            ).to(torch.float32).view(b, 1, 1, 1)
+            motion_bwd = (
+                torch.cat([dx_px.view(b, 1, 1, 1), dy_px.view(b, 1, 1, 1)], dim=1)
+                .expand(b, 2, h, w)
+                * not_cut
+            )
+            sx_t = torch.ceil(dx_px.abs()).view(b, 1, 1)
+            sy_t = torch.ceil(dy_px.abs()).view(b, 1, 1)
+            dis_x = torch.where(
+                dx_px.view(b, 1, 1) > 0.0,
+                gx.unsqueeze(0) >= (float(w) - sx_t),
+                gx.unsqueeze(0) < sx_t,
+            ) & (sx_t > 0.0)
+            dis_y = torch.where(
+                dy_px.view(b, 1, 1) > 0.0,
+                gy.unsqueeze(0) >= (float(h) - sy_t),
+                gy.unsqueeze(0) < sy_t,
+            ) & (sy_t > 0.0)
+            disocc = (dis_x | dis_y).to(torch.float32).unsqueeze(1) * not_cut
+
+            canonical_xyz = torch.stack(
+                [
+                    (gx.unsqueeze(0) + shift_x) * scale_x - 1.0,
+                    (gy.unsqueeze(0) + shift_y) * scale_y - 1.0,
+                    zero_hw.unsqueeze(0).expand(b, -1, -1),
+                ],
+                dim=1,
+            )
+
+            out_frames.append(
+                {
+                    "direct_radiance": direct_rgb,
+                    "target_rgb": target_rgb,
+                    "footage_rgb": footage_rgb,
+                    "footage_alpha": footage_alpha,
+                    "precision": prec,
+                    "anisotropy": aniso_f,
+                    "motion_bwd": motion_bwd,
+                    "disocclusion": disocc,
+                    "canonical_xyz": canonical_xyz,
+                    "entity_id": entity_id,
+                    "_max_entity_id": 1 + (b - 1) * 16,
+                    "paired_refs": paired_refs,
+                    "mode_id": mode_id,
+                    "continuity": cont_row[0],
+                    "continuities": cont_row,
+                    "preserve_threshold": 5.0,
+                    "y_obs_already_filtered": True,
+                    "role": "target",
+                    "_gates": gates,
+                }
+            )
+        return out_frames
+
     def sample_sequence(
         self,
         seq_index: int,
@@ -1294,18 +1928,20 @@ class RealHdrSelfSupervisedDataset(Dataset):
         gen = torch.Generator().manual_seed(self.seed * 1009 + int(seq_index) * 7919 + 17)
         dev = torch.device(device)
         img_idx = self._pick_image_index(gen, seq_index)
-        img_lin, is_true_hdr = self._load_cached(img_idx)  # [3, H_img, W_img] FP32
+        img_f16, is_true_hdr, med_lum = self._load_cached_f16(img_idx)
+
+        # Slice compact sub-canvas FIRST (avoids FP32/EV/flip over full 2K panoramas).
+        sub_f16, max_pan, pad_m = self._slice_sub_canvas_f16(img_f16, gen)
+        img_lin = sub_f16.float()
 
         # 1. Exposure-equivariant linear HDR scaling + smooth C^1 highlight expansion for SDR.
         if not is_true_hdr:
             hi_gain = math.exp(float(torch.empty(()).uniform_(math.log(0.5), math.log(12.0), generator=gen).item()))
             img_lin = expand_sdr_highlights_to_hdr(img_lin, highlight_gain=hi_gain, threshold=0.80)
 
-        lum = 0.2126 * img_lin[0] + 0.7152 * img_lin[1] + 0.0722 * img_lin[2]
-        med_lum = max(0.02, min(50.0, float(torch.median(lum).item())))
         delta_ev = float(torch.empty(()).uniform_(-2.5, 4.5, generator=gen).item())
         target_med = 0.18 * (2.0**delta_ev)
-        ev_scale = target_med / med_lum
+        ev_scale = target_med / max(med_lum, 0.02)
         wb_gain = torch.empty((3, 1, 1)).uniform_(0.90, 1.10, generator=gen)
         img_hdr = torch.clamp(img_lin * ev_scale * wb_gain, min=1e-4, max=2500.0)
 
@@ -1315,44 +1951,25 @@ class RealHdrSelfSupervisedDataset(Dataset):
         if float(torch.rand((), generator=gen).item()) < 0.25:
             img_hdr = torch.flip(img_hdr, dims=(-2,))
 
-        # Ensure parent canvas has margin for multi-frame camera motion + cross-view paired_ref crop.
         h, w = self.height, self.width
-        max_pan = max(4, min(18, min(h, w) // 6))
-        need_h = h + 2 * max_pan
-        need_w = w + 2 * max_pan
         _, ih, iw = img_hdr.shape
-        if ih < need_h or iw < need_w:
-            sc = max(float(need_h) / max(1, ih), float(need_w) / max(1, iw))
-            img_hdr = F.interpolate(
-                img_hdr.unsqueeze(0),
-                size=(max(need_h, int(math.ceil(ih * sc))), max(need_w, int(math.ceil(iw * sc)))),
-                mode="bilinear",
-                align_corners=False,
-            ).squeeze(0)
-            _, ih, iw = img_hdr.shape
-
-        # Random crop center inside valid motion margin.
-        cx0 = int(torch.randint(max_pan, max(max_pan + 1, iw - w - max_pan + 1), (1,), generator=gen).item())
-        cy0 = int(torch.randint(max_pan, max(max_pan + 1, ih - h - max_pan + 1), (1,), generator=gen).item())
+        cx0, cy0 = pad_m, pad_m
         dx_px = float(torch.empty(()).uniform_(-3.5, 3.5, generator=gen).item())
         dy_px = float(torch.empty(()).uniform_(-2.5, 2.5, generator=gen).item())
 
-        # Clamp velocity so all frames remain strictly inside parent image.
+        # Clamp velocity so all frames remain strictly inside sub-canvas.
         max_step = max(1, self.seq_frames - 1)
         dx_px = max(-float(max_pan) / max_step, min(float(max_pan) / max_step, dx_px))
         dy_px = max(-float(max_pan) / max_step, min(float(max_pan) / max_step, dy_px))
 
         # Shared canonical surface coordinate grid in metres (normalized [-1, 1] over crop).
-        ys = torch.arange(h, dtype=torch.float32)
-        xs = torch.arange(w, dtype=torch.float32)
-        gy, gx = torch.meshgrid(ys, xs, indexing="ij")
-        zero_hw = torch.zeros_like(gx)
+        gy, gx, zero_hw = self._get_hw_grid(torch.device("cpu"))
         scale_x = 2.0 / max(1.0, float(w - 1))
         scale_y = 2.0 / max(1.0, float(h - 1))
 
         def _extract_frame(shift_x: float, shift_y: float) -> torch.Tensor:
-            src_x = (cx0 + gx + shift_x)
-            src_y = (cy0 + gy + shift_y)
+            src_x = cx0 + gx + shift_x
+            src_y = cy0 + gy + shift_y
             nx = (2.0 * (src_x + 0.5) / max(1, iw)) - 1.0
             ny = (2.0 * (src_y + 0.5) / max(1, ih)) - 1.0
             grid = torch.stack([nx, ny], dim=-1).unsqueeze(0)
@@ -1381,13 +1998,11 @@ class RealHdrSelfSupervisedDataset(Dataset):
             ref_rgb_raw = F.grid_sample(
                 img_hdr.unsqueeze(0), rgrid, mode="bilinear", padding_mode="border", align_corners=False
             )
-            # Random illumination/white-balance change so CanonicalRefFusion cannot trivially copy-paste.
             ref_relight = torch.empty((1, 3, 1, 1)).uniform_(0.72, 1.35, generator=gen)
             ref_rgb = torch.clamp(ref_rgb_raw * ref_relight, min=1e-4, max=2500.0)
             ref_canon = torch.stack(
                 [(rx_img - cx0) * scale_x - 1.0, (ry_img - cy0) * scale_y - 1.0, zero_hw], dim=0
             ).unsqueeze(0)
-            # Partial visibility mask covering valid in-bounds pixels (45%..85% of the reference frame).
             m_ang = float(torch.empty(()).uniform_(0.0, 2.0 * math.pi, generator=gen).item())
             m_thr = float(torch.empty(()).uniform_(-0.55, 0.25, generator=gen).item())
             m_proj = (gx * scale_x - 1.0) * math.cos(m_ang) + (gy * scale_y - 1.0) * math.sin(m_ang)
@@ -1403,7 +2018,7 @@ class RealHdrSelfSupervisedDataset(Dataset):
             )
 
         # Sample per-sequence spatial regimes, homography / EWA parameters, guided filter, & cut.
-        prec, stretched_mask, unobs_mask, mode_name = self._build_regime_masks(h, w, gen)
+        prec, stretched_mask, _, mode_name = self._build_regime_masks(h, w, gen)
         use_exact_ewa = float(torch.rand((), generator=gen).item()) < self.ewa_mix_prob
         s_min = float(torch.empty(()).uniform_(0.25, 0.68, generator=gen).item())
         s_max = float(torch.empty(()).uniform_(0.72, 1.02, generator=gen).item())
@@ -1423,84 +2038,100 @@ class RealHdrSelfSupervisedDataset(Dataset):
         footage_alpha = (prec > 0.0).to(dtype=torch.float32)
         entity_id = torch.ones((1, 1, h, w), dtype=torch.long)
         mode_t = torch.tensor([MODE_TO_ID[mode_name]], dtype=torch.long)
-
-        # For exact EWA branch, precompute the rotated anisotropy metric tensor once.
-        aniso_ewa = torch.zeros((1, 3, h, w), dtype=torch.float32)
         obs_bool = prec > 0.0
-        aniso_ewa[:, 0] = obs_bool[:, 0].to(torch.float32)
-        aniso_ewa[:, 2] = obs_bool[:, 0].to(torch.float32)
-        ct_e, st_e = math.cos(theta), math.sin(theta)
-        lmin_e, lmax_e = s_min * s_min, s_max * s_max
-        g11_e = lmin_e * ct_e * ct_e + lmax_e * st_e * st_e
-        g12_e = (lmin_e - lmax_e) * ct_e * st_e
-        g22_e = lmin_e * st_e * st_e + lmax_e * ct_e * ct_e
-        sm2d = stretched_mask[:, 0]
-        aniso_ewa[:, 0] = torch.where(sm2d, torch.full_like(aniso_ewa[:, 0], g11_e), aniso_ewa[:, 0])
-        aniso_ewa[:, 1] = torch.where(sm2d, torch.full_like(aniso_ewa[:, 1], g12_e), aniso_ewa[:, 1])
-        aniso_ewa[:, 2] = torch.where(sm2d, torch.full_like(aniso_ewa[:, 2], g22_e), aniso_ewa[:, 2])
+
+        # Hoist frame-invariant anisotropy, homography grids, and EWA gates OUTSIDE the frame loop!
+        has_stretched = bool(stretched_mask.any())
+        homog_cache: tuple[torch.Tensor, torch.Tensor, int] | None = None
+        gates_tmp: dict[str, Any] | None = None
+        if has_stretched:
+            if use_exact_ewa:
+                aniso_f = torch.zeros((1, 3, h, w), dtype=torch.float32)
+                aniso_f[:, 0] = obs_bool[:, 0].to(torch.float32)
+                aniso_f[:, 2] = obs_bool[:, 0].to(torch.float32)
+                ct_e, st_e = math.cos(theta), math.sin(theta)
+                lmin_e, lmax_e = s_min * s_min, s_max * s_max
+                g11_e = lmin_e * ct_e * ct_e + lmax_e * st_e * st_e
+                g12_e = (lmin_e - lmax_e) * ct_e * st_e
+                g22_e = lmin_e * st_e * st_e + lmax_e * ct_e * ct_e
+                sm2d = stretched_mask[:, 0]
+                aniso_f[:, 0] = torch.where(sm2d, torch.full_like(aniso_f[:, 0], g11_e), aniso_f[:, 0])
+                aniso_f[:, 1] = torch.where(sm2d, torch.full_like(aniso_f[:, 1], g12_e), aniso_f[:, 1])
+                aniso_f[:, 2] = torch.where(sm2d, torch.full_like(aniso_f[:, 2], g22_e), aniso_f[:, 2])
+            else:
+                aniso_homog, grids_inv, grid_fwd, n_taps = prepare_homography_grids_batched(
+                    h,
+                    w,
+                    torch.tensor([s_min]),
+                    torch.tensor([s_max]),
+                    torch.tensor([theta]),
+                    torch.tensor([out_rot]),
+                    torch.tensor([persp_x]),
+                    torch.tensor([persp_y]),
+                    supersample=4,
+                    dtype=torch.float32,
+                )
+                homog_cache = (grids_inv, grid_fwd, n_taps)
+                aniso_id = torch.zeros((1, 3, h, w), dtype=torch.float32)
+                aniso_id[:, 0] = obs_bool[:, 0].to(torch.float32)
+                aniso_id[:, 2] = obs_bool[:, 0].to(torch.float32)
+                aniso_f = torch.where(stretched_mask.expand_as(aniso_homog), aniso_homog, aniso_id)
+            gates_tmp = self.projector.build_gates(
+                prec, aniso_f, (h, w), 1, torch.device("cpu"), torch.float32, preserve_threshold=5.0
+            )
+        else:
+            aniso_f = torch.zeros((1, 3, h, w), dtype=torch.float32)
+            aniso_f[:, 0] = obs_bool[:, 0].to(torch.float32)
+            aniso_f[:, 2] = obs_bool[:, 0].to(torch.float32)
 
         t_list = list(range(self.seq_frames)) if frame_indices is None else [int(ti) for ti in frame_indices]
         seq: list[dict[str, Any]] = []
+        dev_refs = [
+            PairedRefTensor(
+                entity_id=r.entity_id,
+                ref_rgb=r.ref_rgb.to(dev),
+                ref_canonical_xyz=r.ref_canonical_xyz.to(dev),
+                ref_mask=r.ref_mask.to(dev) if r.ref_mask is not None else None,
+            )
+            for r in paired_refs
+        ]
+        prec_dev = prec.to(dev)
+        aniso_dev = aniso_f.to(dev)
+        alpha_dev = footage_alpha.to(dev)
+        ent_dev = entity_id.to(dev)
+        mode_dev = mode_t.to(dev)
+
         for t_idx in t_list:
             shift_x = float(t_idx) * dx_px
             shift_y = float(t_idx) * dy_px
             target_rgb = _extract_frame(shift_x, shift_y)  # [1, 3, H, W]
 
-            # Edge-preserving Layer 1+2 proxy base (preserves sharp geometry/shadows, strips micro-texture).
             direct_rgb = torch.clamp(
                 guided_filter_log_hdr(target_rgb, radius=gf_radius, eps=gf_eps) * base_tint,
                 min=1e-4,
             )
 
-            # Synthesize sub-Nyquist footage via projective homography resampling (70%) or exact EWA (30%).
-            if bool(stretched_mask.any()):
+            if has_stretched and gates_tmp is not None:
                 if use_exact_ewa:
-                    aniso_f = aniso_ewa
-                    gates_tmp = self.projector.build_gates(
-                        prec, aniso_f, (h, w), 1, torch.device("cpu"), torch.float32, preserve_threshold=5.0
-                    )
                     degraded = (
                         self.projector.apply_ewa(target_rgb, gates_tmp["ewa_weights"], gates_tmp["gather_indices"])
                         if gates_tmp["has_sub_nyquist"]
                         else target_rgb.clone()
                     )
                 else:
-                    degraded, aniso_homog = synthesize_homography_footage(
-                        target_rgb,
-                        scale_min=s_min,
-                        scale_max=s_max,
-                        theta=theta,
-                        out_rot=out_rot,
-                        persp_x=persp_x,
-                        persp_y=persp_y,
-                        supersample=4,
-                    )
-                    # Blend homography metric strictly on stretched pixels, identity on well-sampled, 0 on unobs.
-                    aniso_id = torch.zeros((1, 3, h, w), dtype=torch.float32)
-                    aniso_id[:, 0] = obs_bool[:, 0].to(torch.float32)
-                    aniso_id[:, 2] = obs_bool[:, 0].to(torch.float32)
-                    aniso_f = torch.where(stretched_mask.expand_as(aniso_homog), aniso_homog, aniso_id)
-                    gates_tmp = self.projector.build_gates(
-                        prec, aniso_f, (h, w), 1, torch.device("cpu"), torch.float32, preserve_threshold=5.0
-                    )
-                # Preserve exact target_rgb on hard-locked well-sampled pixels so E_obs == 0 holds identically.
+                    assert homog_cache is not None
+                    degraded = apply_homography_grids_batched(target_rgb, *homog_cache)
                 footage_rgb = torch.where(gates_tmp["sub_nyquist"].expand_as(target_rgb), degraded, target_rgb)
                 footage_rgb = footage_rgb * footage_alpha
             else:
-                aniso_f = torch.zeros((1, 3, h, w), dtype=torch.float32)
-                aniso_f[:, 0] = obs_bool[:, 0].to(torch.float32)
-                aniso_f[:, 2] = obs_bool[:, 0].to(torch.float32)
                 footage_rgb = target_rgb * footage_alpha
 
             is_cut = (t_idx == 0) or (t_idx == cut_frame)
             motion_bwd = torch.zeros((1, 2, h, w), dtype=torch.float32)
             disocc = torch.zeros((1, 1, h, w), dtype=torch.float32)
             if not is_cut:
-                # Frame t samples parent image at (x + t*dx, y + t*dy); the same surface point in
-                # frame t-1 sits at x' = x + dx_px, y' = y + dy_px, matching warp_feature_backward(x + flow).
                 motion_bwd[:, 0] = dx_px
                 motion_bwd[:, 1] = dy_px
-                # Exact newly entered border strip from camera motion (where x + dx_px falls outside [0, w-1]).
                 sx = max(0, int(math.ceil(abs(dx_px))))
                 sy = max(0, int(math.ceil(abs(dy_px))))
                 if sx > 0:
@@ -1522,24 +2153,16 @@ class RealHdrSelfSupervisedDataset(Dataset):
                 "direct_radiance": direct_rgb.to(dev),
                 "target_rgb": target_rgb.to(dev),
                 "footage_rgb": footage_rgb.to(dev),
-                "footage_alpha": footage_alpha.to(dev),
-                "precision": prec.to(dev),
-                "anisotropy": aniso_f.to(dev),
+                "footage_alpha": alpha_dev,
+                "precision": prec_dev,
+                "anisotropy": aniso_dev,
                 "motion_bwd": motion_bwd.to(dev),
                 "disocclusion": disocc.to(dev),
                 "canonical_xyz": canonical_xyz.to(dev),
-                "entity_id": entity_id.to(dev),
+                "entity_id": ent_dev,
                 "_max_entity_id": 1,
-                "paired_refs": [
-                    PairedRefTensor(
-                        entity_id=r.entity_id,
-                        ref_rgb=r.ref_rgb.to(dev),
-                        ref_canonical_xyz=r.ref_canonical_xyz.to(dev),
-                        ref_mask=r.ref_mask.to(dev) if r.ref_mask is not None else None,
-                    )
-                    for r in paired_refs
-                ],
-                "mode_id": mode_t.to(dev),
+                "paired_refs": dev_refs,
+                "mode_id": mode_dev,
                 "continuity": "cut" if is_cut else "continuous",
                 "preserve_threshold": 5.0,
                 "y_obs_already_filtered": True,
@@ -1551,4 +2174,3 @@ class RealHdrSelfSupervisedDataset(Dataset):
 
     def __getitem__(self, idx: int) -> list[dict[str, Any]]:
         return self.sample_sequence(idx)
-

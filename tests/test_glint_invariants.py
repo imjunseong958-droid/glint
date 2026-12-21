@@ -1634,4 +1634,262 @@ def test_kpb2_wire_format_matches_industrial_kerf_64b_header() -> None:
         )
 
 
+def test_phase_abc_triton_adjoint_formula_fused_solve_and_bmm_fno() -> None:
+    """Verify exact mathematical parity for Phase A+B+C projector & F-FNO optimizations:
+    1. Exact gather-only replicate-padding EWA adjoint formula (used by Triton `_ewa_adjoint_kernel`)
+       matches `apply_ewa_adjoint` and inner product `<y, L_G x> == <L_G^T y, x>` on 1x1, odd, even shapes.
+    2. `batched_dot_fp64` matches exact float64 inner products for `groups=1` and `groups=2`.
+    3. Fused 6-channel `sample_bridge_noise_and_project` matches separate `project_velocity` to `< 1e-5`
+       under both `linear_hdr_tangent=True` and `False`, with exact zero noise on `hard_lock`.
+    4. cuBLAS `torch.bmm` `SpectralFnoBlock2d` matches exact complex matmul and works on `channels_last`.
+    """
+    from glint.model import SpectralFnoBlock2d
+    from glint.triton_ops import batched_dot_fp64
 
+    torch.manual_seed(77)
+
+    def _ref_gather_adjoint(y: torch.Tensor, w: torch.Tensor, radius: int) -> torch.Tensor:
+        """Pure-PyTorch mirror of `_ewa_adjoint_kernel`'s exact replicate-padding gather formula."""
+        b, c, h, w_dim = y.shape
+        k = 2 * radius + 1
+        out = torch.zeros_like(y)
+        for row in range(h):
+            for col in range(w_dim):
+                acc = torch.zeros((b, c), dtype=y.dtype, device=y.device)
+                for iy in range(k):
+                    dy = iy - radius
+                    ro_lo = 0 if row == 0 else (max(0, h - 1 - dy) if row == h - 1 else row - dy)
+                    ro_hi = (h - 1) if row == h - 1 else (min(h - 1, -dy) if row == 0 else row - dy)
+                    ro_lo = max(ro_lo, 0)
+                    ro_hi = min(ro_hi, h - 1)
+                    for ix in range(k):
+                        dx = ix - radius
+                        tap = iy * k + ix
+                        co_lo = 0 if col == 0 else (max(0, w_dim - 1 - dx) if col == w_dim - 1 else col - dx)
+                        co_hi = (w_dim - 1) if col == w_dim - 1 else (min(w_dim - 1, -dx) if col == 0 else col - dx)
+                        co_lo = max(co_lo, 0)
+                        co_hi = min(co_hi, w_dim - 1)
+                        for ry in range(radius + 1):
+                            ro = ro_lo + ry
+                            if ro > ro_hi:
+                                continue
+                            for rx in range(radius + 1):
+                                co = co_lo + rx
+                                if co > co_hi:
+                                    continue
+                                acc = acc + w[:, tap, ro, co].unsqueeze(1) * y[:, :, ro, co]
+                out[:, :, row, col] = acc
+        return out
+
+    proj = MetricNyquistOrthogonalProjector(radius=2, prior_tau=1.0)
+    for h, w_dim in ((1, 1), (2, 3), (3, 5), (7, 9)):
+        x = torch.randn(2, 3, h, w_dim)
+        y = torch.randn(2, 3, h, w_dim)
+        aniso = torch.zeros(2, 3, h, w_dim)
+        aniso[:, 0] = 0.25
+        aniso[:, 1] = 0.12
+        aniso[:, 2] = 0.85
+        prec = torch.full((2, 1, h, w_dim), 10.0)
+        gates = proj.build_gates(prec, aniso, (h, w_dim), 2, torch.device("cpu"), torch.float32, preserve_threshold=5.0)
+        adj_exact = proj.apply_ewa_adjoint(y, gates["ewa_weights"], gates["gather_indices"])
+        adj_gather = _ref_gather_adjoint(y, gates["ewa_weights"], radius=2)
+        assert (adj_exact - adj_gather).abs().max().item() < 1e-5
+        lhs = (y * proj.apply_ewa(x, gates["ewa_weights"], gates["gather_indices"])).double().sum().item()
+        rhs = (adj_gather * x).double().sum().item()
+        assert abs(lhs - rhs) / max(abs(lhs), 1.0) < 1e-5
+
+    # 2. `batched_dot_fp64` parity for groups=1 and groups=2 (FP32 mul + FP64 acc).
+    a = torch.randn(2, 6, 16, 16)
+    b = torch.randn(2, 6, 16, 16)
+    d1 = batched_dot_fp64(a, b, groups=1)
+    d1_exact = torch.sum(a * b, dim=(1, 2, 3), keepdim=True, dtype=torch.float64)
+    d1_ref64 = (a.double() * b.double()).sum(dim=(1, 2, 3), keepdim=True)
+    assert d1.dtype == torch.float64 and (d1 - d1_exact).abs().max().item() < 1e-12
+    assert (d1 - d1_ref64).abs().max().item() < 1e-4
+    d2 = batched_dot_fp64(a, b, groups=2)
+    d2_exact = torch.sum(a.view(2, 2, 3, 16, 16) * b.view(2, 2, 3, 16, 16), dim=(2, 3, 4), dtype=torch.float64)
+    d2_ref64 = (a.view(2, 2, 3, 16, 16).double() * b.view(2, 2, 3, 16, 16).double()).sum(dim=(2, 3, 4))
+    assert d2.shape == (2, 2, 1, 1, 1) and (d2.view(2, 2) - d2_exact).abs().max().item() < 1e-12
+    assert (d2.view(2, 2) - d2_ref64).abs().max().item() < 1e-4
+
+    # 3. Fused 6-channel `sample_bridge_noise_and_project` exact parity for both HDR tangent modes.
+    for lin_tan in (True, False):
+        p_t = MetricNyquistOrthogonalProjector(radius=2, prior_tau=1.0, cg_iters=12, linear_hdr_tangent=lin_tan)
+        h, w_dim = 24, 24
+        u_state = torch.randn(2, 3, h, w_dim) * 1.5
+        raw_v = torch.randn(2, 3, h, w_dim)
+        prec = torch.zeros(2, 1, h, w_dim)
+        prec[:, :, :16, :] = 10.0
+        aniso = torch.zeros(2, 3, h, w_dim)
+        aniso[:, 0] = 1.0
+        aniso[:, 2] = 1.0
+        aniso[:, 0, 8:16, :] = 0.25
+        aniso[:, 2, 8:16, :] = 0.85
+        gates = p_t.build_gates(prec, aniso, (h, w_dim), 2, torch.device("cpu"), torch.float32, preserve_threshold=5.0)
+        ctx = p_t.prepare_solve_context(gates, u_state=u_state)
+        eps0, proj_fused = p_t.sample_bridge_noise_and_project(raw_v, gates, u_state=u_state, solve_ctx=ctx)
+        proj_sep = p_t.project_velocity(raw_v, gates, u_state=u_state, solve_ctx=ctx)
+        assert (proj_fused - proj_sep).abs().max().item() < 1e-5
+        hl = gates["hard_lock"].expand_as(eps0)
+        assert eps0[hl].abs().max().item() == 0.0
+        assert float(eps0[~hl].std().item()) > 0.05
+
+    # 4. SpectralFnoBlock2d `torch.bmm` matches complex reference & handles channels_last tensors.
+    fno = SpectralFnoBlock2d(channels=32, modes=8, groups=4)
+    x_nchw = torch.randn(2, 32, 16, 16)
+    x_nhwc = x_nchw.to(memory_format=torch.channels_last)
+    out_nchw = fno(x_nchw)
+    out_nhwc = fno(x_nhwc)
+    assert (out_nchw - out_nhwc).abs().max().item() < 1e-5
+    # Verify `_cmul_1d` against naive complex einsum.
+    x_ft = torch.complex(torch.randn(2, 4, 8, 16, 6), torch.randn(2, 4, 8, 16, 6))
+    w_ri = fno.w_y[:, :, :, :6].float()
+    y_bmm = fno._cmul_1d(x_ft, w_ri)
+    yr_ref = torch.einsum("bgism,giom->bgosm", x_ft.real, w_ri[..., 0]) - torch.einsum("bgism,giom->bgosm", x_ft.imag, w_ri[..., 1])
+    yi_ref = torch.einsum("bgism,giom->bgosm", x_ft.real, w_ri[..., 1]) + torch.einsum("bgism,giom->bgosm", x_ft.imag, w_ri[..., 0])
+    assert (y_bmm.real - yr_ref).abs().max().item() < 1e-5
+    assert (y_bmm.imag - yi_ref).abs().max().item() < 1e-5
+
+
+def test_phase_abc_sync_free_canonical_ref_batched_gpu_synth_and_perf_trainer(tmp_path: Path) -> None:
+    """Verify sync-free CanonicalRefFusion, batched GPU synth, async prefetcher, grad accum, warmup, and CLI."""
+    import json
+    import numpy as np
+
+    from glint.canonical_ref import CanonicalRefFusion, PairedRefTensor
+    from glint.data import RealHdrSelfSupervisedDataset, write_radiance_hdr
+    from glint.serve import cli_main
+
+    torch.manual_seed(123)
+
+    # 1. Sync-free CanonicalRefFusion parity across edge cases (0 valid, <M, >M, collated vs general, tiled Q).
+    fusion = CanonicalRefFusion(feat_dim=24, ref_dim=16, max_tokens=32).eval()
+    feat = torch.randn(2, 24, 16, 16)
+    canon = torch.randn(2, 3, 16, 16) * 0.2
+    ent = torch.ones(2, 1, 16, 16, dtype=torch.long)
+    ent[1] = 17
+
+    ref0_xyz = torch.randn(1, 3, 16, 16) * 0.2
+    ref0_xyz[:, :, :4, :] = float("nan")
+    ref1_xyz = torch.full((1, 3, 16, 16), float("nan"))  # n_valid == 0 edge case!
+    refs_collated = [
+        PairedRefTensor(entity_id=1, ref_rgb=torch.rand(1, 3, 16, 16) + 0.1, ref_canonical_xyz=ref0_xyz, batch_idx=0, batch_size=2),
+        PairedRefTensor(entity_id=17, ref_rgb=torch.rand(1, 3, 16, 16) + 0.1, ref_canonical_xyz=ref1_xyz, batch_idx=1, batch_size=2),
+    ]
+    refs_general = [
+        PairedRefTensor(entity_id=1, ref_rgb=refs_collated[0].ref_rgb, ref_canonical_xyz=ref0_xyz),
+        PairedRefTensor(entity_id=17, ref_rgb=refs_collated[1].ref_rgb, ref_canonical_xyz=ref1_xyz),
+    ]
+    out_fast = fusion(feat, canon, ent, refs_collated)
+    out_gen = fusion(feat, canon, ent, refs_general)
+    assert bool(torch.isfinite(out_fast).all().item())
+    assert (out_fast - out_gen).abs().max().item() < 1e-5
+    # Item 1 has zero valid tokens -> output must equal input `feat[1]`.
+    assert (out_fast[1] - feat[1]).abs().max().item() < 1e-6
+
+    # Exercise query tiling path (`_MAX_ATTN_ELEMS` exceeded, e.g. Base 256x256 B=4 with M=256).
+    fusion._MAX_ATTN_ELEMS = 1024
+    out_tiled = fusion(feat, canon, ent, refs_collated)
+    assert (out_tiled - out_fast).abs().max().item() < 1e-5
+
+    # 2. Batched `prepare_raw_batch_cpu` + `synthesize_batch_on_device` invariants + cache warmup.
+    img_dir = tmp_path / "phase_abc_imgs"
+    img_dir.mkdir()
+    ih, iw = 48, 64
+    ys = np.linspace(-1.0, 1.0, ih, dtype=np.float32)[:, None]
+    xs = np.linspace(-1.0, 1.0, iw, dtype=np.float32)[None, :]
+    for idx in range(4):
+        arr = np.stack(
+            [
+                np.clip(0.3 + 0.2 * np.sin((8.0 + idx) * xs) * np.cos(10.0 * ys) + 12.0 * np.exp(-((xs - 0.1 * idx) ** 2 + ys**2) * 14.0), 0.01, 200.0),
+                np.clip(0.25 + 0.15 * np.cos((9.0 + idx) * ys) + 10.0 * np.exp(-((xs - 0.1 * idx) ** 2 + ys**2) * 14.0), 0.01, 200.0),
+                np.clip(0.2 + 0.1 * np.sin(6.0 * xs + 6.0 * ys) + 8.0 * np.exp(-((xs - 0.1 * idx) ** 2 + ys**2) * 14.0), 0.01, 200.0),
+            ],
+            axis=-1,
+        ).astype(np.float32)
+        write_radiance_hdr(img_dir / f"hdr_{idx:02d}.hdr", arr, rle=True)
+
+    proj = MetricNyquistOrthogonalProjector(radius=2, prior_tau=1.0)
+    ds = RealHdrSelfSupervisedDataset(
+        sorted(img_dir.iterdir()),
+        height=32,
+        width=32,
+        seq_frames=3,
+        projector=proj,
+        seed=11,
+        max_cache_bytes=64 * 1024 * 1024,
+    )
+    warmed = ds.warmup_cache(max_workers=2)
+    assert warmed == 4
+
+    raw = ds.prepare_raw_batch_cpu([0, 1, 2, 3], frame_indices_per_item=None, pin_memory=False)
+    frames = ds.synthesize_batch_on_device(raw, device="cpu", projector=proj, allow_sync=True)
+    assert len(frames) == 3
+    for fr in frames:
+        assert fr["target_rgb"].shape == (4, 3, 32, 32)
+        assert "_gates" in fr
+        for fk in ("indirect_diffuse", "indirect_specular", "normals_cam", "depth", "pbr"):
+            assert fk not in fr
+        hl = fr["_gates"]["hard_lock"].expand_as(fr["target_rgb"])
+        if bool(hl.any()):
+            assert float((fr["footage_rgb"] - fr["target_rgb"]).abs()[hl].max().item()) < 1e-6
+        for r in fr["paired_refs"]:
+            assert r.batch_size == 4 and r.batch_idx is not None and 0 <= r.batch_idx < 4
+
+    # 3. End-to-end `train_glint` with gpu_data_synth + prefetch_batches=2 + grad_accum=2 + warmup_steps=2.
+    out_kmdl = tmp_path / "opt_nano.kmdl"
+    _, rep = train_glint(
+        TrainConfig(
+            preset="nano",
+            stage1_steps=2,
+            stage2_steps=2,
+            stage3_steps=2,
+            batch_size=2,
+            grad_accum_steps=2,
+            warmup_steps=2,
+            seq_frames=2,
+            height=32,
+            width=32,
+            device="cpu",
+            use_amp=False,
+            channels_last=True,
+            gpu_data_synth=True,
+            prefetch_batches=2,
+            image_cache_gb=0.5,
+            out_kmdl=str(out_kmdl),
+        ),
+        image_paths=[img_dir],
+    )
+    assert rep["steps_run"] == 6 and rep["skipped_nonfinite_steps"] == 0
+    assert rep["val"]["val_max_obs_err"] == 0.0
+    pf = rep["perf"]
+    assert pf["world_size"] == 1 and pf["grad_accum_steps"] == 2 and pf["effective_batch_size"] == 4
+    assert pf["gpu_data_synth"] is True and pf["samples_per_sec"] > 0.0 and pf["avg_step_ms"] > 0.0
+
+    # 4. New CLI optimization flags + `--out-pt` + `--report-json`.
+    cli_kmdl = tmp_path / "cli_opt.kmdl"
+    cli_pt = tmp_path / "cli_opt.pt"
+    cli_rep = tmp_path / "cli_opt_report.json"
+    rc = cli_main(
+        [
+            "train",
+            "--preset", "nano",
+            "--image-dir", str(img_dir),
+            "--stage1", "2",
+            "--stage2", "1",
+            "--stage3", "1",
+            "--batch-size", "2",
+            "--grad-accum", "2",
+            "--warmup-steps", "2",
+            "--prefetch-batches", "2",
+            "--image-cache-gb", "0.5",
+            "--height", "24",
+            "--width", "24",
+            "--out", str(cli_kmdl),
+            "--out-pt", str(cli_pt),
+            "--report-json", str(cli_rep),
+        ]
+    )
+    assert rc == 0 and cli_kmdl.is_file() and cli_pt.is_file() and cli_rep.is_file()
+    parsed_rep = json.loads(cli_rep.read_text(encoding="utf-8"))
+    assert parsed_rep["perf"]["effective_batch_size"] == 4 and parsed_rep["val"]["val_max_obs_err"] == 0.0
