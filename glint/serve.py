@@ -1,0 +1,802 @@
+"""Posterior v2 (`/v2`) HTTP Server, GLINT Adapter, and CLI for Industrial Kerf.
+
+Speaks the exact Industrial Kerf Posterior v2 wire protocol (`X-Kerf-Posterior-Version: 2`)
+defined in `industrial-kerf/crates/core/kerf-generate-api/src/posterior.rs`:
+  - `GET  /v2/capabilities`
+  - `HEAD / GET / PUT /v2/slabs/{sha256}`
+  - `POST /v2/sessions`
+  - `POST /v2/sessions/{id}/stream`  (chunked KPRS response frames, 1-frame latency)
+  - `DELETE /v2/sessions/{id}`
+  - `POST /v2/posterior`             (batch `.kpb2` file -> `.kpb2` file)
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import http.server
+import json
+import math
+import os
+import re
+import socket
+import sys
+import threading
+import time
+import urllib.parse
+import uuid
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import torch
+
+from glint import kpb2
+from glint.baseline import compute_metric_nyquist_base
+from glint.canonical_ref import PairedRefTensor
+from glint.flow import GlintFlowMatcher
+from glint.kmdl import export_glint_to_kmdl, load_glint_from_kmdl
+from glint.model import pack_conditioning_tensors, warp_feature_backward
+from glint.projector import LogRadianceCodec
+from glint.spec import (
+    GLINT_MODES,
+    GLINT_MODEL_VERSION,
+    GLINT_OPTIONAL_TENSORS,
+    GLINT_OUTPUT_TENSORS,
+    GLINT_POSTERIOR_PROTOCOL_VERSION,
+    GLINT_REQUIRED_TENSORS,
+    MODE_TO_ID,
+    GlintConfig,
+)
+
+VERSION_HEADER = "X-Kerf-Posterior-Version"
+FRAMES_CONTENT_TYPE = "application/x-kerf-posterior-frames"
+KPB2_CONTENT_TYPE = "application/x-kerf-kpb2"
+MAX_REQUEST_BYTES = 512 << 20
+SLAB_PATH = re.compile(r"^/v2/slabs/([^/]+)$")
+SESSION_PATH = re.compile(r"^/v2/sessions/([A-Za-z0-9_-]{1,64})$")
+STREAM_PATH = re.compile(r"^/v2/sessions/([A-Za-z0-9_-]{1,64})/stream$")
+SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+
+
+class Refused(Exception):
+    """Protocol or frame refusal returned as HTTP 400 / response error."""
+
+
+def merge_patch(target: Any, patch: Any) -> Any:
+    """RFC 7386 JSON Merge Patch for incremental Stream C session updates."""
+    if not isinstance(patch, dict):
+        return patch
+    merged = dict(target) if isinstance(target, dict) else {}
+    for key, val in patch.items():
+        if val is None:
+            merged.pop(key, None)
+        else:
+            merged[key] = merge_patch(merged.get(key), val)
+    return merged
+
+
+class GlintPosteriorAdapter:
+    """Posterior v2 render model adapter running GLINT 0001 on CPU or CUDA."""
+
+    NAME = "glint"
+
+    def __init__(
+        self,
+        cfg: GlintConfig | None = None,
+        *,
+        kmdl_path: str | Path | None = None,
+        device: str | torch.device | None = None,
+    ) -> None:
+        dev_str = str(device) if device is not None else ("cuda" if torch.cuda.is_available() else "cpu")
+        self.device = torch.device(dev_str)
+        self.checkpoint_loaded = False
+
+        if kmdl_path and Path(kmdl_path).is_file():
+            loaded_cfg, state_dict, _ = load_glint_from_kmdl(kmdl_path, device=self.device)
+            self.cfg = loaded_cfg
+            self.matcher = GlintFlowMatcher(self.cfg).to(self.device)
+            self.matcher.net.load_state_dict(state_dict, strict=False)
+            self.checkpoint_loaded = True
+        else:
+            preset = os.environ.get("GLINT_PRESET", "nano")
+            self.cfg = cfg or GlintConfig.preset(preset)
+            self.matcher = GlintFlowMatcher(self.cfg).to(self.device)
+        self.matcher.eval()
+
+    @property
+    def capabilities(self) -> dict[str, Any]:
+        return {
+            "name": self.NAME,
+            "about": (
+                f"GLINT {GLINT_MODEL_VERSION}: Geometric Log-radiance Invariant Nyquist Transport "
+                "(exact SPD Metric-Nyquist null-space projector, FNO-2D bottleneck, canonical_xyz "
+                "paired_refs cross-attention, 1-4 NFE ODE, bit-exact observed-pixel lock)"
+            ),
+            "modes": list(GLINT_MODES),
+            "supported_chunk_frames": [1, 4, 8],
+            "supports_two_stage_switch": False,
+            "max_size": [4096, 4096],
+            "required": list(GLINT_REQUIRED_TENSORS),
+            "optional": list(GLINT_OPTIONAL_TENSORS),
+            "outputs": list(GLINT_OUTPUT_TENSORS),
+            "extra": {
+                "version": GLINT_MODEL_VERSION,
+                "params": self.matcher.net.num_parameters(),
+                "default_nfe": self.cfg.nfe_steps,
+                "device": str(self.device),
+                "checkpoint_loaded": self.checkpoint_loaded,
+                "linear_hdr_tangent": self.cfg.linear_hdr_tangent,
+            },
+        }
+
+    def new_state(self) -> dict[str, Any]:
+        return {"mem": None, "prev_rgb": None, "frames": 0, "bank": {}}
+
+    def _decode_tensor(
+        self,
+        tensors: dict[str, tuple[dict[str, Any], bytes]],
+        name: str,
+        height: int,
+        width: int,
+        channels: int,
+        dtype: torch.dtype = torch.float32,
+    ) -> torch.Tensor | None:
+        if name not in tensors:
+            return None
+        entry, data = tensors[name]
+        if entry["shape"] != [1, height, width, channels]:
+            raise Refused(f"`{name}` is not one frame of {width}x{height}x{channels}")
+        arr = kpb2.unpack_array(entry["dtype"], data, [1, height, width, channels])
+        if dtype.is_floating_point:
+            ten = torch.from_numpy(np.array(arr, dtype=np.float32, copy=True))
+        else:
+            ten = torch.from_numpy(np.array(arr, dtype=np.int64, copy=True))
+        return ten.permute(0, 3, 1, 2).contiguous().to(device=self.device, dtype=dtype)
+
+    def _resolve_paired_refs(
+        self,
+        stream_c: dict[str, Any],
+        slab_reader: Any | None,
+    ) -> list[PairedRefTensor]:
+        if slab_reader is None:
+            return []
+        out: list[PairedRefTensor] = []
+        for pref in stream_c.get("paired_refs") or []:
+            size = pref.get("size")
+            if not size or len(size) != 2:
+                continue
+            rw, rh = int(size[0]), int(size[1])
+            rgb_raw = slab_reader(pref.get("ref_rgb"))
+            xyz_raw = slab_reader(pref.get("ref_canonical_xyz"))
+            if rgb_raw is None or xyz_raw is None:
+                continue
+            rgb_arr = kpb2.unpack_array("f16", rgb_raw, [1, rh, rw, 3]).astype(np.float32)
+            xyz_arr = kpb2.unpack_array("f32", xyz_raw, [1, rh, rw, 3]).astype(np.float32)
+            mask_t = None
+            mask_sha = pref.get("ref_mask")
+            if mask_sha:
+                m_raw = slab_reader(mask_sha)
+                if m_raw is not None:
+                    m_arr = kpb2.unpack_array("u8", m_raw, [1, rh, rw, 1]).astype(np.float32) / 255.0
+                    mask_t = torch.from_numpy(m_arr).permute(0, 3, 1, 2).contiguous().to(self.device)
+            out.append(
+                PairedRefTensor(
+                    entity_id=int(pref.get("entity_id", 0)),
+                    ref_rgb=torch.from_numpy(rgb_arr).permute(0, 3, 1, 2).contiguous().to(self.device),
+                    ref_canonical_xyz=torch.from_numpy(xyz_arr).permute(0, 3, 1, 2).contiguous().to(self.device),
+                    ref_mask=mask_t,
+                )
+            )
+        return out
+
+    def step(
+        self,
+        state: dict[str, Any],
+        stream_c: dict[str, Any],
+        continuity: str,
+        size: tuple[int, int],
+        tensors: dict[str, tuple[dict[str, Any], bytes]],
+        *,
+        slab_reader: Any | None = None,
+    ) -> tuple[list[dict[str, Any]], float | None, dict[str, Any]]:
+        width, height = int(size[0]), int(size[1])
+        if "direct_radiance" not in tensors:
+            raise Refused("frame is missing required `direct_radiance` tensor")
+
+        flushed = continuity in ("cut", "seek")
+        if flushed:
+            state["mem"] = None
+            state["prev_rgb"] = None
+            state["frames"] = 0
+
+        direct_t = self._decode_tensor(tensors, "direct_radiance", height, width, 3)
+        ind_diff_t = self._decode_tensor(tensors, "indirect_diffuse", height, width, 3)
+        ind_spec_t = self._decode_tensor(tensors, "indirect_specular", height, width, 3)
+        vol_t = self._decode_tensor(tensors, "volume_radiance", height, width, 3)
+        sss_t = self._decode_tensor(tensors, "sss_radiance", height, width, 3)
+        footage_t = self._decode_tensor(tensors, "footage_rgb", height, width, 3)
+        alpha_t = self._decode_tensor(tensors, "footage_alpha", height, width, 1)
+        normals_t = self._decode_tensor(tensors, "normals_cam", height, width, 3)
+        depth_t = self._decode_tensor(tensors, "depth", height, width, 1)
+        pbr_t = self._decode_tensor(tensors, "pbr", height, width, 4)
+        precision_t = self._decode_tensor(tensors, "precision", height, width, 1)
+        anisotropy_t = self._decode_tensor(tensors, "anisotropy", height, width, 3)
+        motion_bwd_t = self._decode_tensor(tensors, "motion_bwd", height, width, 2)
+        disocc_t = self._decode_tensor(tensors, "disocclusion", height, width, 1)
+        canon_t = self._decode_tensor(tensors, "canonical_xyz", height, width, 3)
+        entity_t = self._decode_tensor(tensors, "entity_id", height, width, 1, dtype=torch.long)
+
+        policy = stream_c.get("policy") or {}
+        mode = str(policy.get("mode", "forward"))
+        mode_idx = MODE_TO_ID.get(mode, 0)
+        threshold = policy.get("preserve_observed_min_precision")
+        use_nyquist = bool(policy.get("use_metric_nyquist_gating", True))
+        direct_is_beauty = bool(policy.get("direct_radiance_is_beauty", False))
+        harmonize_obs = bool(policy.get("harmonize_delta_on_observed", False))
+        nfe = int(policy.get("glint_nfe", policy.get("bridge_nfe", self.cfg.nfe_steps)))
+        speed_ratio = float((stream_c.get("clock") or {}).get("speed_ratio", 1.0))
+
+        gates = self.matcher.projector.build_gates(
+            precision_t,
+            anisotropy_t,
+            (height, width),
+            1,
+            self.device,
+            torch.float32,
+            preserve_threshold=threshold,
+            use_nyquist=use_nyquist,
+        )
+
+        l_init_t, conf_t, base_info = compute_metric_nyquist_base(
+            direct_t,
+            indirect_diffuse=ind_diff_t,
+            indirect_specular=ind_spec_t,
+            volume_radiance=vol_t,
+            sss_radiance=sss_t,
+            footage_rgb=footage_t,
+            footage_alpha=alpha_t,
+            gates=gates,
+            projector=self.matcher.projector,
+            mode=mode,
+            direct_is_beauty=direct_is_beauty,
+            harmonize_delta_on_observed=harmonize_obs,
+            prev_rgb=state["prev_rgb"],
+            speed_ratio=speed_ratio,
+        )
+
+        cond_phys = pack_conditioning_tensors(
+            LogRadianceCodec.encode(l_init_t),
+            indirect_diffuse=ind_diff_t,
+            indirect_specular=ind_spec_t,
+            volume_radiance=vol_t,
+            sss_radiance=sss_t,
+            normals_cam=normals_t,
+            depth=depth_t,
+            pbr=pbr_t,
+            disocclusion=disocc_t,
+            gates=gates,
+        )
+
+        prev_mem = state["mem"]
+        if prev_mem is not None and tuple(prev_mem.shape[-2:]) == (height, width):
+            prev_mem = warp_feature_backward(prev_mem, motion_bwd_t, disocc_t)
+        else:
+            prev_mem = None
+
+        paired_refs = self._resolve_paired_refs(stream_c, slab_reader)
+        out_rgb_t, next_mem = self.matcher.sample_ode(
+            l_init_t,
+            cond_phys,
+            gates,
+            torch.tensor([mode_idx], device=self.device, dtype=torch.long),
+            prev_mem=prev_mem,
+            canonical_xyz=canon_t,
+            entity_id=entity_t,
+            paired_refs=paired_refs,
+            steps=nfe,
+        )
+
+        if continuity not in ("drag_preview", "edit_delta"):
+            state["mem"] = next_mem
+            state["prev_rgb"] = out_rgb_t.detach()
+            state["frames"] += 1
+
+        # Zero-copy NumPy f16 packing + bit-exact observed-pixel copy on hard-locked mask.
+        out_np = out_rgb_t.detach().cpu().permute(0, 2, 3, 1).numpy().astype(np.float16)
+        conf_np = conf_t.detach().cpu().permute(0, 2, 3, 1).numpy().astype(np.float16)
+
+        hard_lock_np = gates["hard_lock"].detach().cpu().numpy()[0, 0]  # [H, W] bool
+        apply_hard_copy = (
+            "footage_rgb" in tensors
+            and threshold is not None
+            and precision_t is not None
+            and not (mode == "harmonize" and harmonize_obs)
+        )
+        preserved_count = 0
+        rms: float | None = None
+        if apply_hard_copy:
+            footage_f16 = kpb2.unpack_array("f16", tensors["footage_rgb"][1], [1, height, width, 3])
+            out_u16 = out_np.view(np.uint16).copy()
+            foot_u16 = footage_f16.view(np.uint16)
+            out_u16[0, hard_lock_np, :] = foot_u16[0, hard_lock_np, :]
+            rgb_bytes = np.ascontiguousarray(out_u16).tobytes()
+            preserved_count = int(hard_lock_np.sum())
+            rms = 0.0
+        else:
+            rgb_bytes = np.ascontiguousarray(out_np).tobytes()
+            if threshold is not None and footage_t is not None and precision_t is not None:
+                obs_mask = (precision_t >= float(threshold)).expand_as(out_rgb_t)
+                if bool(obs_mask.any()):
+                    diff = (out_rgb_t - footage_t)[obs_mask]
+                    finite = diff[torch.isfinite(diff)]
+                    rms = float(math.sqrt(float((finite * finite).mean().item()))) if finite.numel() else 0.0
+                else:
+                    rms = 0.0
+
+        for entity in stream_c.get("entities") or []:
+            state["bank"].setdefault(f"inst:{entity['inst_id']}", {"seen": 0})["seen"] += 1
+        for ref in stream_c.get("paired_refs") or []:
+            state["bank"].setdefault(f"ref:{ref['ref_rgb']}", {"seen": 0})["seen"] += 1
+
+        outputs = [
+            {
+                "name": "hdr_linear_rgb",
+                "dtype": "f16",
+                "shape": [1, height, width, 3],
+                "data": rgb_bytes,
+            },
+            {
+                "name": "confidence",
+                "dtype": "f16",
+                "shape": [1, height, width, 1],
+                "data": np.ascontiguousarray(conf_np).tobytes(),
+            },
+        ]
+        said = {
+            "glint": {
+                "version": GLINT_MODEL_VERSION,
+                "flushed": flushed,
+                "short_term_frames": state["frames"],
+                "long_term_entries": len(state["bank"]),
+                "preserved_pixels": preserved_count,
+                "paired_refs_used": len(paired_refs),
+                "nfe": nfe,
+                "checkpoint_loaded": self.checkpoint_loaded,
+                "base": base_info,
+            }
+        }
+        return outputs, rms, said
+
+
+class _Session:
+    def __init__(self, adapter: GlintPosteriorAdapter, opened: dict[str, Any]) -> None:
+        self.adapter = adapter
+        self.opened = opened
+        self.state = adapter.new_state()
+        self.stream_c: dict[str, Any] | None = None
+        self.frames = 0
+        self.lock = threading.Lock()
+
+
+class PosteriorService:
+    """Standalone Posterior v2 service hosting GLINT 0001."""
+
+    def __init__(self, data_dir: str | Path, adapter: GlintPosteriorAdapter) -> None:
+        self.root = Path(data_dir)
+        self.slabs = self.root / "slabs"
+        self.work = self.root / "work"
+        self.slabs.mkdir(parents=True, exist_ok=True)
+        self.work.mkdir(parents=True, exist_ok=True)
+        self.adapters = {adapter.NAME: adapter}
+        self.sessions: dict[str, _Session] = {}
+        self.lock = threading.Lock()
+
+    def slab_path(self, sha256: str) -> Path:
+        return self.slabs / sha256
+
+    def has_slab(self, sha256: str) -> bool:
+        return bool(SHA256_RE.match(sha256)) and self.slab_path(sha256).is_file()
+
+    def read_slab(self, sha256: str | None) -> bytes | None:
+        if not sha256 or not self.has_slab(sha256):
+            return None
+        return self.slab_path(sha256).read_bytes()
+
+    def capabilities(self) -> dict[str, Any]:
+        return {
+            "posterior": GLINT_POSTERIOR_PROTOCOL_VERSION,
+            "models": [m.capabilities for m in self.adapters.values()],
+            "tensors": list(kpb2.CATALOG),
+            "dtypes": list(kpb2.DTYPES),
+            "transports": ["http_slab", "http_frames", "http_bundle"],
+            "output_formats": ["kpb2_tensor"],
+            "max_request_bytes": MAX_REQUEST_BYTES,
+        }
+
+    def open_session(self, asked: Any) -> dict[str, Any]:
+        if not isinstance(asked, dict):
+            raise Refused("a session is asked as a JSON object")
+        adapter = self.adapters.get(str(asked.get("model", "")))
+        if adapter is None:
+            raise Refused(f"no model `{asked.get('model')}` here (available: {', '.join(self.adapters)})")
+        size = asked.get("size")
+        if not (isinstance(size, list) and len(size) == 2 and all(isinstance(s, int) and s > 0 for s in size)):
+            raise Refused("`size` must be `[width, height]`")
+        max_w, max_h = adapter.capabilities["max_size"]
+        if size[0] > max_w or size[1] > max_h:
+            raise Refused(f"`{adapter.NAME}` supports at most {max_w}x{max_h}")
+        chunk = asked.get("chunk_frames")
+        if chunk not in adapter.capabilities["supported_chunk_frames"]:
+            raise Refused(f"`chunk_frames` must be one of {adapter.capabilities['supported_chunk_frames']}")
+        for ref in asked.get("paired_refs") or []:
+            self._check_reference(ref)
+        session_id = uuid.uuid4().hex
+        session = _Session(adapter, asked)
+        for ref in asked.get("paired_refs") or []:
+            session.state["bank"].setdefault(f"ref:{ref['ref_rgb']}", {"seen": 0})
+        with self.lock:
+            self.sessions[session_id] = session
+        return {"session_id": session_id, "chunk_frames": chunk}
+
+    def _check_reference(self, ref: dict[str, Any]) -> None:
+        rw, rh = ref.get("size") or (0, 0)
+        for key, dt, ch in (("ref_rgb", "f16", 3), ("ref_canonical_xyz", "f32", 3), ("ref_mask", "u8", 1)):
+            sha = ref.get(key)
+            if sha is None and key == "ref_mask":
+                continue
+            if not isinstance(sha, str) or not self.has_slab(sha):
+                raise Refused(f"missing slab `{sha}` for `{key}`: PUT /v2/slabs/{sha} first")
+            if self.slab_path(sha).stat().st_size != kpb2.byte_length(dt, [1, rh, rw, ch]):
+                raise Refused(f"slab `{sha}` size does not match `{key}` {rw}x{rh}")
+
+    def close_session(self, session_id: str) -> dict[str, Any] | None:
+        with self.lock:
+            session = self.sessions.pop(session_id, None)
+        if session is None:
+            return None
+        return {"closed": session_id, "frames": session.frames}
+
+    def _frame_tensors(
+        self, container: kpb2.Container, size: list[int]
+    ) -> dict[str, tuple[dict[str, Any], bytes]]:
+        tensors: dict[str, tuple[dict[str, Any], bytes]] = {}
+        for entry in container.entries:
+            if entry["shape"][0] != 1 or entry["shape"][1:3] != [size[1], size[0]]:
+                raise Refused(f"`{entry['name']}` is not one frame of {size[0]}x{size[1]}")
+            if "slab" in entry:
+                data = self.read_slab(entry["slab"])
+                if data is None:
+                    raise Refused(f"missing slab `{entry['slab']}` for `{entry['name']}`")
+                if len(data) != entry["length"]:
+                    raise Refused(f"slab `{entry['slab']}` byte length mismatch")
+            else:
+                data = container.data(entry["name"])
+            tensors[entry["name"]] = (entry, data)
+        return tensors
+
+    def stream_answers(self, session_id: str, body: bytes) -> tuple[_Session, list[bytes]] | None:
+        with self.lock:
+            session = self.sessions.get(session_id)
+        if session is None:
+            return None
+        frames = kpb2.split(body, expected_kind="request")
+        if not frames or len(frames) > session.opened["chunk_frames"]:
+            raise Refused(f"stream must carry 1..{session.opened['chunk_frames']} frames")
+        with session.lock:
+            stream_cs: list[Any] = []
+            for container in frames:
+                session.stream_c = merge_patch(session.stream_c, container.manifest.get("stream_c"))
+                stream_cs.append(session.stream_c)
+            responses: list[bytes] = []
+            for container, sc in zip(frames, stream_cs):
+                started = time.perf_counter()
+                manifest: dict[str, Any] = {}
+                outputs: list[dict[str, Any]] = []
+                try:
+                    if not isinstance(sc, dict) or "camera" not in sc or "clock" not in sc:
+                        raise Refused("Stream C requires `camera` and `clock`")
+                    if sc["clock"].get("continuity") != container.continuity:
+                        raise Refused("header and clock continuities disagree")
+                    mode = (sc.get("policy") or {}).get("mode", "forward")
+                    if mode not in session.adapter.capabilities["modes"]:
+                        raise Refused(f"unsupported mode `{mode}`")
+                    tensors = self._frame_tensors(container, session.opened["size"])
+                    outputs, rms, said = session.adapter.step(
+                        session.state,
+                        sc,
+                        container.continuity,
+                        tuple(session.opened["size"]),
+                        tensors,
+                        slab_reader=self.read_slab,
+                    )
+                    if rms is not None:
+                        manifest["observed_consistency_rms"] = rms
+                    manifest["extra"] = said
+                    session.frames += 1
+                except Refused as err:
+                    manifest["error"] = str(err)
+                    outputs = []
+                manifest["elapsed_ms"] = round((time.perf_counter() - started) * 1000.0, 3)
+                responses.append(kpb2.encode("response", manifest, outputs, seq_id=container.seq_id))
+        return session, responses
+
+    def run_batch(self, body: bytes, model_name: str | None = None) -> bytes:
+        name = model_name or GlintPosteriorAdapter.NAME
+        adapter = self.adapters.get(name)
+        if adapter is None:
+            raise Refused(f"no model `{name}`")
+        container = kpb2.parse(body, expected_kind="file")
+        container.verify_hashes()
+        manifest = container.manifest
+        n_frames = int(manifest["frames"])
+        width, height = int(manifest["size"][0]), int(manifest["size"][1])
+        stream_cs = manifest.get("stream_c")
+        if not isinstance(stream_cs, list) or len(stream_cs) != n_frames:
+            raise Refused("file must contain one Stream C per frame")
+
+        held_refs = {
+            kpb2.sha256_hex(data): data
+            for ref_row in container.references()
+            for data in ref_row.values()
+        }
+
+        def reader(sha: str | None) -> bytes | None:
+            if not sha:
+                return None
+            return held_refs.get(sha) or self.read_slab(sha)
+
+        state = adapter.new_state()
+        rgb_chunks: list[bytes] = []
+        conf_chunks: list[bytes] = []
+        frame_meta: list[dict[str, Any]] = []
+        for t in range(n_frames):
+            sc = stream_cs[t]
+            tensors: dict[str, tuple[dict[str, Any], bytes]] = {}
+            for entry in container.entries:
+                if kpb2.SPEC.get(entry["name"], {}).get("stream") == "reference":
+                    continue
+                one = dict(entry, shape=[1] + list(entry["shape"][1:]))
+                one_len = kpb2.byte_length(entry["dtype"], one["shape"])
+                raw = container.data(entry["name"])
+                tensors[entry["name"]] = (one, raw[t * one_len : (t + 1) * one_len])
+            started = time.perf_counter()
+            outputs, rms, extra = adapter.step(
+                state,
+                sc,
+                sc["clock"]["continuity"],
+                (width, height),
+                tensors,
+                slab_reader=reader,
+            )
+            rgb_chunks.append(outputs[0]["data"])
+            conf_chunks.append(outputs[1]["data"])
+            frame_meta.append(
+                {
+                    "elapsed_ms": round((time.perf_counter() - started) * 1000.0, 3),
+                    "observed_consistency_rms": rms,
+                    "extra": extra,
+                }
+            )
+        out_manifest = {
+            "frames": n_frames,
+            "size": [width, height],
+            "stream_c": stream_cs,
+            "extra": {"model": adapter.NAME, "frames": frame_meta},
+        }
+        return kpb2.encode(
+            "file",
+            out_manifest,
+            [
+                {"name": "hdr_linear_rgb", "dtype": "f16", "shape": [n_frames, height, width, 3], "data": b"".join(rgb_chunks)},
+                {"name": "confidence", "dtype": "f16", "shape": [n_frames, height, width, 1], "data": b"".join(conf_chunks)},
+            ],
+        )
+
+
+def make_http_server(
+    data_dir: str | Path,
+    listen: str,
+    adapter: GlintPosteriorAdapter,
+    *,
+    api_key: str | None = None,
+) -> http.server.ThreadingHTTPServer:
+    """Create a multi-threaded HTTP/1.1 Posterior v2 server for GLINT."""
+    service = PosteriorService(data_dir, adapter)
+    expected_key = api_key if api_key is not None else os.environ.get("GLINT_API_KEY", "").strip()
+
+    class GlintHandler(http.server.BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+        server_version = f"glint/{GLINT_MODEL_VERSION}"
+
+        def log_message(self, fmt: str, *args: Any) -> None:
+            print(f"{self.address_string()} {fmt % args}", file=sys.stderr, flush=True)
+
+        def _send(self, status: int, body: bytes = b"", content_type: str | None = None) -> None:
+            self.send_response(status)
+            self.send_header(VERSION_HEADER, str(GLINT_POSTERIOR_PROTOCOL_VERSION))
+            if content_type:
+                self.send_header("Content-Type", content_type)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            if self.command != "HEAD":
+                self.wfile.write(body)
+
+        def _json(self, status: int, payload: Any) -> None:
+            self._send(status, json.dumps(payload).encode("utf-8"), "application/json")
+
+        def _refuse(self, status: int, why: str) -> None:
+            self._json(status, {"error": why})
+
+        def _read_body(self, limit: int) -> bytes:
+            raw = self.headers.get("Content-Length")
+            try:
+                length = int(raw) if raw is not None else 0
+            except ValueError:
+                raise Refused("invalid Content-Length") from None
+            if length < 0 or length > limit:
+                raise Refused(f"body length exceeds {limit} bytes")
+            data = self.rfile.read(length) if length > 0 else b""
+            if len(data) != length:
+                raise Refused("body truncated")
+            return data
+
+        def _check_headers(self) -> bool:
+            if expected_key:
+                auth = self.headers.get("Authorization", "")
+                if auth != f"Bearer {expected_key}":
+                    self._refuse(401, "missing or invalid Bearer key")
+                    return False
+            ver = self.headers.get(VERSION_HEADER)
+            if ver != str(GLINT_POSTERIOR_PROTOCOL_VERSION):
+                self._refuse(
+                    400,
+                    f"this server speaks Posterior v{GLINT_POSTERIOR_PROTOCOL_VERSION}: send {VERSION_HEADER}: {GLINT_POSTERIOR_PROTOCOL_VERSION}",
+                )
+                return False
+            return True
+
+        def _dispatch(self) -> None:
+            try:
+                self.connection.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            except OSError:
+                pass
+            if not self._check_headers():
+                return
+            parsed = urllib.parse.urlsplit(self.path)
+            path, method = parsed.path, self.command
+            try:
+                if path == "/v2/capabilities" and method == "GET":
+                    return self._json(200, service.capabilities())
+                m = SLAB_PATH.match(path)
+                if m:
+                    sha = m.group(1)
+                    if not SHA256_RE.match(sha):
+                        return self._refuse(404, "slab name must be lowercase 64-hex SHA-256")
+                    if method == "HEAD":
+                        return self._send(200 if service.has_slab(sha) else 404)
+                    if method == "GET":
+                        data = service.read_slab(sha)
+                        return self._send(200, data, "application/octet-stream") if data is not None else self._refuse(404, "no such slab")
+                    if method == "PUT":
+                        data = self._read_body(MAX_REQUEST_BYTES)
+                        if hashlib.sha256(data).hexdigest() != sha:
+                            return self._refuse(400, "slab SHA-256 mismatch")
+                        tmp = service.work / f"slab-{uuid.uuid4().hex}"
+                        tmp.write_bytes(data)
+                        os.replace(tmp, service.slab_path(sha))
+                        return self._json(201, {"sha256": sha})
+                if path == "/v2/sessions" and method == "POST":
+                    asked = json.loads(self._read_body(kpb2.MAX_MANIFEST_LEN) or b"null")
+                    return self._json(201, service.open_session(asked))
+                m = SESSION_PATH.match(path)
+                if m and method == "DELETE":
+                    closed = service.close_session(m.group(1))
+                    return self._json(200, closed) if closed is not None else self._refuse(404, "no such session")
+                m = STREAM_PATH.match(path)
+                if m and method == "POST":
+                    body = self._read_body(MAX_REQUEST_BYTES)
+                    res = service.stream_answers(m.group(1), body)
+                    if res is None:
+                        return self._refuse(404, "no such session")
+                    _, responses = res
+                    self.send_response(200)
+                    self.send_header(VERSION_HEADER, str(GLINT_POSTERIOR_PROTOCOL_VERSION))
+                    self.send_header("Content-Type", FRAMES_CONTENT_TYPE)
+                    self.send_header("Transfer-Encoding", "chunked")
+                    self.end_headers()
+                    for chunk in responses:
+                        self.wfile.write(b"%x\r\n" % len(chunk) + chunk + b"\r\n")
+                        self.wfile.flush()
+                    self.wfile.write(b"0\r\n\r\n")
+                    self.wfile.flush()
+                    return
+                if path == "/v2/posterior" and method == "POST":
+                    body = self._read_body(MAX_REQUEST_BYTES)
+                    model = urllib.parse.parse_qs(parsed.query).get("model", [None])[0]
+                    out_bytes = service.run_batch(body, model_name=model)
+                    return self._send(200, out_bytes, KPB2_CONTENT_TYPE)
+                return self._refuse(404, "no such path in Posterior v2")
+            except (Refused, kpb2.Kpb2Error, ValueError) as err:
+                return self._refuse(400, str(err))
+
+        do_GET = _dispatch
+        do_HEAD = _dispatch
+        do_PUT = _dispatch
+        do_POST = _dispatch
+        do_DELETE = _dispatch
+
+    host, port_s = listen.rsplit(":", 1)
+    return http.server.ThreadingHTTPServer((host, int(port_s)), GlintHandler)
+
+
+def cli_main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(prog="glint", description=f"GLINT {GLINT_MODEL_VERSION} Posterior v2 CLI")
+    sub = parser.add_subparsers(dest="cmd", required=True)
+
+    srv = sub.add_parser("serve", help="Run the GLINT Posterior v2 HTTP server")
+    srv.add_argument("--data", required=True, help="Server slab/work directory")
+    srv.add_argument("--listen", default="127.0.0.1:8191", help="host:port (port 0 for ephemeral)")
+    srv.add_argument("--preset", default="nano", choices=["nano", "base", "pro"])
+    srv.add_argument("--kmdl", default=None, help="Optional trained .kmdl capsule path")
+    srv.add_argument("--device", default=None, help="cpu or cuda")
+    srv.add_argument("--key", default=None, help="Optional Bearer API key")
+
+    tr = sub.add_parser("train", help="Run 3-stage GLINT curriculum training")
+    tr.add_argument("--preset", default="nano", choices=["nano", "base", "pro"])
+    tr.add_argument("--stage1", type=int, default=50)
+    tr.add_argument("--stage2", type=int, default=20)
+    tr.add_argument("--stage3", type=int, default=20)
+    tr.add_argument("--out", default="glint_nano.kmdl")
+    tr.add_argument("--device", default="cpu")
+
+    bm = sub.add_parser("benchmark", help="Run GLINT mathematical invariant & projector benchmarks")
+    bm.add_argument("--size", type=int, default=64)
+
+    exp = sub.add_parser("export", help="Export a fresh preset .kmdl v2 capsule")
+    exp.add_argument("--preset", default="nano", choices=["nano", "base", "pro"])
+    exp.add_argument("--dtype", default="f16", choices=["f16", "f32"])
+    exp.add_argument("--out", required=True)
+
+    args = parser.parse_args(argv)
+    if args.cmd == "serve":
+        adapter = GlintPosteriorAdapter(
+            cfg=GlintConfig.preset(args.preset), kmdl_path=args.kmdl, device=args.device
+        )
+        httpd = make_http_server(args.data, args.listen, adapter, api_key=args.key)
+        host, port = httpd.server_address[:2]
+        print(f"listening on http://{host}:{port}", flush=True)
+        try:
+            httpd.serve_forever()
+        except KeyboardInterrupt:
+            pass
+        finally:
+            httpd.server_close()
+        return 0
+    if args.cmd == "train":
+        from glint.train import TrainConfig, train_glint
+
+        _, report = train_glint(
+            TrainConfig(
+                preset=args.preset,
+                stage1_steps=args.stage1,
+                stage2_steps=args.stage2,
+                stage3_steps=args.stage3,
+                device=args.device,
+                out_kmdl=args.out,
+            )
+        )
+        print(json.dumps(report, indent=2))
+        return 0
+    if args.cmd == "benchmark":
+        from glint.benchmarks import run_all_benchmarks
+
+        print(json.dumps(run_all_benchmarks(size=args.size), indent=2))
+        return 0
+    if args.cmd == "export":
+        cfg = GlintConfig.preset(args.preset)
+        matcher = GlintFlowMatcher(cfg)
+        info = export_glint_to_kmdl(matcher.net, cfg, args.out, dtype=args.dtype)
+        print(json.dumps({"path": info["path"], "sha256": info["sha256"], "bytes": info["bytes"]}, indent=2))
+        return 0
+    return 1
