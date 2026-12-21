@@ -47,6 +47,7 @@ class GlintFlowMatcher(nn.Module):
         paired_refs: list[PairedRefTensor] | None = None,
         bridge_sigma: float | None = None,
         return_next_mem: bool = False,
+        use_amp: bool = False,
     ) -> tuple[torch.Tensor, dict[str, float]] | tuple[torch.Tensor, dict[str, float], torch.Tensor]:
         """Frozen-Tangent Flat Orthogonal-Subspace Schrödinger Bridge / Rectified Flow loss."""
         x0 = LogRadianceCodec.encode(l_init_rgb)
@@ -61,28 +62,51 @@ class GlintFlowMatcher(nn.Module):
         # Frozen-Tangent metric anchor H(x0) yields an exact flat Euclidean Schrödinger Bridge
         # with zero Itô Christoffel/metric-divergence bias; post-ODE GN retraction handles curvature.
         u_anchor = x0 if self.cfg.frozen_tangent_bridge else x_bar
+        shared_ctx = (
+            self.projector.prepare_solve_context(gates, u_state=x0)
+            if self.cfg.frozen_tangent_bridge
+            else None
+        )
         if sigma > 0.0:
             eps_proj = self.projector.sample_bridge_noise(
-                x0.shape, gates, u_state=u_anchor, device=x0.device, dtype=x0.dtype
+                x0.shape,
+                gates,
+                u_state=u_anchor,
+                device=x0.device,
+                dtype=x0.dtype,
+                solve_ctx=shared_ctx,
             )
             noise_scale = sigma * torch.sqrt(torch.clamp(t_view * (1.0 - t_view), min=0.0))
             x_t = x_bar + noise_scale * eps_proj
         else:
             x_t = x_bar
 
-        raw_v, next_mem = self.net(
-            x_t,
-            t,
-            cond_phys,
-            mode_id,
-            prev_mem=prev_mem,
-            canonical_xyz=canonical_xyz,
-            entity_id=entity_id,
-            paired_refs=paired_refs,
-        )
+        amp_enabled = bool(use_amp) and (x0.device.type == "cuda")
+        with torch.amp.autocast("cuda", dtype=torch.float16, enabled=amp_enabled):
+            raw_v, next_mem = self.net(
+                x_t,
+                t,
+                cond_phys,
+                mode_id,
+                prev_mem=prev_mem,
+                canonical_xyz=canonical_xyz,
+                entity_id=entity_id,
+                paired_refs=paired_refs,
+            )
+        raw_v = raw_v.to(dtype=x0.dtype)
+        next_mem = next_mem.to(dtype=x0.dtype)
+
         u_proj = x0 if self.cfg.frozen_tangent_bridge else x_t
-        pred_v = self.projector.project_velocity(raw_v, gates, u_state=u_proj)
-        target_v = self.projector.project_velocity(x1 - x0, gates, u_state=u_proj)
+        proj_ctx = (
+            shared_ctx
+            if shared_ctx is not None
+            else self.projector.prepare_solve_context(gates, u_state=u_proj)
+        )
+        pred_v = self.projector.project_velocity(raw_v, gates, u_state=u_proj, solve_ctx=proj_ctx)
+        with torch.no_grad():
+            target_v = self.projector.project_velocity(
+                x1 - x0, gates, u_state=u_proj, solve_ctx=proj_ctx
+            )
 
         # Active spatial weighting emphasizes unobserved + sub-Nyquist pixels where flow works.
         active_w = torch.clamp(gates["m_obs"] + gates["w_hi_free"], min=0.05, max=1.0)
@@ -97,10 +121,13 @@ class GlintFlowMatcher(nn.Module):
         grad_loss = F.l1_loss(dx_hat, dx_tgt) + F.l1_loss(dy_hat, dy_tgt)
 
         total = vel_loss + 0.15 * grad_loss
+        loss_v, vel_v, grad_v = torch.stack(
+            [total.detach(), vel_loss.detach(), grad_loss.detach()]
+        ).tolist()
         metrics = {
-            "loss": float(total.detach().item()),
-            "vel_loss": float(vel_loss.detach().item()),
-            "grad_loss": float(grad_loss.detach().item()),
+            "loss": float(loss_v),
+            "vel_loss": float(vel_v),
+            "grad_loss": float(grad_v),
         }
         if return_next_mem:
             return total, metrics, next_mem
@@ -121,6 +148,7 @@ class GlintFlowMatcher(nn.Module):
         paired_refs: list[PairedRefTensor] | None = None,
         y_obs_linear: torch.Tensor | None = None,
         y_obs_already_filtered: bool = False,
+        use_amp: bool = False,
     ) -> tuple[torch.Tensor, dict[str, float]]:
         """Stage 3 ReFlow straight-trajectory distillation from a multi-step teacher into 1-2 NFEs."""
         with torch.no_grad():
@@ -137,6 +165,7 @@ class GlintFlowMatcher(nn.Module):
                 method="heun",
                 y_obs_linear=y_obs_linear,
                 y_obs_already_filtered=y_obs_already_filtered,
+                use_amp=use_amp,
             )
         return self.compute_training_loss(
             l_init_rgb,
@@ -149,6 +178,7 @@ class GlintFlowMatcher(nn.Module):
             entity_id=entity_id,
             paired_refs=paired_refs,
             bridge_sigma=0.0,  # Exact deterministic straightening along coupled (x0, x1_teacher) pair
+            use_amp=use_amp,
         )
 
     @torch.no_grad()
@@ -168,6 +198,7 @@ class GlintFlowMatcher(nn.Module):
         y_obs_linear: torch.Tensor | None = None,
         retract_steps: int | None = None,
         y_obs_already_filtered: bool = False,
+        use_amp: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Integrate the Metric-Nyquist residual ODE from `t=0` (`L_init`) to `t=1` in 1-4 NFEs,
         followed by optional Gauss-Newton nonlinear manifold retraction onto `y_obs_linear`."""
@@ -178,55 +209,76 @@ class GlintFlowMatcher(nn.Module):
         b = x.shape[0]
         dt = 1.0 / float(n_steps)
         mem_out = prev_mem
+        amp_enabled = bool(use_amp) and (x0.device.type == "cuda")
+        shared_ctx = (
+            self.projector.prepare_solve_context(gates, u_state=x0)
+            if self.cfg.frozen_tangent_bridge
+            else None
+        )
 
         for i in range(n_steps):
             t0 = torch.full((b,), i * dt, device=x.device, dtype=x.dtype)
-            raw_v0, mem0 = self.net(
-                x,
-                t0,
-                cond_phys,
-                mode_id,
-                prev_mem=prev_mem,
-                canonical_xyz=canonical_xyz,
-                entity_id=entity_id,
-                paired_refs=paired_refs,
-            )
+            with torch.amp.autocast("cuda", dtype=torch.float16, enabled=amp_enabled):
+                raw_v0, mem0 = self.net(
+                    x,
+                    t0,
+                    cond_phys,
+                    mode_id,
+                    prev_mem=prev_mem,
+                    canonical_xyz=canonical_xyz,
+                    entity_id=entity_id,
+                    paired_refs=paired_refs,
+                )
+            raw_v0 = raw_v0.to(dtype=x.dtype)
+            mem0 = mem0.to(dtype=x.dtype)
             u_p0 = x0 if self.cfg.frozen_tangent_bridge else x
-            v0 = self.projector.project_velocity(raw_v0, gates, u_state=u_p0)
+            v0 = self.projector.project_velocity(
+                raw_v0, gates, u_state=u_p0, solve_ctx=shared_ctx
+            )
             mem_out = mem0
 
             if solver == "heun" and n_steps >= 2:
                 x_pred = x + dt * v0
                 t1 = torch.full((b,), (i + 1) * dt, device=x.device, dtype=x.dtype)
-                raw_v1, mem1 = self.net(
-                    x_pred,
-                    t1,
-                    cond_phys,
-                    mode_id,
-                    prev_mem=prev_mem,
-                    canonical_xyz=canonical_xyz,
-                    entity_id=entity_id,
-                    paired_refs=paired_refs,
-                )
+                with torch.amp.autocast("cuda", dtype=torch.float16, enabled=amp_enabled):
+                    raw_v1, mem1 = self.net(
+                        x_pred,
+                        t1,
+                        cond_phys,
+                        mode_id,
+                        prev_mem=prev_mem,
+                        canonical_xyz=canonical_xyz,
+                        entity_id=entity_id,
+                        paired_refs=paired_refs,
+                    )
+                raw_v1 = raw_v1.to(dtype=x.dtype)
+                mem1 = mem1.to(dtype=x.dtype)
                 u_p1 = x0 if self.cfg.frozen_tangent_bridge else x_pred
-                v1 = self.projector.project_velocity(raw_v1, gates, u_state=u_p1)
+                v1 = self.projector.project_velocity(
+                    raw_v1, gates, u_state=u_p1, solve_ctx=shared_ctx
+                )
                 x = x + 0.5 * dt * (v0 + v1)
                 mem_out = mem1
             elif solver == "midpoint" and n_steps >= 2:
                 x_mid = x + 0.5 * dt * v0
                 tm = torch.full((b,), (i + 0.5) * dt, device=x.device, dtype=x.dtype)
-                raw_vm, mem_m = self.net(
-                    x_mid,
-                    tm,
-                    cond_phys,
-                    mode_id,
-                    prev_mem=prev_mem,
-                    canonical_xyz=canonical_xyz,
-                    entity_id=entity_id,
-                    paired_refs=paired_refs,
-                )
+                with torch.amp.autocast("cuda", dtype=torch.float16, enabled=amp_enabled):
+                    raw_vm, mem_m = self.net(
+                        x_mid,
+                        tm,
+                        cond_phys,
+                        mode_id,
+                        prev_mem=prev_mem,
+                        canonical_xyz=canonical_xyz,
+                        entity_id=entity_id,
+                        paired_refs=paired_refs,
+                    )
+                raw_vm = raw_vm.to(dtype=x.dtype)
+                mem_m = mem_m.to(dtype=x.dtype)
                 u_pm = x0 if self.cfg.frozen_tangent_bridge else x_mid
-                vm = self.projector.project_velocity(raw_vm, gates, u_state=u_pm)
+                vm = self.projector.project_velocity(
+                    raw_vm, gates, u_state=u_pm, solve_ctx=shared_ctx
+                )
                 x = x + dt * vm
                 mem_out = mem_m
             else:

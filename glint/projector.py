@@ -34,6 +34,47 @@ from typing import Any
 
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
+
+
+class _SelfAdjointProjectVelocityFn(torch.autograd.Function):
+    """Exact self-adjoint custom autograd for `Pi(v) = H(u)^{-1} ((1 - M_lock) * v)`.
+
+    Because `H(u) = I + A(u)^T A(u)` is symmetric positive-definite on the unlocked subspace,
+    `Pi = P_u H(u)^{-1} P_u` is self-adjoint (`Pi^T == Pi`). Computing both forward `Pi(v)` and
+    backward `Pi(grad_out)` under `torch.no_grad()` while reusing ONE cached `solve_ctx` avoids
+    recording the entire iterative PCG + EWA/FFT graph into autograd (saving >5x backward ops/VRAM).
+    """
+
+    @staticmethod
+    def forward(ctx, velocity, projector, gates, u_state, cg_iters, solve_ctx):
+        if solve_ctx is None:
+            solve_ctx = projector.prepare_solve_context(gates, u_state=u_state)
+        ctx.projector = projector
+        ctx.gates = gates
+        ctx.u_state = u_state
+        ctx.cg_iters = cg_iters
+        ctx.solve_ctx = solve_ctx
+        with torch.no_grad():
+            return projector._solve_h_inv(
+                velocity,
+                gates,
+                u_state=u_state,
+                cg_iters=cg_iters,
+                solve_ctx=solve_ctx,
+            )
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        with torch.no_grad():
+            grad_v = ctx.projector._solve_h_inv(
+                grad_output.contiguous(),
+                ctx.gates,
+                u_state=ctx.u_state,
+                cg_iters=ctx.cg_iters,
+                solve_ctx=ctx.solve_ctx,
+            )
+        return grad_v, None, None, None, None, None
 
 
 class LogRadianceCodec:
@@ -95,6 +136,10 @@ def eigen_2x2_torch(
 class MetricNyquistOrthogonalProjector(nn.Module):
     """Exact SPD Bayesian Null-Space Metric-Nyquist projector `Pi = H(u)^{-1}` (GLINT 0002)."""
 
+    # Automatic unfold/fold threshold (~128 MB FP32): vectorized on training/SD/HD tiles,
+    # automatically falls back to low-memory loop on huge 4K frames.
+    _EWA_UNFOLD_MAX_ELEMS: int = 32_000_000
+
     def __init__(
         self,
         radius: int = 2,
@@ -140,10 +185,19 @@ class MetricNyquistOrthogonalProjector(nn.Module):
             (int(dy.reshape(-1)[i].item()), int(dx.reshape(-1)[i].item())) for i in range(k * k)
         ]
         self._center_idx = (k * k) // 2
+        ident_k = torch.zeros((1, k * k, 1, 1), dtype=torch.float32)
+        ident_k[0, self._center_idx, 0, 0] = 1.0
+        self.register_buffer("ident_kernel", ident_k, persistent=False)
+        self._gather_cache: dict[tuple[int, int, torch.device], list[torch.Tensor]] = {}
+        self._ker_flat_cache: dict[tuple[int, int, torch.device], torch.Tensor] = {}
 
     def _build_gather_indices(
         self, h: int, w: int, device: torch.device
     ) -> list[torch.Tensor]:
+        key = (h, w, device)
+        cached = self._gather_cache.get(key)
+        if cached is not None:
+            return cached
         ys = torch.arange(h, device=device, dtype=torch.long)
         xs = torch.arange(w, device=device, dtype=torch.long)
         gy, gx = torch.meshgrid(ys, xs, indexing="ij")
@@ -152,6 +206,8 @@ class MetricNyquistOrthogonalProjector(nn.Module):
             sy = torch.clamp(gy + dy, 0, h - 1)
             sx = torch.clamp(gx + dx, 0, w - 1)
             indices.append((sy * w + sx).reshape(-1))
+        if len(self._gather_cache) < 16:
+            self._gather_cache[key] = indices
         return indices
 
     def compute_ewa_weights(
@@ -258,12 +314,10 @@ class MetricNyquistOrthogonalProjector(nn.Module):
             weights = torch.where(ok_2d, w_2d, w_1d)
             weights = weights / torch.clamp(weights.sum(dim=1, keepdim=True), min=1e-12)
 
-        # Exact identity kernel where neither axis is sub-Nyquist.
+        # Exact identity kernel where neither axis is sub-Nyquist (branchless, zero GPU-CPU sync).
         skip = (~has_u) & (~has_v)
-        if bool(skip.any()):
-            ident = torch.zeros_like(weights)
-            ident[:, self._center_idx : self._center_idx + 1] = 1.0
-            weights = torch.where(skip, ident, weights)
+        ident = self.ident_kernel.to(dtype=weights.dtype, device=weights.device)
+        weights = torch.where(skip, ident, weights)
         return weights
 
     def apply_ewa(
@@ -272,8 +326,20 @@ class MetricNyquistOrthogonalProjector(nn.Module):
         weights: torch.Tensor,
         gather_indices: list[torch.Tensor],
     ) -> torch.Tensor:
-        """Apply forward anisotropic EWA operator `y = L_G(x)` without `unfold` memory bloat."""
+        """Apply forward anisotropic EWA operator `y = L_G(x)` (vectorized unfold with 4K loop fallback)."""
         b, c, h, w = x.shape
+        k_side = 2 * self.radius + 1
+        k_sq = k_side * k_side
+        if (
+            weights.shape[1] == k_sq
+            and b * c * k_sq * h * w <= self._EWA_UNFOLD_MAX_ELEMS
+        ):
+            r = self.radius
+            x_pad = F.pad(x, (r, r, r, r), mode="replicate")
+            patches = F.unfold(x_pad, kernel_size=k_side).reshape(b, c, k_sq, h * w)
+            w_flat = weights.reshape(b, 1, k_sq, h * w)
+            return (patches * w_flat).sum(dim=2).reshape(b, c, h, w)
+
         x_flat = x.reshape(b, c, h * w)
         w_flat = weights.reshape(b, len(gather_indices), h * w)
         out = torch.zeros_like(x_flat)
@@ -290,6 +356,48 @@ class MetricNyquistOrthogonalProjector(nn.Module):
     ) -> torch.Tensor:
         """Apply exact mathematical adjoint `x = L_G^T(y)` satisfying `<y, L_G x> == <L_G^T y, x>`."""
         b, c, h, w = y.shape
+        k_side = 2 * self.radius + 1
+        k_sq = k_side * k_side
+        if (
+            weights.shape[1] == k_sq
+            and b * c * k_sq * h * w <= self._EWA_UNFOLD_MAX_ELEMS
+        ):
+            r = self.radius
+            y_flat = y.reshape(b, c, 1, h * w)
+            w_flat = weights.reshape(b, 1, k_sq, h * w)
+            weighted = (y_flat * w_flat).reshape(b, c * k_sq, h * w)
+            padded = F.fold(weighted, output_size=(h + 2 * r, w + 2 * r), kernel_size=k_side)
+            # Exact transpose of replicate padding: fold border strips back into boundary rows/cols.
+            top_sum = padded[:, :, :r, :].sum(dim=2, keepdim=True)
+            bot_sum = padded[:, :, h + r :, :].sum(dim=2, keepdim=True)
+            mid_y = padded[:, :, r : h + r, :]
+            if h == 1:
+                mid_y = mid_y + top_sum + bot_sum
+            else:
+                mid_y = torch.cat(
+                    [
+                        mid_y[:, :, :1, :] + top_sum,
+                        mid_y[:, :, 1:-1, :],
+                        mid_y[:, :, -1:, :] + bot_sum,
+                    ],
+                    dim=2,
+                )
+            left_sum = mid_y[:, :, :, :r].sum(dim=3, keepdim=True)
+            right_sum = mid_y[:, :, :, w + r :].sum(dim=3, keepdim=True)
+            out = mid_y[:, :, :, r : w + r]
+            if w == 1:
+                out = out + left_sum + right_sum
+            else:
+                out = torch.cat(
+                    [
+                        out[:, :, :, :1] + left_sum,
+                        out[:, :, :, 1:-1],
+                        out[:, :, :, -1:] + right_sum,
+                    ],
+                    dim=3,
+                )
+            return out
+
         y_flat = y.reshape(b, c, h * w)
         w_flat = weights.reshape(b, len(gather_indices), h * w)
         out = torch.zeros_like(y_flat)
@@ -336,13 +444,8 @@ class MetricNyquistOrthogonalProjector(nn.Module):
         """Exact diagonal of primal `H = I + J L_G^T m_obs^2 L_G J` for Jacobi PCG."""
         b, c_m, h, w = m_obs_sq.shape
         c = jac.shape[1] if jac is not None else c_m
-        m_flat = m_obs_sq.expand(b, c, h, w).reshape(b, c, h * w)
-        w_flat = weights.reshape(b, len(gather_indices), h * w)
-        diag_lg = torch.zeros((b, c, h * w), device=m_obs_sq.device, dtype=m_obs_sq.dtype)
-        for k, idx in enumerate(gather_indices):
-            wk = w_flat[:, k : k + 1, :]
-            diag_lg.index_add_(2, idx, m_flat * (wk * wk))
-        diag_lg = diag_lg.reshape(b, c, h, w)
+        m_exp = m_obs_sq.expand(b, c, h, w)
+        diag_lg = self.apply_ewa_adjoint(m_exp, weights * weights, gather_indices)
         if jac is not None:
             diag = 1.0 + (jac * jac) * diag_lg * unlocked_f
         else:
@@ -357,18 +460,26 @@ class MetricNyquistOrthogonalProjector(nn.Module):
         jac: torch.Tensor | None,
         unlocked_f: torch.Tensor,
     ) -> torch.Tensor:
-        """Exact diagonal of dual `S = I + A A^T` via single forward gather (zero scatter)."""
+        """Exact diagonal of dual `S = I + A A^T` via vectorized forward EWA gather (zero scatter)."""
         b, c_m, h, w = m_obs_sq.shape
         c = jac.shape[1] if jac is not None else c_m
         d_j = ((jac * jac) * unlocked_f) if jac is not None else unlocked_f.expand(b, c, h, w)
-        dj_flat = d_j.reshape(b, c, h * w)
-        w_flat = weights.reshape(b, len(gather_indices), h * w)
-        acc = torch.zeros((b, c, h * w), device=m_obs_sq.device, dtype=m_obs_sq.dtype)
-        for k, idx in enumerate(gather_indices):
-            wk = w_flat[:, k : k + 1, :]
-            acc = acc + (wk * wk) * dj_flat[:, :, idx]
-        diag = 1.0 + m_obs_sq.expand(b, c, h, w) * acc.reshape(b, c, h, w)
+        acc = self.apply_ewa(d_j, weights * weights, gather_indices)
+        diag = 1.0 + m_obs_sq.expand(b, c, h, w) * acc
         return torch.clamp(diag, min=1.0)
+
+    def _get_ker_flat_indices(self, h2: int, w2: int, device: torch.device) -> torch.Tensor:
+        key = (h2, w2, device)
+        idx = self._ker_flat_cache.get(key)
+        if idx is None:
+            idx = torch.tensor(
+                [((-dy) % h2) * w2 + ((-dx) % w2) for dy, dx in self._offsets],
+                dtype=torch.long,
+                device=device,
+            )
+            if len(self._ker_flat_cache) < 16:
+                self._ker_flat_cache[key] = idx
+        return idx
 
     def _build_spectral_preconditioner(
         self,
@@ -393,7 +504,6 @@ class MetricNyquistOrthogonalProjector(nn.Module):
             jac,
             gates["unlocked_f"],
         )
-        inv_diag = 1.0 / s_diag
 
         b, _, h, w = s_diag.shape
         w_ewa = gates["ewa_weights"].float()
@@ -402,8 +512,6 @@ class MetricNyquistOrthogonalProjector(nn.Module):
         act_c = spec_act.to(dtype=torch.float32)
         act_sp = spec_act.any(dim=1, keepdim=True).to(dtype=torch.float32)
         act_sum = act_sp.sum(dim=(2, 3), keepdim=True)
-        if float(act_sum.max().item()) <= 1.0:
-            return lambda r: inv_diag * r
 
         w_mean = (w_ewa * act_sp).sum(dim=(2, 3), keepdim=True) / torch.clamp(act_sum, min=1.0)
         w_sq_pix = (w_ewa * w_ewa).sum(dim=1, keepdim=True)
@@ -435,11 +543,10 @@ class MetricNyquistOrthogonalProjector(nn.Module):
         gamma_eff = gamma_bar * coherence * gamma_unif * has_act
 
         h2, w2 = 2 * h, 2 * w
-        ker = torch.zeros((b, 1, h2, w2), device=s_diag.device, dtype=torch.float32)
-        for k_idx, (dy, dx) in enumerate(self._offsets):
-            ker[:, 0, (-dy) % h2, (-dx) % w2] = (
-                ker[:, 0, (-dy) % h2, (-dx) % w2] + w_mean[:, k_idx, 0, 0]
-            )
+        ker_flat = torch.zeros((b, h2 * w2), device=s_diag.device, dtype=torch.float32)
+        ker_idx = self._get_ker_flat_indices(h2, w2, s_diag.device)
+        ker_flat.index_add_(1, ker_idx, w_mean.reshape(b, k_side * k_side))
+        ker = ker_flat.view(b, 1, h2, w2)
         l_hat_sq = torch.fft.rfft2(ker).abs().pow(2)
         inv_spec = 1.0 / (1.0 + gamma_eff * l_hat_sq)
 
@@ -628,6 +735,34 @@ class MetricNyquistOrthogonalProjector(nn.Module):
         w_u = w * gates["unlocked_f"]
         return w_u + self._apply_at(self._apply_a(w_u, gates, m_sqrt, jac), gates, m_sqrt, jac)
 
+    def prepare_solve_context(
+        self,
+        gates: dict[str, Any],
+        u_state: torch.Tensor | None = None,
+    ) -> dict[str, Any]:
+        """Precompute `(m_sqrt, jac, apply_precond)` once for repeated solves at a shared `u_state`."""
+        with torch.no_grad():
+            m_sqrt, jac = self._compute_obs_weight_sqrt(gates, u_state)
+            apply_precond = None
+            inv_diag = None
+            if gates["has_sub_nyquist"]:
+                if self.dual_woodbury_proj:
+                    apply_precond = self._build_spectral_preconditioner(gates, m_sqrt, jac)
+                else:
+                    inv_diag = 1.0 / self._compute_h_diag(
+                        m_sqrt * m_sqrt,
+                        gates["ewa_weights"],
+                        gates["gather_indices"],
+                        jac,
+                        gates["unlocked_f"],
+                    )
+        return {
+            "m_sqrt": m_sqrt,
+            "jac": jac,
+            "apply_precond": apply_precond,
+            "inv_diag": inv_diag,
+        }
+
     def _solve_s_inv(
         self,
         rhs_obs: torch.Tensor,
@@ -637,6 +772,7 @@ class MetricNyquistOrthogonalProjector(nn.Module):
         *,
         cg_iters: int | None = None,
         tol: float = 1e-7,
+        apply_precond: Any | None = None,
     ) -> torch.Tensor:
         """Solve dual Schur system `(I + A A^T) z = rhs_obs` via Mirror-DCT Fisher-Spectral PCG."""
         if not gates["has_sub_nyquist"]:
@@ -647,7 +783,8 @@ class MetricNyquistOrthogonalProjector(nn.Module):
                 denom = 1.0 + m_sq * gates["unlocked_f"]
             return rhs_obs / torch.clamp(denom, min=1.0)
 
-        apply_precond = self._build_spectral_preconditioner(gates, m_sqrt, jac)
+        if apply_precond is None:
+            apply_precond = self._build_spectral_preconditioner(gates, m_sqrt, jac)
 
         def apply_s(vec: torch.Tensor) -> torch.Tensor:
             return vec + self._apply_a(
@@ -664,10 +801,12 @@ class MetricNyquistOrthogonalProjector(nn.Module):
         )
         n_iters = self.cg_iters if cg_iters is None else max(1, int(cg_iters))
         zeros_s = torch.zeros_like(rz)
-        for _ in range(n_iters):
+        # Skip per-iteration host sync on CUDA for short fixed-iteration CG (step_ok masks converged items identically).
+        check_early = (not rhs_obs.is_cuda) or (n_iters > 16)
+        for it in range(n_iters):
             r_norm2 = (r.double() * r.double()).sum(dim=(1, 2, 3), keepdim=True)
             active = r_norm2 > (tol * tol) * b_norm2
-            if not bool(active.any()):
+            if check_early and (it == 0 or (it + 1) % 4 == 0) and not bool(active.any()):
                 break
             ap = apply_s(p)
             pap = (p.double() * ap.double()).sum(dim=(1, 2, 3), keepdim=True)
@@ -690,11 +829,21 @@ class MetricNyquistOrthogonalProjector(nn.Module):
         u_state: torch.Tensor | None = None,
         cg_iters: int | None = None,
         tol: float = 1e-7,
+        solve_ctx: dict[str, Any] | None = None,
     ) -> torch.Tensor:
         """Solve `H(u) x = rhs_unlocked` via Dual Woodbury (default) or Primal Jacobi-PCG."""
         unlocked_f = gates["unlocked_f"]
         b_vec = rhs * unlocked_f
-        m_sqrt, jac = self._compute_obs_weight_sqrt(gates, u_state)
+        if solve_ctx is not None:
+            m_sqrt = solve_ctx["m_sqrt"]
+            jac = solve_ctx["jac"]
+            apply_precond = solve_ctx["apply_precond"]
+            inv_diag_cached = solve_ctx["inv_diag"]
+        else:
+            m_sqrt, jac = self._compute_obs_weight_sqrt(gates, u_state)
+            apply_precond = None
+            inv_diag_cached = None
+
         if not gates["has_sub_nyquist"]:
             # L_G == I everywhere: H(u) is strictly diagonal -> exact 0-iteration closed form!
             m_sq = m_sqrt * m_sqrt
@@ -706,15 +855,30 @@ class MetricNyquistOrthogonalProjector(nn.Module):
 
         if self.dual_woodbury_proj:
             ab = self._apply_a(b_vec, gates, m_sqrt, jac)
-            z = self._solve_s_inv(ab, gates, m_sqrt, jac, cg_iters=cg_iters, tol=tol)
+            z = self._solve_s_inv(
+                ab,
+                gates,
+                m_sqrt,
+                jac,
+                cg_iters=cg_iters,
+                tol=tol,
+                apply_precond=apply_precond,
+            )
             return (b_vec - self._apply_at(z, gates, m_sqrt, jac)) * unlocked_f
 
-        inv_diag = 1.0 / self._compute_h_diag(
-            m_sqrt * m_sqrt,
-            gates["ewa_weights"],
-            gates["gather_indices"],
-            jac,
-            unlocked_f,
+        inv_diag = (
+            inv_diag_cached
+            if inv_diag_cached is not None
+            else (
+                1.0
+                / self._compute_h_diag(
+                    m_sqrt * m_sqrt,
+                    gates["ewa_weights"],
+                    gates["gather_indices"],
+                    jac,
+                    unlocked_f,
+                )
+            )
         )
 
         def apply_h_local(vec: torch.Tensor) -> torch.Tensor:
@@ -731,10 +895,11 @@ class MetricNyquistOrthogonalProjector(nn.Module):
         )
         n_iters = self.cg_iters if cg_iters is None else max(1, int(cg_iters))
         zeros_s = torch.zeros_like(rz)
-        for _ in range(n_iters):
+        check_early = (not b_vec.is_cuda) or (n_iters > 16)
+        for it in range(n_iters):
             r_norm2 = (r.double() * r.double()).sum(dim=(1, 2, 3), keepdim=True)
             active = r_norm2 > (tol * tol) * b_norm2
-            if not bool(active.any()):
+            if check_early and (it == 0 or (it + 1) % 4 == 0) and not bool(active.any()):
                 break
             ap = apply_h_local(p)
             pap = (p.double() * ap.double()).sum(dim=(1, 2, 3), keepdim=True)
@@ -756,9 +921,21 @@ class MetricNyquistOrthogonalProjector(nn.Module):
         *,
         u_state: torch.Tensor | None = None,
         cg_iters: int | None = None,
+        solve_ctx: dict[str, Any] | None = None,
     ) -> torch.Tensor:
         """Project `velocity` by exact SPD contraction `Pi(v) = H(u)^{-1} ((1 - M_lock) * v)`."""
-        return self._solve_h_inv(velocity, gates, u_state=u_state, cg_iters=cg_iters)
+        if (
+            torch.is_grad_enabled()
+            and velocity.requires_grad
+            and gates["has_sub_nyquist"]
+            and (u_state is None or not u_state.requires_grad)
+        ):
+            return _SelfAdjointProjectVelocityFn.apply(
+                velocity, self, gates, u_state, cg_iters, solve_ctx
+            )
+        return self._solve_h_inv(
+            velocity, gates, u_state=u_state, cg_iters=cg_iters, solve_ctx=solve_ctx
+        )
 
     def sample_bridge_noise(
         self,
@@ -769,6 +946,7 @@ class MetricNyquistOrthogonalProjector(nn.Module):
         device: torch.device | None = None,
         dtype: torch.dtype | None = None,
         cg_iters: int | None = None,
+        solve_ctx: dict[str, Any] | None = None,
     ) -> torch.Tensor:
         """Papandreou-Yuille Perturb-and-MAP exact sampler for `N(0, H(u)^{-1})`.
 
@@ -780,13 +958,28 @@ class MetricNyquistOrthogonalProjector(nn.Module):
         dt = dtype or gates["prec"].dtype
         eta1 = torch.randn(shape, device=dev, dtype=dt) * gates["unlocked_f"]
         eta2 = torch.randn(shape, device=dev, dtype=dt)
-        m_sqrt, jac = self._compute_obs_weight_sqrt(gates, u_state)
+        if solve_ctx is not None:
+            m_sqrt = solve_ctx["m_sqrt"]
+            jac = solve_ctx["jac"]
+            apply_precond = solve_ctx["apply_precond"]
+        else:
+            m_sqrt, jac = self._compute_obs_weight_sqrt(gates, u_state)
+            apply_precond = None
         if self.dual_woodbury_proj:
             rhs_obs = self._apply_a(eta1, gates, m_sqrt, jac) - eta2
-            z = self._solve_s_inv(rhs_obs, gates, m_sqrt, jac, cg_iters=cg_iters)
+            z = self._solve_s_inv(
+                rhs_obs,
+                gates,
+                m_sqrt,
+                jac,
+                cg_iters=cg_iters,
+                apply_precond=apply_precond,
+            )
             return (eta1 - self._apply_at(z, gates, m_sqrt, jac)) * gates["unlocked_f"]
         rhs = eta1 + self._apply_at(eta2, gates, m_sqrt, jac)
-        return self._solve_h_inv(rhs, gates, u_state=u_state, cg_iters=cg_iters)
+        return self._solve_h_inv(
+            rhs, gates, u_state=u_state, cg_iters=cg_iters, solve_ctx=solve_ctx
+        )
 
     def retract_to_observation_manifold(
         self,
