@@ -602,7 +602,7 @@ class MetricNyquistOrthogonalProjector(nn.Module):
             has_aniso = True
 
         sub_nyquist = (
-            (lam_min < 0.999)
+            (prec > 1e-8) & (lam_min < 0.999)
             if (use_nyquist and has_aniso)
             else torch.zeros_like(lam_min, dtype=torch.bool)
         )
@@ -635,14 +635,18 @@ class MetricNyquistOrthogonalProjector(nn.Module):
         )
         lam_ratio = torch.where(hard_lock, torch.zeros_like(lam_ratio), lam_ratio)
 
+        # Keep exact identity eigenvalues on unobserved pixels (where Kerf writes anisotropy=0).
+        lam_max_obs = torch.where(sub_nyquist, lam_max, torch.ones_like(lam_max))
+        lam_min_obs = torch.where(sub_nyquist, lam_min, torch.ones_like(lam_min))
+
         # Optional Physics-Anchored Dual-Band Metric on unobserved CG pixels (prec <= 1e-6):
         # softly anchors macroscopic Layer 1+2 illumination via an isotropic Strang-Fix low-pass
         # while keeping high-frequency micro-detail in ker(L_iso) 100% unconstrained.
         has_phys_anchor = self.physics_anchor_weight > 0.0 and bool((prec <= 1e-6).any())
         if has_phys_anchor:
             unobs = prec <= 1e-6
-            lam_eff_max = torch.where(unobs, torch.full_like(lam_max, 0.25), lam_max)
-            lam_eff_min = torch.where(unobs, torch.full_like(lam_min, 0.25), lam_min)
+            lam_eff_max = torch.where(unobs, torch.full_like(lam_max_obs, 0.25), lam_max_obs)
+            lam_eff_min = torch.where(unobs, torch.full_like(lam_min_obs, 0.25), lam_min_obs)
             lam_ratio = torch.where(
                 unobs, torch.full_like(lam_ratio, self.physics_anchor_weight), lam_ratio
             )
@@ -652,7 +656,7 @@ class MetricNyquistOrthogonalProjector(nn.Module):
         else:
             has_sub = bool(sub_nyquist.any())
             if has_sub:
-                ewa_weights = self.compute_ewa_weights(lam_max, lam_min, u_max, u_min)
+                ewa_weights = self.compute_ewa_weights(lam_max_obs, lam_min_obs, u_max, u_min)
                 gather_indices = self._build_gather_indices(h, w, device)
             else:
                 ewa_weights = None
@@ -947,17 +951,30 @@ class MetricNyquistOrthogonalProjector(nn.Module):
         dtype: torch.dtype | None = None,
         cg_iters: int | None = None,
         solve_ctx: dict[str, Any] | None = None,
-    ) -> torch.Tensor:
+        eta1: torch.Tensor | None = None,
+        eta2: torch.Tensor | None = None,
+        generator: torch.Generator | None = None,
+        return_raw_noise: bool = False,
+    ) -> torch.Tensor | tuple[torch.Tensor, tuple[torch.Tensor, torch.Tensor]]:
         """Papandreou-Yuille Perturb-and-MAP exact sampler for `N(0, H(u)^{-1})`.
 
         In Dual Woodbury form: `eps = eta1_u - A^T (I + A A^T)^{-1} (A eta1_u - eta2)` matches
         `H(u)^{-1} (eta1_u + A^T eta2)` algebraically with exact `Cov(eps) = H^{-1}` while
         preserving full unit variance on high-frequency sub-Nyquist modes at low CG iterations.
+        Accepts optional pre-sampled/warped unit-variance `(eta1, eta2)` for Lagrangian video
+        noise transport and optional seeded `generator` for reproducible draws.
         """
-        dev = device or gates["prec"].device
+        dev = torch.device(device) if device is not None else gates["prec"].device
         dt = dtype or gates["prec"].dtype
-        eta1 = torch.randn(shape, device=dev, dtype=dt) * gates["unlocked_f"]
-        eta2 = torch.randn(shape, device=dev, dtype=dt)
+
+        def _randn_like_shape() -> torch.Tensor:
+            if generator is not None and generator.device != dev:
+                return torch.randn(shape, device=generator.device, dtype=dt, generator=generator).to(dev)
+            return torch.randn(shape, device=dev, dtype=dt, generator=generator)
+
+        raw_eta1 = eta1.to(device=dev, dtype=dt) if eta1 is not None else _randn_like_shape()
+        raw_eta2 = eta2.to(device=dev, dtype=dt) if eta2 is not None else _randn_like_shape()
+        eta1_u = raw_eta1 * gates["unlocked_f"]
         if solve_ctx is not None:
             m_sqrt = solve_ctx["m_sqrt"]
             jac = solve_ctx["jac"]
@@ -966,7 +983,7 @@ class MetricNyquistOrthogonalProjector(nn.Module):
             m_sqrt, jac = self._compute_obs_weight_sqrt(gates, u_state)
             apply_precond = None
         if self.dual_woodbury_proj:
-            rhs_obs = self._apply_a(eta1, gates, m_sqrt, jac) - eta2
+            rhs_obs = self._apply_a(eta1_u, gates, m_sqrt, jac) - raw_eta2
             z = self._solve_s_inv(
                 rhs_obs,
                 gates,
@@ -975,11 +992,15 @@ class MetricNyquistOrthogonalProjector(nn.Module):
                 cg_iters=cg_iters,
                 apply_precond=apply_precond,
             )
-            return (eta1 - self._apply_at(z, gates, m_sqrt, jac)) * gates["unlocked_f"]
-        rhs = eta1 + self._apply_at(eta2, gates, m_sqrt, jac)
-        return self._solve_h_inv(
-            rhs, gates, u_state=u_state, cg_iters=cg_iters, solve_ctx=solve_ctx
-        )
+            eps = (eta1_u - self._apply_at(z, gates, m_sqrt, jac)) * gates["unlocked_f"]
+        else:
+            rhs = eta1_u + self._apply_at(raw_eta2, gates, m_sqrt, jac)
+            eps = self._solve_h_inv(
+                rhs, gates, u_state=u_state, cg_iters=cg_iters, solve_ctx=solve_ctx
+            )
+        if return_raw_noise:
+            return eps, (raw_eta1, raw_eta2)
+        return eps
 
     def retract_to_observation_manifold(
         self,

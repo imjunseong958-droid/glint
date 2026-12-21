@@ -24,7 +24,7 @@ from glint.baseline import compute_metric_nyquist_base
 from glint.data import Kpb2SequenceDataset, collate_frame_batch, make_synthetic_sequence
 from glint.flow import GlintFlowMatcher
 from glint.kmdl import export_glint_to_kmdl
-from glint.model import pack_conditioning_tensors, warp_feature_backward
+from glint.model import pack_conditioning_tensors, warp_feature_backward, warp_unit_noise_backward
 from glint.projector import LogRadianceCodec
 from glint.spec import GLINT_MODEL_VERSION, GlintConfig
 
@@ -79,6 +79,13 @@ def _prepare_step_inputs(
     sample: dict[str, Any],
     device: torch.device,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, dict[str, Any]]:
+    if sample.get("direct_radiance") is None:
+        raise ValueError("training sample is missing required `direct_radiance` tensor")
+    if sample.get("target_rgb") is None:
+        raise ValueError(
+            "training sample is missing required `target_rgb` supervision tensor "
+            "(export held-out `.kpb2` bundles with `kerf posterior pack --holdout`)"
+        )
     direct = sample["direct_radiance"].to(device)
     target = sample["target_rgb"].to(device)
     _, _, h, w = direct.shape
@@ -180,31 +187,45 @@ def evaluate_matcher(
     device: torch.device,
     *,
     nfe_steps: int = 2,
+    eval_seed: int = 12345,
 ) -> dict[str, float]:
-    """Evaluate `matcher` on a fixed validation suite against `L_init` baseline."""
+    """Evaluate `matcher` on a fixed validation suite against `L_init` baseline.
+
+    Uses deterministic seeded Lagrangian noise transport across continuous frames so
+    validation metrics are reproducible and match streaming inference behavior.
+    """
     matcher.eval()
     mse_init = 0.0
     mse_pred = 0.0
     max_obs_err = 0.0
     rel_hdr_ewa_err = 0.0
     count = 0
-    for seq in val_sequences:
+    for seq_idx, seq in enumerate(val_sequences):
         prev_mem = None
+        prev_raw_noise: tuple[torch.Tensor, torch.Tensor] | None = None
+        gen = torch.Generator(device=device).manual_seed(int(eval_seed) + seq_idx)
         for sample in seq:
             if sample.get("continuity") in ("cut", "seek"):
                 prev_mem = None
+                prev_raw_noise = None
             l_init, target, cond_phys, gates = _prepare_step_inputs(matcher, sample, device)
             motion_bwd = sample.get("motion_bwd")
             disocc = sample.get("disocclusion")
-            if prev_mem is not None:
-                prev_mem = warp_feature_backward(
-                    prev_mem,
-                    motion_bwd.to(device) if motion_bwd is not None else None,
-                    disocc.to(device) if disocc is not None else None,
+            motion_dev = motion_bwd.to(device) if motion_bwd is not None else None
+            disocc_dev = disocc.to(device) if disocc is not None else None
+            if prev_mem is not None and tuple(prev_mem.shape[-2:]) == tuple(l_init.shape[-2:]):
+                prev_mem = warp_feature_backward(prev_mem, motion_dev, disocc_dev)
+            else:
+                prev_mem = None
+            warped_noise = None
+            if prev_raw_noise is not None and tuple(prev_raw_noise[0].shape) == tuple(l_init.shape):
+                warped_noise = (
+                    warp_unit_noise_backward(prev_raw_noise[0], motion_dev, disocc_dev, generator=gen),
+                    warp_unit_noise_backward(prev_raw_noise[1], motion_dev, disocc_dev, generator=gen),
                 )
             footage_dev = sample["footage_rgb"].to(device) if sample.get("footage_rgb") is not None else None
             obs_filtered = bool(sample.get("y_obs_already_filtered", False))
-            pred, next_mem = matcher.sample_ode(
+            pred, next_mem, next_raw_noise = matcher.sample_ode(
                 l_init,
                 cond_phys,
                 gates,
@@ -222,8 +243,14 @@ def evaluate_matcher(
                 steps=nfe_steps,
                 y_obs_linear=footage_dev,
                 y_obs_already_filtered=obs_filtered,
+                raw_noise_pair=warped_noise,
+                generator=gen,
+                return_raw_noise=True,
             )
             prev_mem = next_mem
+            prev_raw_noise = next_raw_noise
+            if str(sample.get("role") or "target").lower() == "anchor":
+                continue
             u_tgt = LogRadianceCodec.encode(target)
             u_init = LogRadianceCodec.encode(l_init)
             u_pred = LogRadianceCodec.encode(pred)
@@ -263,10 +290,49 @@ def evaluate_matcher(
     }
 
 
+def _split_kpb2_train_val(
+    kpb2_paths: list[str | Path],
+    val_kpb2_paths: list[str | Path] | None,
+) -> tuple[Kpb2SequenceDataset, list[list[dict[str, Any]]], list[int] | None, list[str]]:
+    """Build strictly disjoint train/val `.kpb2` sets (zero file or frame leakage)."""
+    warnings_out: list[str] = []
+    paths = [Path(p) for p in kpb2_paths]
+    if val_kpb2_paths:
+        train_ds = Kpb2SequenceDataset(paths)
+        val_ds = Kpb2SequenceDataset(list(val_kpb2_paths))
+        val_seqs = [val_ds[i] for i in range(min(3, len(val_ds)))]
+        return train_ds, val_seqs, None, warnings_out
+
+    if len(paths) >= 2:
+        n_val = max(1, min(3, len(paths) // 5))
+        train_ds = Kpb2SequenceDataset(paths[:-n_val])
+        val_ds = Kpb2SequenceDataset(paths[-n_val:])
+        val_seqs = [val_ds[i] for i in range(len(val_ds))]
+        return train_ds, val_seqs, None, warnings_out
+
+    # Single .kpb2 file: hold out tail target frame(s) so validation stays strictly disjoint and non-anchor.
+    full_ds = Kpb2SequenceDataset(paths)
+    n_frames = full_ds.num_frames(0)
+    target_idxs = full_ds.target_frame_indices(0)
+    if n_frames >= 3 and len(target_idxs) >= 2:
+        n_val_targets = max(1, len(target_idxs) // 5)
+        val_idxs = target_idxs[-n_val_targets:]
+        val_set = set(val_idxs)
+        train_frame_slice = [t for t in range(n_frames) if t not in val_set]
+        val_seq = [full_ds.get_frame(0, t) for t in val_idxs]
+        return full_ds, [val_seq], train_frame_slice, warnings_out
+
+    warnings_out.append(
+        "Only one short .kpb2 file (< 3 frames) was supplied; validation overlaps training data."
+    )
+    return full_ds, [full_ds[0]], None, warnings_out
+
+
 def train_glint(
     tcfg: TrainConfig,
     *,
     kpb2_paths: list[str | Path] | None = None,
+    val_kpb2_paths: list[str | Path] | None = None,
 ) -> tuple[GlintFlowMatcher, dict[str, Any]]:
     """Run the full 3-stage GLINT 0002 curriculum (Stage 1 -> Stage 2 -> Stage 3 ReFlow)."""
     torch.manual_seed(tcfg.seed)
@@ -301,11 +367,16 @@ def train_glint(
         else None
     )
 
-    dataset = Kpb2SequenceDataset(kpb2_paths) if kpb2_paths else None
-    val_seqs = (
-        [dataset[i] for i in range(min(3, len(dataset)))]
-        if dataset is not None and len(dataset) > 0
-        else [
+    warnings_list: list[str] = []
+    train_frame_slice: list[int] | None = None
+    if kpb2_paths:
+        dataset, val_seqs, train_frame_slice, split_warns = _split_kpb2_train_val(
+            kpb2_paths, val_kpb2_paths
+        )
+        warnings_list.extend(split_warns)
+    else:
+        dataset = None
+        val_seqs = [
             make_synthetic_sequence(
                 tcfg.seq_frames,
                 tcfg.height,
@@ -317,14 +388,35 @@ def train_glint(
             )
             for i in range(3 if tcfg.rich_hdr_data else 2)
         ]
-    )
+
+    # Measure FNO spectral mode coverage at the effective training resolution.
+    if val_seqs and val_seqs[0] and val_seqs[0][0].get("direct_radiance") is not None:
+        eff_h, eff_w = val_seqs[0][0]["direct_radiance"].shape[-2:]
+    else:
+        eff_h, eff_w = int(tcfg.height), int(tcfg.width)
+    active_fno_y = min(mcfg.fno_modes, max(1, (eff_h // 8) // 2 + 1))
+    active_fno_x = min(mcfg.fno_modes, max(1, (eff_w // 8) // 2 + 1))
+    if mcfg.use_fno_bottleneck and (active_fno_y < mcfg.fno_modes or active_fno_x < mcfg.fno_modes):
+        min_side = 16 * max(1, mcfg.fno_modes - 1)
+        warnings_list.append(
+            f"Resolution {eff_h}x{eff_w} activates only ({active_fno_y}, {active_fno_x})/{mcfg.fno_modes} "
+            f"SpectralFnoBlock2d modes at 1/8 scale (use >= {min_side}x{min_side} for full FNO coverage)."
+        )
+
+    data_gen = torch.Generator().manual_seed(int(tcfg.seed) + 101)
 
     def fetch_seq(step: int, *, frame_indices: list[int] | None = None) -> list[dict[str, Any]]:
         if dataset is not None and len(dataset) > 0:
-            seq = dataset[step % len(dataset)]
+            file_idx = int(torch.randint(0, len(dataset), (1,), generator=data_gen).item())
+            if train_frame_slice is not None:
+                allowed = train_frame_slice
+                if frame_indices is not None:
+                    return [dataset.get_frame(file_idx, allowed[i % len(allowed)]) for i in frame_indices]
+                return [dataset.get_frame(file_idx, t) for t in allowed]
             if frame_indices is not None:
-                return [seq[i % len(seq)] for i in frame_indices]
-            return seq
+                n_f = dataset.num_frames(file_idx)
+                return [dataset.get_frame(file_idx, i % n_f) for i in frame_indices]
+            return dataset[file_idx]
         return make_synthetic_sequence(
             tcfg.seq_frames,
             tcfg.height,
@@ -339,6 +431,16 @@ def train_glint(
     def fetch_batch(base_step: int) -> dict[str, Any]:
         bs = max(1, int(tcfg.batch_size))
         samples = []
+        if dataset is not None and len(dataset) > 0:
+            for _ in range(bs):
+                file_idx = int(torch.randint(0, len(dataset), (1,), generator=data_gen).item())
+                t_cands = dataset.target_frame_indices(file_idx)
+                if train_frame_slice is not None:
+                    allowed_set = set(train_frame_slice)
+                    t_cands = [t for t in t_cands if t in allowed_set] or list(train_frame_slice)
+                pick = int(torch.randint(0, len(t_cands), (1,), generator=data_gen).item())
+                samples.append(dataset.get_frame(file_idx, t_cands[pick]))
+            return collate_frame_batch(samples)
         for bi in range(bs):
             f_idx = (base_step + bi) % max(1, int(tcfg.seq_frames))
             seq = fetch_seq(base_step * bs + bi, frame_indices=[f_idx])
@@ -422,11 +524,15 @@ def train_glint(
         maybe_log_and_val(1, step, metrics["loss"])
 
     # Stage 2: Causal multi-frame rollout with motion-warped 4D memory & cuts (batched).
+    # Because `prev_mem` is detached between frames, backpropagating `step_loss / n_frames`
+    # per frame produces bit-identical gradients while cutting peak VRAM by `seq_frames`x.
     for step in range(tcfg.stage2_steps):
         seq = fetch_seq_batch(100_000 + step)
         optimizer.zero_grad(set_to_none=True)
         prev_mem = None
-        total_loss = torch.zeros((), device=device)
+        n_seq = max(1, len(seq))
+        seq_loss_val = 0.0
+        seq_finite = True
         for sample in seq:
             cont_list = sample.get("continuities")
             if cont_list is not None:
@@ -469,14 +575,19 @@ def train_glint(
                 return_next_mem=True,
                 use_amp=amp_active,
             )
-            total_loss = total_loss + step_loss / max(1, len(seq))
-            prev_mem = next_mem
-        lv = float(total_loss.detach().item())
-        if math.isfinite(lv):
+            step_lv = float(step_loss.detach().item())
+            if not math.isfinite(step_lv):
+                seq_finite = False
+                seq_loss_val = step_lv
+                break
+            scaled_step = step_loss / float(n_seq)
             if scaler is not None:
-                scaler.scale(total_loss).backward()
+                scaler.scale(scaled_step).backward()
             else:
-                total_loss.backward()
+                scaled_step.backward()
+            seq_loss_val += step_lv / float(n_seq)
+            prev_mem = next_mem
+        if seq_finite and math.isfinite(seq_loss_val):
             if _safe_optimizer_step(
                 matcher.parameters(), optimizer, scheduler, tcfg.grad_clip, scaler=scaler
             ):
@@ -484,10 +595,11 @@ def train_glint(
             else:
                 skipped_nonfinite += 1
         else:
+            optimizer.zero_grad(set_to_none=True)
             skipped_nonfinite += 1
         global_step += 1
-        history.append({"stage": 2.0, "step": float(global_step), "loss": lv})
-        maybe_log_and_val(2, step, lv)
+        history.append({"stage": 2.0, "step": float(global_step), "loss": seq_loss_val})
+        maybe_log_and_val(2, step, seq_loss_val)
 
     # Stage 3: 1-2 NFE ReFlow straight-trajectory distillation from frozen EMA teacher.
     if tcfg.stage3_steps > 0:
@@ -545,6 +657,9 @@ def train_glint(
         "preset": tcfg.preset,
         "params": ema_matcher.net.num_parameters(),
         "fp16_mb": round(ema_matcher.net.footprint_bytes_fp16() / (1024 * 1024), 3),
+        "fno_active_modes": [active_fno_y, active_fno_x],
+        "fno_total_modes": mcfg.fno_modes,
+        "warnings": warnings_list,
         "val": val_metrics,
         "steps_run": len(history),
         "skipped_nonfinite_steps": skipped_nonfinite,

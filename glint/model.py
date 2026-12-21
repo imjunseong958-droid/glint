@@ -58,6 +58,61 @@ def warp_feature_backward(
     return warped
 
 
+def warp_unit_noise_backward(
+    prev_noise: torch.Tensor,
+    motion_bwd: torch.Tensor | None,
+    disocclusion: torch.Tensor | None,
+    *,
+    generator: torch.Generator | None = None,
+) -> torch.Tensor:
+    """Lagrangian nearest-neighbor noise transport with exact unit-variance disocclusion refresh.
+
+    Transports previous raw `N(0, I)` white noise via `mode='nearest'` (avoiding bilinear
+    smoothing/variance collapse) and refreshes out-of-bounds or disoccluded pixels using the
+    variance-preserving blend `w * warped + sqrt(1 - w^2) * fresh` (`w = 1 - disocclusion`)
+    so every pixel retains exact marginal `N(0, 1)` before `H(x_0)^{-1}` projection.
+    """
+    b, c, h, w = prev_noise.shape
+    dev, dt = prev_noise.device, prev_noise.dtype
+    if generator is not None and generator.device != dev:
+        fresh = torch.randn((b, c, h, w), device=generator.device, dtype=dt, generator=generator).to(dev)
+    else:
+        fresh = torch.randn((b, c, h, w), device=dev, dtype=dt, generator=generator)
+
+    if motion_bwd is None:
+        warped = prev_noise
+        in_bounds = torch.ones((b, 1, h, w), device=dev, dtype=dt)
+    else:
+        ys = torch.arange(h, device=dev, dtype=dt)
+        xs = torch.arange(w, device=dev, dtype=dt)
+        gy, gx = torch.meshgrid(ys, xs, indexing="ij")
+        flow = torch.nan_to_num(motion_bwd.to(device=dev, dtype=dt), nan=0.0, posinf=0.0, neginf=0.0)
+        src_x = gx.unsqueeze(0) + flow[:, 0]
+        src_y = gy.unsqueeze(0) + flow[:, 1]
+        norm_x = (2.0 * (src_x + 0.5) / max(1, w)) - 1.0
+        norm_y = (2.0 * (src_y + 0.5) / max(1, h)) - 1.0
+        grid = torch.stack([norm_x, norm_y], dim=-1)
+        warped = F.grid_sample(
+            prev_noise,
+            grid,
+            mode="nearest",
+            padding_mode="border",
+            align_corners=False,
+        )
+        in_bounds = (
+            (norm_x.abs() <= 1.0) & (norm_y.abs() <= 1.0)
+        ).to(dtype=dt).unsqueeze(1)
+
+    if disocclusion is not None:
+        dis = torch.clamp(torch.nan_to_num(disocclusion.to(device=dev, dtype=dt), nan=1.0), 0.0, 1.0)
+        keep_w = (1.0 - dis) * in_bounds
+    else:
+        keep_w = in_bounds
+
+    fresh_w = torch.sqrt(torch.clamp(1.0 - keep_w * keep_w, min=0.0))
+    return keep_w * warped + fresh_w * fresh
+
+
 class SinusoidalTimeEmb(nn.Module):
     def __init__(self, dim: int) -> None:
         super().__init__()
