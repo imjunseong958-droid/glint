@@ -1,4 +1,4 @@
-"""GLINT 0001 Flow Matcher: Orthogonal-Subspace Schrödinger Bridge, Rectified Flow & 1–4 NFE ODE Sampler."""
+"""GLINT 0002 Flow Matcher: Frozen-Tangent Orthogonal-Subspace Schrödinger Bridge, ReFlow & 1–4 NFE ODE Sampler."""
 
 from __future__ import annotations
 
@@ -15,7 +15,7 @@ from glint.spec import GlintConfig
 
 
 class GlintFlowMatcher(nn.Module):
-    """Unified GLINT 0001 trainer (Stage 1/2/3) and 1–4 NFE ODE sampler."""
+    """Unified GLINT 0002 trainer (Stage 1/2/3) and 1–4 NFE ODE sampler."""
 
     def __init__(self, cfg: GlintConfig) -> None:
         super().__init__()
@@ -27,6 +27,10 @@ class GlintFlowMatcher(nn.Module):
             cg_iters=cfg.proj_cg_iters,
             lock_stiffness=cfg.proj_lock_stiffness,
             linear_hdr_tangent=cfg.linear_hdr_tangent,
+            strang_fix_ewa=cfg.strang_fix_ewa,
+            fisher_exposure_norm=cfg.fisher_exposure_norm,
+            dual_woodbury_proj=cfg.dual_woodbury_proj,
+            physics_anchor_weight=cfg.physics_anchor_weight,
         )
 
     def compute_training_loss(
@@ -44,7 +48,7 @@ class GlintFlowMatcher(nn.Module):
         bridge_sigma: float | None = None,
         return_next_mem: bool = False,
     ) -> tuple[torch.Tensor, dict[str, float]] | tuple[torch.Tensor, dict[str, float], torch.Tensor]:
-        """Riemannian Orthogonal-Subspace Schrödinger Bridge / Rectified Flow velocity matching loss."""
+        """Frozen-Tangent Flat Orthogonal-Subspace Schrödinger Bridge / Rectified Flow loss."""
         x0 = LogRadianceCodec.encode(l_init_rgb)
         x1 = LogRadianceCodec.encode(target_rgb)
         b = x0.shape[0]
@@ -54,10 +58,12 @@ class GlintFlowMatcher(nn.Module):
         # Deterministic straight path x_bar(t) = (1 - t) x0 + t x1.
         x_bar = (1.0 - t_view) * x0 + t_view * x1
         sigma = self.cfg.bridge_sigma if bridge_sigma is None else float(bridge_sigma)
+        # Frozen-Tangent metric anchor H(x0) yields an exact flat Euclidean Schrödinger Bridge
+        # with zero Itô Christoffel/metric-divergence bias; post-ODE GN retraction handles curvature.
+        u_anchor = x0 if self.cfg.frozen_tangent_bridge else x_bar
         if sigma > 0.0:
-            # Exact Perturb-and-MAP Gaussian sample with Cov(eps) = H(x_bar)^{-1}.
             eps_proj = self.projector.sample_bridge_noise(
-                x0.shape, gates, u_state=x_bar, device=x0.device, dtype=x0.dtype
+                x0.shape, gates, u_state=u_anchor, device=x0.device, dtype=x0.dtype
             )
             noise_scale = sigma * torch.sqrt(torch.clamp(t_view * (1.0 - t_view), min=0.0))
             x_t = x_bar + noise_scale * eps_proj
@@ -74,8 +80,9 @@ class GlintFlowMatcher(nn.Module):
             entity_id=entity_id,
             paired_refs=paired_refs,
         )
-        pred_v = self.projector.project_velocity(raw_v, gates, u_state=x_t)
-        target_v = self.projector.project_velocity(x1 - x0, gates, u_state=x_t)
+        u_proj = x0 if self.cfg.frozen_tangent_bridge else x_t
+        pred_v = self.projector.project_velocity(raw_v, gates, u_state=u_proj)
+        target_v = self.projector.project_velocity(x1 - x0, gates, u_state=u_proj)
 
         # Active spatial weighting emphasizes unobserved + sub-Nyquist pixels where flow works.
         active_w = torch.clamp(gates["m_obs"] + gates["w_hi_free"], min=0.05, max=1.0)
@@ -112,6 +119,7 @@ class GlintFlowMatcher(nn.Module):
         canonical_xyz: torch.Tensor | None = None,
         entity_id: torch.Tensor | None = None,
         paired_refs: list[PairedRefTensor] | None = None,
+        y_obs_linear: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, dict[str, float]]:
         """Stage 3 ReFlow straight-trajectory distillation from a multi-step teacher into 1-2 NFEs."""
         with torch.no_grad():
@@ -126,6 +134,7 @@ class GlintFlowMatcher(nn.Module):
                 paired_refs=paired_refs,
                 steps=teacher_steps,
                 method="heun",
+                y_obs_linear=y_obs_linear,
             )
         return self.compute_training_loss(
             l_init_rgb,
@@ -154,11 +163,16 @@ class GlintFlowMatcher(nn.Module):
         paired_refs: list[PairedRefTensor] | None = None,
         steps: int | None = None,
         method: str | None = None,
+        y_obs_linear: torch.Tensor | None = None,
+        retract_steps: int | None = None,
+        y_obs_already_filtered: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Integrate the Metric-Nyquist residual ODE from `t=0` (`L_init`) to `t=1` in 1-4 NFEs."""
+        """Integrate the Metric-Nyquist residual ODE from `t=0` (`L_init`) to `t=1` in 1-4 NFEs,
+        followed by optional Gauss-Newton nonlinear manifold retraction onto `y_obs_linear`."""
         n_steps = max(1, int(steps if steps is not None else self.cfg.nfe_steps))
         solver = (method or self.cfg.sampler_method).lower()
-        x = LogRadianceCodec.encode(l_init_rgb)
+        x0 = LogRadianceCodec.encode(l_init_rgb)
+        x = x0.clone()
         b = x.shape[0]
         dt = 1.0 / float(n_steps)
         mem_out = prev_mem
@@ -175,7 +189,8 @@ class GlintFlowMatcher(nn.Module):
                 entity_id=entity_id,
                 paired_refs=paired_refs,
             )
-            v0 = self.projector.project_velocity(raw_v0, gates, u_state=x)
+            u_p0 = x0 if self.cfg.frozen_tangent_bridge else x
+            v0 = self.projector.project_velocity(raw_v0, gates, u_state=u_p0)
             mem_out = mem0
 
             if solver == "heun" and n_steps >= 2:
@@ -191,7 +206,8 @@ class GlintFlowMatcher(nn.Module):
                     entity_id=entity_id,
                     paired_refs=paired_refs,
                 )
-                v1 = self.projector.project_velocity(raw_v1, gates, u_state=x_pred)
+                u_p1 = x0 if self.cfg.frozen_tangent_bridge else x_pred
+                v1 = self.projector.project_velocity(raw_v1, gates, u_state=u_p1)
                 x = x + 0.5 * dt * (v0 + v1)
                 mem_out = mem1
             elif solver == "midpoint" and n_steps >= 2:
@@ -207,11 +223,22 @@ class GlintFlowMatcher(nn.Module):
                     entity_id=entity_id,
                     paired_refs=paired_refs,
                 )
-                vm = self.projector.project_velocity(raw_vm, gates, u_state=x_mid)
+                u_pm = x0 if self.cfg.frozen_tangent_bridge else x_mid
+                vm = self.projector.project_velocity(raw_vm, gates, u_state=u_pm)
                 x = x + dt * vm
                 mem_out = mem_m
             else:
                 x = x + dt * v0
+
+        n_retract = self.cfg.gn_retract_steps if retract_steps is None else int(retract_steps)
+        if y_obs_linear is not None and n_retract > 0 and bool((x - x0).abs().max().item() > 1e-7):
+            x = self.projector.retract_to_observation_manifold(
+                x,
+                y_obs_linear,
+                gates,
+                steps=n_retract,
+                y_obs_already_filtered=y_obs_already_filtered,
+            )
 
         out_rgb = torch.clamp(LogRadianceCodec.decode(x), min=0.0)
         return out_rgb, mem_out

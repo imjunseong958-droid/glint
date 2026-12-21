@@ -1,4 +1,4 @@
-"""Strict mathematical & architectural invariant tests for GLINT 0001."""
+"""Strict mathematical & architectural invariant tests for GLINT 0002."""
 
 from __future__ import annotations
 
@@ -234,3 +234,93 @@ def test_three_stage_training_improves_over_l_init_with_zero_obs_error(tmp_path:
     assert math.isfinite(report["last_loss"])
     assert report["val"]["val_max_obs_err"] < 1e-6
     assert report["val"]["val_log_mse_pred"] < report["val"]["val_log_mse_init"]
+
+
+def test_strang_fix_ewa_zero_nyquist_and_dual_woodbury_matches_primal() -> None:
+    """Strang-Fix EWA must have exact zero Nyquist response and Dual Woodbury must match Primal."""
+    from glint.benchmarks import benchmark_sunlit_hdr_passband
+
+    torch.manual_seed(31)
+    size = 32
+    p_dual = MetricNyquistOrthogonalProjector(
+        radius=2,
+        prior_tau=1.0,
+        cg_iters=24,
+        lock_stiffness=1000.0,
+        linear_hdr_tangent=True,
+        strang_fix_ewa=True,
+        fisher_exposure_norm=True,
+        dual_woodbury_proj=True,
+    )
+    p_primal = MetricNyquistOrthogonalProjector(
+        radius=2,
+        prior_tau=1.0,
+        cg_iters=180,
+        lock_stiffness=1000.0,
+        linear_hdr_tangent=True,
+        strang_fix_ewa=True,
+        fisher_exposure_norm=True,
+        dual_woodbury_proj=False,
+    )
+    prec = torch.full((1, 1, size, size), 10.0)
+    aniso = torch.zeros((1, 3, size, size))
+    aniso[:, 0] = 0.20
+    aniso[:, 2] = 1.0
+    gates = p_dual.build_gates(
+        prec, aniso, (size, size), 1, torch.device("cpu"), torch.float32, preserve_threshold=5.0
+    )
+
+    # Check exact discrete Nyquist zero in interior: L_G((-1)^x) == 0.
+    xs = torch.arange(size, dtype=torch.float32)
+    nyq_x = ((-1.0) ** xs).view(1, 1, 1, size).expand(1, 3, size, size)
+    nyq_resp = p_dual.apply_ewa(nyq_x, gates["ewa_weights"], gates["gather_indices"])
+    assert float(nyq_resp[:, :, :, 4:-4].abs().max().item()) < 1e-6
+
+    # Check exact algebraic equivalence between Mirror-DCT Dual Woodbury and converged Primal H^{-1}.
+    l_hdr = torch.full((1, 3, size, size), 0.05)
+    l_hdr[:, :, :, size // 2 :] = 500.0
+    u0 = LogRadianceCodec.encode(l_hdr)
+    v = torch.randn_like(u0)
+    v_dual = p_dual.project_velocity(v, gates, u_state=u0)
+    v_primal = p_primal.project_velocity(v, gates, u_state=u0)
+    rel_diff = float((v_dual - v_primal).norm().item() / max(v_primal.norm().item(), 1e-8))
+    assert rel_diff < 1e-3, f"Dual Woodbury vs Primal mismatch: {rel_diff:.3e}"
+
+    # Verify GLINT 0002 restores sunlit HDR (0.05 <-> 500.0) Nyquist passband at 8 CG iters!
+    pb = benchmark_sunlit_hdr_passband(size=48, cg_iters=8)
+    assert pb["glint_0002_dark_nyquist_pass"] > 0.95
+    assert pb["glint_0002_sunlit_nyquist_pass"] > 0.94
+    assert pb["glint_0002_sunlit_nyquist_pass"] > pb["glint_0001_sunlit_nyquist_pass"] + 0.80
+
+
+def test_gauss_newton_retraction_and_physics_anchor_dual_band() -> None:
+    """GN retraction must crush nonlinear HDR drift while physics anchor preserves Nyquist."""
+    from glint.benchmarks import benchmark_gauss_newton_retraction
+
+    gn = benchmark_gauss_newton_retraction(size=32)
+    assert gn["gn_drift_reduction_x"] >= 5.0
+    assert gn["rel_hdr_drift_after_2step_gn"] < 0.01
+
+    # Optional Physics-Anchored Dual-Band Metric on unobserved CG pixels (prec == 0):
+    # attenuates DC drift on unobserved pixels while passing Nyquist micro-detail ~100%.
+    size = 24
+    proj = MetricNyquistOrthogonalProjector(
+        radius=2,
+        prior_tau=1.0,
+        cg_iters=16,
+        linear_hdr_tangent=False,
+        strang_fix_ewa=True,
+        dual_woodbury_proj=True,
+        physics_anchor_weight=8.0,
+    )
+    prec = torch.zeros((1, 1, size, size))
+    gates = proj.build_gates(prec, None, (size, size), 1, torch.device("cpu"), torch.float32)
+    dc = torch.ones((1, 3, size, size))
+    xs = torch.arange(size, dtype=torch.float32)
+    ys = torch.arange(size, dtype=torch.float32)
+    gy, gx = torch.meshgrid(ys, xs, indexing="ij")
+    checker = ((-1.0) ** (gx + gy)).view(1, 1, size, size).expand(1, 3, size, size)
+    dc_out = proj.project_velocity(dc, gates)
+    hi_out = proj.project_velocity(checker, gates)
+    assert float(dc_out[:, :, 4:-4, 4:-4].abs().mean().item()) < 0.20
+    assert float(hi_out[:, :, 4:-4, 4:-4].abs().mean().item()) > 0.95

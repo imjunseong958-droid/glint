@@ -87,27 +87,74 @@ def make_synthetic_sequence(
     seed: int = 0,
     device: torch.device = torch.device("cpu"),
     projector: MetricNyquistOrthogonalProjector | None = None,
+    rich_hdr: bool = False,
 ) -> list[dict[str, Any]]:
     """Generate a self-supervised multi-frame training sequence covering all 3 Metric-Nyquist regimes.
 
     Every frame contains:
       - Well-sampled observed footage region (`precision = 10.0, lam_min = 1.0`, bit-exact lock),
-      - Stretched / grazing sub-Nyquist footage region (`precision = 10.0, lam_min = 0.20`,
+      - Stretched / grazing sub-Nyquist footage region (`precision = 10.0, lam_min < 1`,
         where `footage_rgb` is exact Heckbert EWA-blurred `target_rgb`),
       - Unobserved CG / disoccluded region (`precision = 0.0`) with matching `paired_refs` aligned
-        by 3D rest-frame `canonical_xyz`!
+        by 3D rest-frame `canonical_xyz`.
+
+    When `rich_hdr=True`, randomizes HDR exposure peaks up to 220 linear radiance, rotated 2D EWA
+    stretch ellipses (`lam_min in [0.10, 0.42]`, arbitrary angle), multi-frequency material micro-
+    textures, decomposed Stream A indirect/specular/volume/SSS passes, camera motion, and modes.
     """
     proj = projector or MetricNyquistOrthogonalProjector(radius=2, prior_tau=1.0)
     seq: list[dict[str, Any]] = []
 
-    # Shared canonical rest-frame reference for entity 1 (anchored at frame 0 geometry).
     ys = torch.linspace(-1.0, 1.0, height, device=device)
     xs = torch.linspace(-1.0, 1.0, width, device=device)
     gy, gx = torch.meshgrid(ys, xs, indexing="ij")
 
-    d0, ind0, _, tgt0 = _make_procedural_hdr_frame(
-        height, width, phase_x=0.0, phase_y=0.0, seed=seed, device=device
-    )
+    gen = torch.Generator(device=device).manual_seed(int(seed) * 7919 + 13)
+    if rich_hdr:
+        # Log-uniform sunlit HDR peak from 3.0 to 220.0 linear radiance + randomized stretch ellipse.
+        log_peak = float(torch.empty((), device=device).uniform_(math.log(3.0), math.log(220.0), generator=gen).item())
+        hdr_scale = math.exp(log_peak) / 4.5
+        theta = float(torch.empty((), device=device).uniform_(0.0, math.pi, generator=gen).item())
+        lam_min_val = float(torch.empty((), device=device).uniform_(0.10, 0.42, generator=gen).item())
+        lam_max_val = float(torch.empty((), device=device).uniform_(0.75, 1.0, generator=gen).item())
+        dx_px = float(torch.empty((), device=device).uniform_(-2.5, 2.5, generator=gen).item())
+        dy_px = float(torch.empty((), device=device).uniform_(-1.5, 1.5, generator=gen).item())
+        mode_choices = ("forward", "relight", "harmonize", "complete", "compose_4d")
+        mode_idx = MODE_TO_ID[mode_choices[int(seed) % len(mode_choices)]]
+        freq_x = float(torch.empty((), device=device).uniform_(12.0, 26.0, generator=gen).item())
+        freq_y = float(torch.empty((), device=device).uniform_(12.0, 26.0, generator=gen).item())
+    else:
+        hdr_scale = 1.0
+        theta = 0.0
+        lam_min_val = 0.22
+        lam_max_val = 1.0
+        dx_px = 1.5
+        dy_px = 0.0
+        mode_idx = MODE_TO_ID["forward"]
+        freq_x = 16.0
+        freq_y = 16.0
+
+    def _frame_fields(ph_x: float, ph_y: float) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        d_f, ind_f, micro_f, tgt_f = _make_procedural_hdr_frame(
+            height, width, phase_x=ph_x, phase_y=ph_y, seed=seed, device=device
+        )
+        if not rich_hdr:
+            return d_f, ind_f, torch.zeros_like(d_f), micro_f, tgt_f
+        u = gx + ph_x
+        v = gy + ph_y
+        sun_hi = torch.exp(-((u - 0.22) ** 2 + (v + 0.14) ** 2) * 18.0) * (4.5 * hdr_scale)
+        spec_pass = sun_hi.unsqueeze(0) * torch.tensor([1.0, 0.94, 0.85], device=device).view(3, 1, 1)
+        direct_hi = torch.clamp(d_f + 0.25 * spec_pass, min=0.01)
+        # Multi-band anisotropic micro-texture modulated by exposure so relative detail stays realistic.
+        tex = (
+            0.14 * torch.sin(freq_x * u + 2.5 * v) * torch.cos(freq_y * v - 2.5 * u)
+            + 0.08 * torch.sin((freq_x * 1.6) * (u * math.cos(theta) + v * math.sin(theta)))
+        )
+        micro_hi = tex.unsqueeze(0) * torch.clamp(direct_hi + ind_f, min=0.05, max=25.0)
+        tgt_hi = torch.clamp(direct_hi + ind_f + 0.75 * spec_pass + micro_hi, min=0.01)
+        return direct_hi, ind_f, 0.75 * spec_pass, micro_hi, tgt_hi
+
+    _, _, _, _, tgt0 = _frame_fields(0.0, 0.0)
     ref_canon = torch.stack([gx, gy, torch.zeros_like(gx)], dim=0).unsqueeze(0)
     ref_mask = (gx >= 0.0).to(dtype=torch.float32).unsqueeze(0).unsqueeze(0)
     paired_ref = PairedRefTensor(
@@ -117,31 +164,27 @@ def make_synthetic_sequence(
         ref_mask=ref_mask,
     )
 
-    dx_px = 1.5  # Known sub-pixel horizontal camera pan per frame
-    for t_idx in range(num_frames):
-        px_shift = t_idx * dx_px
-        phase_x = px_shift * (2.0 / max(1, width - 1))
-        direct, ind_diff, _, target = _make_procedural_hdr_frame(
-            height, width, phase_x=phase_x, phase_y=0.0, seed=seed, device=device
-        )
+    c_t, s_t = math.cos(theta), math.sin(theta)
+    g11_rot = lam_min_val * c_t * c_t + lam_max_val * s_t * s_t
+    g12_rot = (lam_min_val - lam_max_val) * c_t * s_t
+    g22_rot = lam_min_val * s_t * s_t + lam_max_val * c_t * c_t
 
-        # Partition frame horizontally into 3 canonical regimes:
-        #   left third:  well-sampled observed footage (precision=10, G = I)
-        #   mid third:   stretched/grazing observed footage (precision=10, lam_min=0.22 along x)
-        #   right third: unobserved CG / newly disoccluded region (precision=0, entity_id=1)
+    for t_idx in range(num_frames):
+        phase_x = (t_idx * dx_px) * (2.0 / max(1, width - 1))
+        phase_y = (t_idx * dy_px) * (2.0 / max(1, height - 1))
+        direct, ind_diff, ind_spec, _, target = _frame_fields(phase_x, phase_y)
+
         w1 = width // 3
         w2 = (2 * width) // 3
-
         precision = torch.zeros((1, 1, height, width), device=device)
         precision[:, :, :, :w2] = 10.0
 
         anisotropy = torch.zeros((1, 3, height, width), device=device)
-        anisotropy[:, 0, :, :] = 1.0  # g11
-        anisotropy[:, 2, :, :] = 1.0  # g22
-        # Stretched region: 1 footage texel covers ~2.1 output pixels horizontally -> lam_min=0.22
-        anisotropy[:, 0, :, w1:w2] = 0.22
-        anisotropy[:, 1, :, w1:w2] = 0.0
-        anisotropy[:, 2, :, w1:w2] = 1.0
+        anisotropy[:, 0, :, :] = 1.0
+        anisotropy[:, 2, :, :] = 1.0
+        anisotropy[:, 0, :, w1:w2] = g11_rot
+        anisotropy[:, 1, :, w1:w2] = g12_rot
+        anisotropy[:, 2, :, w1:w2] = g22_rot
 
         gates = proj.build_gates(
             precision,
@@ -153,46 +196,117 @@ def make_synthetic_sequence(
             preserve_threshold=5.0,
             use_nyquist=True,
         )
-        # Exact physical observation formation: EWA-filtered linear radiance on stretched pixels!
         tgt_b = target.unsqueeze(0)
         if gates["has_sub_nyquist"]:
             footage_rgb = proj.apply_ewa(tgt_b, gates["ewa_weights"], gates["gather_indices"])
         else:
             footage_rgb = tgt_b.clone()
-        # Unobserved right third has no footage signal.
         footage_alpha = (precision > 0.0).to(dtype=torch.float32)
         footage_rgb = footage_rgb * footage_alpha
 
         motion_bwd = torch.zeros((1, 2, height, width), device=device)
         if t_idx > 0:
             motion_bwd[:, 0, :, :] = -dx_px
+            motion_bwd[:, 1, :, :] = -dy_px
         disocclusion = torch.zeros((1, 1, height, width), device=device)
         if t_idx > 0:
-            disocclusion[:, :, :, -max(1, int(math.ceil(dx_px))) :] = 1.0
+            span = max(1, int(math.ceil(abs(dx_px))))
+            if dx_px >= 0.0:
+                disocclusion[:, :, :, -span:] = 1.0
+            else:
+                disocclusion[:, :, :, :span] = 1.0
 
-        canonical_xyz = torch.stack([gx + phase_x, gy, torch.zeros_like(gx)], dim=0).unsqueeze(0)
+        canonical_xyz = torch.stack([gx + phase_x, gy + phase_y, torch.zeros_like(gx)], dim=0).unsqueeze(0)
         entity_id = torch.ones((1, 1, height, width), device=device, dtype=torch.long)
 
-        seq.append(
-            {
-                "direct_radiance": direct.unsqueeze(0),
-                "indirect_diffuse": ind_diff.unsqueeze(0),
-                "target_rgb": tgt_b,
-                "footage_rgb": footage_rgb,
-                "footage_alpha": footage_alpha,
-                "precision": precision,
-                "anisotropy": anisotropy,
-                "motion_bwd": motion_bwd,
-                "disocclusion": disocclusion,
-                "canonical_xyz": canonical_xyz,
-                "entity_id": entity_id,
-                "paired_refs": [paired_ref],
-                "mode_id": torch.tensor([MODE_TO_ID["forward"]], device=device, dtype=torch.long),
-                "continuity": "cut" if t_idx == 0 else "continuous",
-                "preserve_threshold": 5.0,
-            }
-        )
+        frame_dict: dict[str, Any] = {
+            "direct_radiance": direct.unsqueeze(0),
+            "indirect_diffuse": ind_diff.unsqueeze(0),
+            "target_rgb": tgt_b,
+            "footage_rgb": footage_rgb,
+            "footage_alpha": footage_alpha,
+            "precision": precision,
+            "anisotropy": anisotropy,
+            "motion_bwd": motion_bwd,
+            "disocclusion": disocclusion,
+            "canonical_xyz": canonical_xyz,
+            "entity_id": entity_id,
+            "paired_refs": [paired_ref],
+            "mode_id": torch.tensor([mode_idx], device=device, dtype=torch.long),
+            "continuity": "cut" if t_idx == 0 else "continuous",
+            "preserve_threshold": 5.0,
+        }
+        if rich_hdr:
+            frame_dict["indirect_specular"] = ind_spec.unsqueeze(0)
+            normals = torch.zeros((1, 3, height, width), device=device)
+            normals[:, 2] = 1.0
+            frame_dict["normals_cam"] = normals
+            frame_dict["depth"] = (2.0 + 0.5 * gx).clamp(min=0.5).view(1, 1, height, width)
+            pbr = torch.zeros((1, 4, height, width), device=device)
+            pbr[:, 0] = 0.35 + 0.25 * torch.sin(3.0 * gx).unsqueeze(0)  # roughness
+            pbr[:, 2] = 0.85  # ao
+            frame_dict["pbr"] = pbr
+        seq.append(frame_dict)
     return seq
+
+
+def collate_frame_batch(samples: list[dict[str, Any]]) -> dict[str, Any]:
+    """Collate `B` single-frame sample dicts into one batched GPU training sample.
+
+    Offsets per-sample `entity_id` and `paired_refs` so each element in the batch attends strictly
+    to its own canonical 3D references without cross-scene leakage.
+    """
+    if len(samples) == 1:
+        return samples[0]
+    tensor_keys = (
+        "direct_radiance",
+        "indirect_diffuse",
+        "indirect_specular",
+        "volume_radiance",
+        "sss_radiance",
+        "target_rgb",
+        "footage_rgb",
+        "footage_alpha",
+        "normals_cam",
+        "depth",
+        "pbr",
+        "precision",
+        "anisotropy",
+        "motion_bwd",
+        "disocclusion",
+        "canonical_xyz",
+        "mode_id",
+    )
+    out: dict[str, Any] = {}
+    for key in tensor_keys:
+        if all(s.get(key) is not None for s in samples):
+            out[key] = torch.cat([s[key] for s in samples], dim=0)
+
+    # Remap entity_id & paired_refs cleanly per batch item.
+    if all(s.get("entity_id") is not None for s in samples):
+        eids = []
+        merged_refs: list[PairedRefTensor] = []
+        for bi, s in enumerate(samples):
+            offset = bi * 16
+            eid = s["entity_id"]
+            eids.append(torch.where(eid > 0, eid + offset, eid))
+            for ref in s.get("paired_refs") or []:
+                merged_refs.append(
+                    PairedRefTensor(
+                        entity_id=int(ref.entity_id) + (offset if int(ref.entity_id) > 0 else 0),
+                        ref_rgb=ref.ref_rgb,
+                        ref_canonical_xyz=ref.ref_canonical_xyz,
+                        ref_mask=ref.ref_mask,
+                    )
+                )
+        out["entity_id"] = torch.cat(eids, dim=0)
+        out["paired_refs"] = merged_refs
+    else:
+        out["paired_refs"] = []
+
+    out["continuity"] = samples[0].get("continuity", "continuous")
+    out["preserve_threshold"] = samples[0].get("preserve_threshold")
+    return out
 
 
 class Kpb2SequenceDataset(Dataset):

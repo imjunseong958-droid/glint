@@ -2,7 +2,7 @@
 
 Byte-for-byte compatible with Industrial Kerf's schema-free `crates/core/kerf-kmdl/src/lib.rs`
 and `geode/kmdl.py`, allowing GLINT models to be distributed as content-addressed SHA-256
-64-byte-aligned capsules (`family = "glint"`, `version = "0001"`).
+64-byte-aligned capsules (`family = "glint"`, `version = "0002"`).
 """
 
 from __future__ import annotations

@@ -1,4 +1,4 @@
-"""Pure-Python (zero-torch) GLINT 0001 architectural specification — Single Source of Truth.
+"""Pure-Python (zero-torch) GLINT 0002 architectural specification — Single Source of Truth.
 
 GLINT — Geometric Log-radiance Invariant Nyquist Transport.
 
@@ -15,7 +15,7 @@ from dataclasses import asdict, dataclass
 from typing import Any
 
 GLINT_MODEL_FAMILY = "glint"
-GLINT_MODEL_GENERATION = 1  # Bump by +1 on every GLINT revision (0001 -> 0002 -> ...)
+GLINT_MODEL_GENERATION = 2  # Bump by +1 on every GLINT revision (0001 -> 0002 -> ...)
 GLINT_MODEL_VERSION = f"{GLINT_MODEL_GENERATION:04d}"
 GLINT_POSTERIOR_PROTOCOL_VERSION = 2
 
@@ -75,7 +75,7 @@ GLINT_OUTPUT_TENSORS: tuple[str, ...] = ("hdr_linear_rgb", "confidence")
 
 @dataclass(frozen=True)
 class GlintConfig:
-    """Architecture and physics-projection configuration for GLINT 0001."""
+    """Architecture and physics-projection configuration for GLINT 0002."""
 
     # Multi-scale pixel-preserving U-Net widths (1x, 1/2x, 1/4x, 1/8x)
     base_dim: int = 32
@@ -85,12 +85,19 @@ class GlintConfig:
     fno_modes: int = 12  # Resolution-agnostic 2D Fourier mixing modes at 1/8x bottleneck
     max_ref_tokens: int = 128
 
-    # Metric-Nyquist Orthogonal Null-Space Projector (Bayesian SPD H = I + (1/tau) L_G^T Lambda L_G)
+    # GLINT 0002 Metric-Nyquist Orthogonal Null-Space Projector
+    #   H(u) = I + A(u)^T A(u),  Pi(v) = v - A^T (I + A A^T)^{-1} A v
     ewa_radius: int = 2
     prior_tau: float = 1.0
     proj_cg_iters: int = 8
     proj_lock_stiffness: float = 1000.0  # Effective Lambda/tau on stretched hard-observed pixels
     linear_hdr_tangent: bool = True  # Project in Riemannian linear-HDR tangent space J_phi^{-1}(u)
+    strang_fix_ewa: bool = True  # Hann-windowed parity-balanced EWA with exact zero Nyquist leakage
+    fisher_exposure_norm: bool = True  # Relative-exposure Fisher metric W_obs(u) = (1 + |L_G phi^{-1}(u)|)^{-2}
+    dual_woodbury_proj: bool = True  # Dual Woodbury solver Pi = I - A^T (I + A A^T)^{-1} A
+    frozen_tangent_bridge: bool = True  # Anchor flat Euclidean Schrödinger Bridge metric at H(x_0)
+    gn_retract_steps: int = 1  # Post-ODE Gauss-Newton retraction steps onto nonlinear linear-HDR manifold
+    physics_anchor_weight: float = 0.0  # Optional low-freq Layer 1+2 physical anchor on unobserved CG pixels
 
     # Residual Schrödinger Bridge / Rectified Flow parameters
     nfe_steps: int = 2
