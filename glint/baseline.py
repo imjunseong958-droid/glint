@@ -36,6 +36,7 @@ def compute_metric_nyquist_base(
     harmonize_delta_on_observed: bool = False,
     prev_rgb: torch.Tensor | None = None,
     speed_ratio: float = 1.0,
+    compute_telemetry: bool = True,
 ) -> tuple[torch.Tensor, torch.Tensor, dict[str, Any]]:
     """Compute vectorized `(l_init_rgb [B,3,H,W], confidence [B,1,H,W], telemetry)`."""
     direct = torch.nan_to_num(direct_radiance, nan=0.0, posinf=1e4, neginf=0.0)
@@ -51,12 +52,13 @@ def compute_metric_nyquist_base(
     ]
 
     indirect_delta = None
-    mean_indirect_energy = 0.0
+    mean_indirect_energy_t: torch.Tensor | None = None
     if indirect_passes:
         indirect_delta = torch.zeros_like(direct)
         for _, buf in indirect_passes:
             indirect_delta = indirect_delta + torch.nan_to_num(buf, nan=0.0, posinf=1e4, neginf=-1e4)
-        mean_indirect_energy = float(indirect_delta.abs().mean().item())
+        if compute_telemetry:
+            mean_indirect_energy_t = indirect_delta.abs().mean().detach()
 
     if indirect_delta is not None and not direct_is_beauty:
         candidate = direct + indirect_delta
@@ -123,11 +125,26 @@ def compute_metric_nyquist_base(
     if footage_rgb is not None and not (diff_rc_harmonize and harmonize_delta_on_observed):
         confidence = torch.where(hard_lock, torch.ones_like(confidence), confidence)
 
+    if not compute_telemetry:
+        return fused, confidence, {}
+
+    mean_ind_t = (
+        mean_indirect_energy_t
+        if mean_indirect_energy_t is not None
+        else torch.zeros((), dtype=torch.float32, device=fused.device)
+    )
+    mean_indirect_energy, nyq_cnt, lock_cnt = torch.stack(
+        [
+            mean_ind_t.to(torch.float32),
+            sub_nyquist.sum().to(torch.float32),
+            hard_lock.sum().to(torch.float32),
+        ]
+    ).tolist()
     telemetry = {
         "stream_a_passes": [name for name, _ in indirect_passes],
         "differential_rc_harmonize": diff_rc_harmonize,
         "mean_indirect_energy": round(mean_indirect_energy, 6),
-        "nyquist_gated_pixels": int(sub_nyquist.sum().item()),
-        "hard_locked_pixels": int(hard_lock.sum().item()),
+        "nyquist_gated_pixels": int(nyq_cnt),
+        "hard_locked_pixels": int(lock_cnt),
     }
     return fused, confidence, telemetry

@@ -65,18 +65,19 @@ class CanonicalRefFusion(nn.Module):
         dtype: torch.dtype,
     ) -> tuple[torch.Tensor, torch.Tensor] | None:
         """Encode one paired reference into at most `max_tokens` `(xyz [M,3], feat [M,ref_dim])`."""
-        ref_log = LogRadianceCodec.encode(ref.ref_rgb.to(device=device, dtype=dtype))
+        ref_log = LogRadianceCodec.encode(ref.ref_rgb.to(device=device, dtype=torch.float32)).to(dtype=dtype)
         feat_map = self.ref_enc(ref_log)  # [1, ref_dim, h', w']
         _, _, fh, fw = feat_map.shape
 
-        xyz = ref.ref_canonical_xyz.to(device=device, dtype=dtype)
+        xyz = ref.ref_canonical_xyz.to(device=device, dtype=torch.float32)
         # Nearest-neighbor downsample xyz and mask so invalid NaNs never corrupt valid coordinates.
         xyz_ds = F.interpolate(xyz, size=(fh, fw), mode="nearest")
         valid = torch.isfinite(xyz_ds).all(dim=1, keepdim=True)
         if ref.ref_mask is not None:
-            m = ref.ref_mask.to(device=device, dtype=dtype)
-            if m.max() > 1.5:
-                m = m / 255.0
+            m = ref.ref_mask.to(device=device, dtype=torch.float32)
+            # Branchless [0..255] -> [0..1] normalization (zero CUDA sync).
+            m_scale = torch.where(m.amax() > 1.5, m.new_tensor(1.0 / 255.0), m.new_tensor(1.0))
+            m = m * m_scale
             m_ds = F.interpolate(m, size=(fh, fw), mode="nearest")
             valid = valid & (m_ds > 0.5)
 
@@ -85,7 +86,7 @@ class CanonicalRefFusion(nn.Module):
         if n_valid == 0:
             return None
 
-        xyz_valid = xyz_ds.permute(0, 2, 3, 1).reshape(-1, 3)[valid_flat]  # [N, 3]
+        xyz_valid = xyz_ds.permute(0, 2, 3, 1).reshape(-1, 3)[valid_flat]  # [N, 3] FP32
         feat_valid = feat_map.permute(0, 2, 3, 1).reshape(-1, self.ref_dim)[valid_flat]  # [N, D]
         if n_valid > self.max_tokens:
             # Deterministic strided subsampling for O(1) memory and reproducibility.
@@ -108,10 +109,10 @@ class CanonicalRefFusion(nn.Module):
         b, c, fh, fw = feat.shape
         device, dtype = feat.device, feat.dtype
 
-        xyz_ds = F.interpolate(canonical_xyz.to(device=device, dtype=dtype), size=(fh, fw), mode="nearest")
+        xyz_ds = F.interpolate(
+            canonical_xyz.to(device=device, dtype=torch.float32), size=(fh, fw), mode="nearest"
+        )
         valid_q = torch.isfinite(xyz_ds).all(dim=1, keepdim=True)  # [B, 1, fh, fw]
-        if not bool(valid_q.any()):
-            return feat
 
         if entity_id is not None:
             # Exact integer nearest-neighbor downsample so large u32 entity IDs (> 2^24)
@@ -133,15 +134,16 @@ class CanonicalRefFusion(nn.Module):
             return feat
 
         q_map = self.q_proj(feat)  # [B, ref_dim, fh, fw]
-        inv_2sig2 = 0.5 / torch.clamp(torch.exp(2.0 * self.log_sigma), min=1e-4, max=100.0)
+        inv_2sig2 = 0.5 / torch.clamp(torch.exp(2.0 * self.log_sigma.float()), min=1e-4, max=100.0)
         scale_qk = 1.0 / (self.ref_dim**0.5)
 
         fused = torch.zeros_like(feat)
-        xyz_flat_all = torch.nan_to_num(xyz_ds, nan=0.0).permute(0, 2, 3, 1).reshape(b, fh * fw, 3)
-        q_flat_all = q_map.permute(0, 2, 3, 1).reshape(b, fh * fw, self.ref_dim)
+        q_len = fh * fw
+        xyz_flat_all = torch.nan_to_num(xyz_ds, nan=0.0).permute(0, 2, 3, 1).reshape(b, q_len, 3)
+        q_flat_all = q_map.permute(0, 2, 3, 1).reshape(b, q_len, self.ref_dim)
 
         for eid, token_groups in by_entity.items():
-            ref_xyz = torch.cat([g[0] for g in token_groups], dim=0)  # [M, 3]
+            ref_xyz = torch.cat([g[0] for g in token_groups], dim=0)  # [M, 3] FP32
             ref_feat = torch.cat([g[1] for g in token_groups], dim=0)  # [M, ref_dim]
             if ref_xyz.shape[0] > self.max_tokens:
                 idx = torch.linspace(0, ref_xyz.shape[0] - 1, steps=self.max_tokens, device=device).long()
@@ -155,24 +157,38 @@ class CanonicalRefFusion(nn.Module):
                 mask = valid_q & (ent_ds == eid)
             else:
                 mask = valid_q
-            if not bool(mask.any()):
-                continue
 
-            mask_flat = mask.reshape(b, fh * fw)
-            for bi in range(b):
-                active = mask_flat[bi]
-                if not bool(active.any()):
-                    continue
-                qx = xyz_flat_all[bi, active]  # [Q, 3]
-                qf = q_flat_all[bi, active]  # [Q, ref_dim]
-                dist2 = torch.cdist(qx, ref_xyz, p=2.0).pow(2)  # [Q, M]
-                logits = -dist2 * inv_2sig2 + (qf @ k_tok.transpose(0, 1)) * scale_qk
-                attn = torch.softmax(logits, dim=-1)
-                # Suppress matches that are geometrically far from all reference surface patches.
+            mask_flat = mask.reshape(b, q_len)
+            m_tok = ref_xyz.shape[0]
+            if b * q_len * m_tok <= 4_000_000:
+                # Sync-free fully batched masked attention across all B items simultaneously!
+                dist2 = torch.cdist(
+                    xyz_flat_all, ref_xyz.unsqueeze(0).expand(b, -1, -1), p=2.0
+                ).pow(2)  # [B, Q, M] FP32
+                qk_scores = torch.matmul(q_flat_all.float(), k_tok.float().transpose(0, 1)) * scale_qk
+                logits = -dist2 * inv_2sig2 + qk_scores
+                attn = torch.softmax(logits, dim=-1).to(dtype=v_tok.dtype)
                 min_dist2 = dist2.min(dim=-1, keepdim=True).values
-                geo_gate = torch.exp(-min_dist2 * inv_2sig2)
-                gathered = geo_gate * (attn @ v_tok)  # [Q, feat_dim]
-                fused_b = fused[bi].reshape(c, fh * fw)
-                fused_b[:, active] = fused_b[:, active] + gathered.transpose(0, 1)
+                geo_gate = torch.exp(-min_dist2 * inv_2sig2).to(dtype=v_tok.dtype)
+                mask_w = mask_flat.unsqueeze(-1).to(dtype=v_tok.dtype)
+                gathered = (geo_gate * mask_w) * torch.matmul(attn, v_tok)  # [B, Q, feat_dim]
+                fused = fused + gathered.transpose(1, 2).reshape(b, c, fh, fw).to(dtype=dtype)
+            else:
+                if not bool(mask.any()):
+                    continue
+                for bi in range(b):
+                    active = mask_flat[bi]
+                    if not bool(active.any()):
+                        continue
+                    qx = xyz_flat_all[bi, active]  # [Q, 3] FP32
+                    qf = q_flat_all[bi, active]  # [Q, ref_dim]
+                    dist2 = torch.cdist(qx, ref_xyz, p=2.0).pow(2)  # [Q, M] FP32
+                    logits = -dist2 * inv_2sig2 + (qf.float() @ k_tok.float().transpose(0, 1)) * scale_qk
+                    attn = torch.softmax(logits, dim=-1).to(dtype=v_tok.dtype)
+                    min_dist2 = dist2.min(dim=-1, keepdim=True).values
+                    geo_gate = torch.exp(-min_dist2 * inv_2sig2).to(dtype=v_tok.dtype)
+                    gathered = geo_gate * (attn @ v_tok)  # [Q, feat_dim]
+                    fused_b = fused[bi].reshape(c, q_len)
+                    fused_b[:, active] = fused_b[:, active] + gathered.transpose(0, 1).to(dtype=dtype)
 
         return feat + self.out_proj(fused)

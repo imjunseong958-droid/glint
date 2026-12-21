@@ -89,6 +89,7 @@ def make_synthetic_sequence(
     device: torch.device = torch.device("cpu"),
     projector: MetricNyquistOrthogonalProjector | None = None,
     rich_hdr: bool = False,
+    frame_indices: list[int] | None = None,
 ) -> list[dict[str, Any]]:
     """Generate a self-supervised multi-frame training sequence covering all 3 Metric-Nyquist regimes.
 
@@ -102,6 +103,7 @@ def make_synthetic_sequence(
     When `rich_hdr=True`, randomizes HDR exposure peaks up to 220 linear radiance, rotated 2D EWA
     stretch ellipses (`lam_min in [0.10, 0.42]`, arbitrary angle), multi-frequency material micro-
     textures, decomposed Stream A indirect/specular/volume/SSS passes, camera motion, and modes.
+    When `frame_indices` is provided, synthesizes only those exact frame indices bit-identically.
     """
     proj = projector or MetricNyquistOrthogonalProjector(radius=2, prior_tau=1.0)
     seq: list[dict[str, Any]] = []
@@ -135,6 +137,10 @@ def make_synthetic_sequence(
         freq_x = 16.0
         freq_y = 16.0
 
+    spec_tint = (
+        torch.tensor([1.0, 0.94, 0.85], device=device).view(3, 1, 1) if rich_hdr else None
+    )
+
     def _frame_fields(ph_x: float, ph_y: float) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         d_f, ind_f, micro_f, tgt_f = _make_procedural_hdr_frame(
             height, width, phase_x=ph_x, phase_y=ph_y, seed=seed, device=device
@@ -144,7 +150,8 @@ def make_synthetic_sequence(
         u = gx + ph_x
         v = gy + ph_y
         sun_hi = torch.exp(-((u - 0.22) ** 2 + (v + 0.14) ** 2) * 18.0) * (4.5 * hdr_scale)
-        spec_pass = sun_hi.unsqueeze(0) * torch.tensor([1.0, 0.94, 0.85], device=device).view(3, 1, 1)
+        assert spec_tint is not None
+        spec_pass = sun_hi.unsqueeze(0) * spec_tint
         direct_hi = torch.clamp(d_f + 0.25 * spec_pass, min=0.01)
         # Multi-band anisotropic micro-texture modulated by exposure so relative detail stays realistic.
         tex = (
@@ -155,8 +162,12 @@ def make_synthetic_sequence(
         tgt_hi = torch.clamp(direct_hi + ind_f + 0.75 * spec_pass + micro_hi, min=0.01)
         return direct_hi, ind_f, 0.75 * spec_pass, micro_hi, tgt_hi
 
-    _, _, _, _, tgt0 = _frame_fields(0.0, 0.0)
-    ref_canon = torch.stack([gx, gy, torch.zeros_like(gx)], dim=0).unsqueeze(0)
+    t_list = list(range(num_frames)) if frame_indices is None else [int(ti) for ti in frame_indices]
+    f0_cache: tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor] | None = None
+    f0_cache = _frame_fields(0.0, 0.0)
+    tgt0 = f0_cache[4]
+    zero_hw = torch.zeros_like(gx)
+    ref_canon = torch.stack([gx, gy, zero_hw], dim=0).unsqueeze(0)
     ref_mask = (gx >= 0.0).to(dtype=torch.float32).unsqueeze(0).unsqueeze(0)
     paired_ref = PairedRefTensor(
         entity_id=1,
@@ -170,39 +181,55 @@ def make_synthetic_sequence(
     g12_rot = (lam_min_val - lam_max_val) * c_t * s_t
     g22_rot = lam_min_val * s_t * s_t + lam_max_val * c_t * c_t
 
-    for t_idx in range(num_frames):
+    # Hoist frame-invariant precision, anisotropy, EWA gates, and static G-buffer tensors outside frame loop!
+    w1 = width // 3
+    w2 = (2 * width) // 3
+    precision = torch.zeros((1, 1, height, width), device=device)
+    precision[:, :, :, :w2] = 10.0
+
+    anisotropy = torch.zeros((1, 3, height, width), device=device)
+    anisotropy[:, 0, :, :] = 1.0
+    anisotropy[:, 2, :, :] = 1.0
+    anisotropy[:, 0, :, w1:w2] = g11_rot
+    anisotropy[:, 1, :, w1:w2] = g12_rot
+    anisotropy[:, 2, :, w1:w2] = g22_rot
+
+    gates = proj.build_gates(
+        precision,
+        anisotropy,
+        (height, width),
+        1,
+        device,
+        torch.float32,
+        preserve_threshold=5.0,
+        use_nyquist=True,
+    )
+    footage_alpha = (precision > 0.0).to(dtype=torch.float32)
+    entity_id = torch.ones((1, 1, height, width), device=device, dtype=torch.long)
+    mode_t = torch.tensor([mode_idx], device=device, dtype=torch.long)
+    if rich_hdr:
+        normals = torch.zeros((1, 3, height, width), device=device)
+        normals[:, 2] = 1.0
+        depth = (2.0 + 0.5 * gx).clamp(min=0.5).view(1, 1, height, width)
+        pbr = torch.zeros((1, 4, height, width), device=device)
+        pbr[:, 0] = 0.35 + 0.25 * torch.sin(3.0 * gx).unsqueeze(0)  # roughness
+        pbr[:, 2] = 0.85  # ao
+    else:
+        normals = depth = pbr = None
+
+    for t_idx in t_list:
         phase_x = (t_idx * dx_px) * (2.0 / max(1, width - 1))
         phase_y = (t_idx * dy_px) * (2.0 / max(1, height - 1))
-        direct, ind_diff, ind_spec, _, target = _frame_fields(phase_x, phase_y)
+        if t_idx == 0:
+            direct, ind_diff, ind_spec, _, target = f0_cache
+        else:
+            direct, ind_diff, ind_spec, _, target = _frame_fields(phase_x, phase_y)
 
-        w1 = width // 3
-        w2 = (2 * width) // 3
-        precision = torch.zeros((1, 1, height, width), device=device)
-        precision[:, :, :, :w2] = 10.0
-
-        anisotropy = torch.zeros((1, 3, height, width), device=device)
-        anisotropy[:, 0, :, :] = 1.0
-        anisotropy[:, 2, :, :] = 1.0
-        anisotropy[:, 0, :, w1:w2] = g11_rot
-        anisotropy[:, 1, :, w1:w2] = g12_rot
-        anisotropy[:, 2, :, w1:w2] = g22_rot
-
-        gates = proj.build_gates(
-            precision,
-            anisotropy,
-            (height, width),
-            1,
-            device,
-            torch.float32,
-            preserve_threshold=5.0,
-            use_nyquist=True,
-        )
         tgt_b = target.unsqueeze(0)
         if gates["has_sub_nyquist"]:
             footage_rgb = proj.apply_ewa(tgt_b, gates["ewa_weights"], gates["gather_indices"])
         else:
             footage_rgb = tgt_b.clone()
-        footage_alpha = (precision > 0.0).to(dtype=torch.float32)
         footage_rgb = footage_rgb * footage_alpha
 
         motion_bwd = torch.zeros((1, 2, height, width), device=device)
@@ -217,8 +244,7 @@ def make_synthetic_sequence(
             else:
                 disocclusion[:, :, :, :span] = 1.0
 
-        canonical_xyz = torch.stack([gx + phase_x, gy + phase_y, torch.zeros_like(gx)], dim=0).unsqueeze(0)
-        entity_id = torch.ones((1, 1, height, width), device=device, dtype=torch.long)
+        canonical_xyz = torch.stack([gx + phase_x, gy + phase_y, zero_hw], dim=0).unsqueeze(0)
 
         frame_dict: dict[str, Any] = {
             "direct_radiance": direct.unsqueeze(0),
@@ -232,21 +258,17 @@ def make_synthetic_sequence(
             "disocclusion": disocclusion,
             "canonical_xyz": canonical_xyz,
             "entity_id": entity_id,
+            "_max_entity_id": 1,
             "paired_refs": [paired_ref],
-            "mode_id": torch.tensor([mode_idx], device=device, dtype=torch.long),
+            "mode_id": mode_t,
             "continuity": "cut" if t_idx == 0 else "continuous",
             "preserve_threshold": 5.0,
             "y_obs_already_filtered": True,
         }
         if rich_hdr:
             frame_dict["indirect_specular"] = ind_spec.unsqueeze(0)
-            normals = torch.zeros((1, 3, height, width), device=device)
-            normals[:, 2] = 1.0
             frame_dict["normals_cam"] = normals
-            frame_dict["depth"] = (2.0 + 0.5 * gx).clamp(min=0.5).view(1, 1, height, width)
-            pbr = torch.zeros((1, 4, height, width), device=device)
-            pbr[:, 0] = 0.35 + 0.25 * torch.sin(3.0 * gx).unsqueeze(0)  # roughness
-            pbr[:, 2] = 0.85  # ao
+            frame_dict["depth"] = depth
             frame_dict["pbr"] = pbr
         seq.append(frame_dict)
     return seq
@@ -292,13 +314,26 @@ def collate_frame_batch(samples: list[dict[str, Any]]) -> dict[str, Any]:
         eids = []
         merged_refs: list[PairedRefTensor] = []
         cur_offset = 0
-        for s in samples:
+        # Compute any missing max entity IDs in a single packed transfer instead of B separate syncs.
+        missing_idxs = [i for i, s in enumerate(samples) if s.get("_max_entity_id") is None]
+        packed_max: dict[int, int] = {}
+        if missing_idxs:
+            max_tensors = [
+                samples[i]["entity_id"].max().to(torch.long)
+                if samples[i]["entity_id"].numel() > 0
+                else torch.zeros((), dtype=torch.long, device=samples[i]["entity_id"].device)
+                for i in missing_idxs
+            ]
+            for i, mv in zip(missing_idxs, torch.stack(max_tensors).tolist()):
+                packed_max[i] = int(mv)
+
+        for i, s in enumerate(samples):
             eid = s["entity_id"]
             refs = s.get("paired_refs") or []
-            max_e = int(eid.max().item()) if eid.numel() > 0 else 0
+            max_e = int(s["_max_entity_id"]) if s.get("_max_entity_id") is not None else packed_max[i]
             for ref in refs:
                 max_e = max(max_e, int(ref.entity_id))
-            eids.append(torch.where(eid > 0, eid + cur_offset, eid))
+            eids.append(torch.where(eid > 0, eid + cur_offset, eid) if cur_offset > 0 else eid)
             for ref in refs:
                 ref_eid = int(ref.entity_id)
                 merged_refs.append(
@@ -316,6 +351,7 @@ def collate_frame_batch(samples: list[dict[str, Any]]) -> dict[str, Any]:
         out["paired_refs"] = []
 
     out["continuity"] = samples[0].get("continuity", "continuous")
+    out["continuities"] = [s.get("continuity", "continuous") for s in samples]
     out["preserve_threshold"] = samples[0].get("preserve_threshold")
     out["y_obs_already_filtered"] = all(bool(s.get("y_obs_already_filtered", False)) for s in samples)
     return out
