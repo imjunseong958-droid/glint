@@ -38,11 +38,11 @@ pytest -v
 # Run quantitative mathematical, sunlit HDR passband, & GN retraction benchmarks
 glint benchmark --size 48
 
-# Train a Nano capsule on self-supervised sub-Nyquist sequences
-glint train --preset nano --stage1 50 --stage2 20 --stage3 20 --out glint_nano.kmdl
+# Train on real HDR/EXR/PNG/JPG folders (zero manual labels) and/or Kerf .kpb2 bundles
+glint train --preset base --image-dir ./hdris --height 256 --width 256 --batch-size 4 --stage1 400 --stage2 120 --stage3 120 --device cuda --out glint_base.kmdl
 
 # Serve Posterior v2 (/v2) for Industrial Kerf (`protocol: "posterior-v2"`)
 glint serve --data /tmp/glint-data --listen 127.0.0.1:8191 --preset base --kmdl glint_base.kmdl
 ```
 
-For dual-GPU cloud training, upload [`notebooks/glint_kaggle_suite.ipynb`](notebooks/glint_kaggle_suite.ipynb) to Kaggle with **Accelerator: GPU T4 x2**, **Internet: ON**, and a read-only GitHub PAT stored in Kaggle Secrets as `GITHUB_TOKEN` (trains `GLINT 0002 Base` on `cuda:0` and `GLINT 0002 Nano` on `cuda:1` in parallel, optionally ingests `.kpb2` datasets from `/kaggle/input`, runs benchmarks, and exports verified FP16 `.kmdl` capsules).
+For dual-GPU cloud training, upload [`notebooks/glint_kaggle_suite.ipynb`](notebooks/glint_kaggle_suite.ipynb) to Kaggle with **Accelerator: GPU T4 x2**, **Internet: ON**, and a read-only GitHub PAT stored in Kaggle Secrets as `GITHUB_TOKEN` (trains `GLINT 0002 Base` on `cuda:0` and `GLINT 0002 Nano` on `cuda:1` in parallel at `256×256`, auto-discovers attached Linear HDR `.hdr`/`.exr`/`.pfm`/`.npy` datasets, SDR `.png`/`.jpg` datasets, and `.kpb2` bundles under `/kaggle/input`, runs held-out HDR benchmarks, and exports verified FP16 `.kmdl` capsules).

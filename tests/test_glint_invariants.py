@@ -1022,3 +1022,427 @@ def test_fno_full_mode_gradient_coverage_and_resolution_warning() -> None:
     assert rep["fno_active_modes"][0] < cfg_nano.fno_modes
     assert any("SpectralFnoBlock2d" in w for w in rep["warnings"])
 
+
+def test_radiance_hdr_pfm_roundtrip_and_srgb_highlight_expansion(tmp_path: Path) -> None:
+    """Verify pure-NumPy Radiance .hdr (RLE & uncompressed) / .pfm / .npy loaders and IEC sRGB->HDR."""
+    import numpy as np
+
+    from glint.data import (
+        discover_image_files,
+        expand_sdr_highlights_to_hdr,
+        load_linear_hdr_image,
+        read_pfm,
+        read_radiance_hdr,
+        srgb_to_linear_rgb,
+        write_radiance_hdr,
+    )
+
+    h, w = 24, 36
+    ys = np.linspace(0.0, 1.0, h, dtype=np.float32)[:, None]
+    xs = np.linspace(0.0, 1.0, w, dtype=np.float32)[None, :]
+    hdr = np.zeros((h, w, 3), dtype=np.float32)
+    hdr[:, :, 0] = 0.02 + 240.0 * (xs**3)
+    hdr[:, :, 1] = 0.05 + 12.0 * (ys**2)
+    hdr[:, :, 2] = 0.10 + 1.5 * np.sin(6.0 * xs) ** 2
+    # Add uniform strip (>= 8 px wide) to exercise RLE run encoding AND exact-zero black patch.
+    hdr[4:10, 4:16, :] = np.array([1.25, 0.75, 0.50], dtype=np.float32)
+    hdr[12:18, 2:10, :] = 0.0
+
+    for use_rle in (True, False):
+        p_hdr = tmp_path / f"sample_rle_{int(use_rle)}.hdr"
+        write_radiance_hdr(p_hdr, hdr, rle=use_rle)
+        rec = read_radiance_hdr(p_hdr)
+        assert rec.shape == hdr.shape and rec.dtype == np.float32
+        assert np.all(rec[12:18, 2:10, :] == 0.0), "Exact zero pixels must remain 0.0 in RGBE"
+        pix_max = np.maximum(hdr.max(axis=-1, keepdims=True), 1e-4)
+        nz = hdr.max(axis=-1, keepdims=True) > 1e-4
+        # Ward RGBE uses a shared 8-bit exponent per pixel, bounding channel error by <= max(R,G,B)/128.
+        rel_err_shared = (np.abs(rec - hdr) / pix_max)[np.broadcast_to(nz, hdr.shape)]
+        assert float(rel_err_shared.max()) < 0.01, (
+            f"RGBE shared-exponent max rel err {rel_err_shared.max():.4f} (rle={use_rle})"
+        )
+
+    # Verify EXPOSURE header scaling in Radiance .hdr.
+    p_exp = tmp_path / "exp2.hdr"
+    write_radiance_hdr(p_exp, hdr, rle=True)
+    raw_bytes = p_exp.read_bytes().replace(b"EXPOSURE=1.0\n", b"EXPOSURE=2.0\n", 1)
+    p_exp.write_bytes(raw_bytes)
+    rec_exp = read_radiance_hdr(p_exp)
+    rec_base = read_radiance_hdr(tmp_path / "sample_rle_1.hdr")
+    assert np.allclose(rec_exp, rec_base * 0.5, atol=1e-4, rtol=1e-4)
+
+    # Pure-NumPy PFM round-trip (bottom-to-top little-endian PF).
+    p_pfm = tmp_path / "sample.pfm"
+    pfm_header = f"PF\n{w} {h}\n-1.0\n".encode("ascii")
+    p_pfm.write_bytes(pfm_header + np.ascontiguousarray(hdr[::-1, :, :], dtype="<f4").tobytes())
+    rec_pfm = read_pfm(p_pfm)
+    assert np.allclose(rec_pfm, hdr, atol=1e-6, rtol=1e-6)
+
+    # load_linear_hdr_image across .hdr, .pfm, .npy (CHW and HWC), .npz + max_short_side downsampling.
+    p_npy_chw = tmp_path / "chw.npy"
+    np.save(p_npy_chw, np.transpose(hdr, (2, 0, 1)))
+    p_npz = tmp_path / "pack.npz"
+    np.savez(p_npz, img=hdr)
+    for p_test in (tmp_path / "sample_rle_1.hdr", p_pfm, p_npy_chw, p_npz):
+        ten, is_hdr = load_linear_hdr_image(p_test, max_short_side=None)
+        assert is_hdr is True and tuple(ten.shape) == (3, h, w)
+    ten_small, _ = load_linear_hdr_image(p_pfm, max_short_side=12)
+    assert min(ten_small.shape[1], ten_small.shape[2]) == 12
+
+    # IEC 61966-2-1 sRGB -> linear and smooth C^1 highlight expansion.
+    srgb_vals = torch.tensor([0.0, 0.04045, 0.5, 1.0], dtype=torch.float64)
+    lin_vals = srgb_to_linear_rgb(srgb_vals)
+    expected_lin = torch.tensor(
+        [0.0, 0.04045 / 12.92, ((0.5 + 0.055) / 1.055) ** 2.4, 1.0], dtype=torch.float64
+    )
+    assert torch.allclose(lin_vals, expected_lin, atol=1e-7, rtol=1e-7)
+
+    x_hi = torch.tensor([0.0, 0.5, 0.80, 0.80 + 1e-4, 1.0], dtype=torch.float64)
+    y_hi = expand_sdr_highlights_to_hdr(x_hi, highlight_gain=4.0, threshold=0.80)
+    assert torch.allclose(y_hi[:3], x_hi[:3], atol=1e-12)
+    assert abs(float(y_hi[-1].item()) - 5.0) < 1e-9
+    # C^1 slope at threshold 0.80 must equal 1.0 from both sides.
+    right_slope = float(((y_hi[3] - y_hi[2]) / 1e-4).item())
+    assert abs(right_slope - 1.0) < 0.02, f"Non-C^1 slope at threshold: {right_slope}"
+
+    # discover_image_files ignores hidden files inside root, yet works if root sits under a dot-dir!
+    dot_parent = tmp_path / ".dot_parent" / "dataset"
+    dot_parent.mkdir(parents=True)
+    write_radiance_hdr(dot_parent / "visible.hdr", hdr[:8, :8])
+    write_radiance_hdr(dot_parent / ".hidden.hdr", hdr[:8, :8])
+    hdr_found, sdr_found = discover_image_files([dot_parent], filter_decodable=True)
+    assert [p.name for p in hdr_found] == ["visible.hdr"]
+    assert sdr_found == []
+
+
+def test_guided_filter_edge_preservation_and_homography_jacobian_exactness() -> None:
+    """Verify Self-Guided Filter edge preservation and exact projective homography pullback G = J^T J."""
+    import torch.nn.functional as F
+
+    from glint.data import guided_filter_log_hdr, synthesize_homography_footage
+
+    # 1. Self-Guided Filter preserves a 1000x HDR step edge while smoothing low-amplitude micro-texture.
+    h, w = 64, 64
+    ys = torch.arange(h, dtype=torch.float32)[:, None]
+    xs = torch.arange(w, dtype=torch.float32)[None, :]
+    base_step = torch.where(xs < (w // 2), torch.full((h, w), 0.05), torch.full((h, w), 50.0))
+    ripple = 1.0 + 0.08 * torch.sin(1.4 * xs) * torch.cos(1.4 * ys)
+    img = (base_step * ripple).unsqueeze(0).unsqueeze(0).expand(1, 3, h, w).contiguous()
+
+    gf = guided_filter_log_hdr(img, radius=4, eps=0.02)
+    u_img = LogRadianceCodec.encode(img)
+    u_gf = LogRadianceCodec.encode(gf)
+    u_box = F.avg_pool2d(F.pad(u_img, (4, 4, 4, 4), mode="reflect"), kernel_size=9, stride=1)
+
+    true_jump = float((u_img[0, 0, 32, 32] - u_img[0, 0, 32, 31]).abs().item())
+    gf_jump = float((u_gf[0, 0, 32, 32] - u_gf[0, 0, 32, 31]).abs().item())
+    box_jump = float((u_box[0, 0, 32, 32] - u_box[0, 0, 32, 31]).abs().item())
+    assert gf_jump > 0.90 * true_jump, f"Guided filter blurred sharp HDR edge: {gf_jump:.3f} vs {true_jump:.3f}"
+    assert gf_jump > 3.0 * box_jump, f"Guided filter should beat box blur on edge ({gf_jump:.3f} vs {box_jump:.3f})"
+
+    # Interior micro-texture variance must be strongly suppressed.
+    raw_std = float(u_img[0, 0, 12:52, 8:24].std().item())
+    gf_std = float(u_gf[0, 0, 12:52, 8:24].std().item())
+    assert gf_std < 0.35 * raw_std, f"Guided filter failed to strip micro-texture: {gf_std:.4f} vs {raw_std:.4f}"
+
+    # 2. Analytical pullback metric G = J^T J in synthesize_homography_footage matches finite differences.
+    hh, ww = 40, 56
+    s_min, s_max = 0.30, 0.92
+    theta, out_rot = 0.60, 0.25
+    px_rel, py_rel = 0.12, -0.10
+    probe = torch.ones((1, 3, hh, ww), dtype=torch.float32)
+    _, aniso = synthesize_homography_footage(
+        probe,
+        scale_min=s_min,
+        scale_max=s_max,
+        theta=theta,
+        out_rot=out_rot,
+        persp_x=px_rel,
+        persp_y=py_rel,
+        supersample=2,
+    )
+
+    # Independent FP64 finite-difference Jacobian J = d(u, v)/d(x, y).
+    ct, st = math.cos(theta), math.sin(theta)
+    cp, sp = math.cos(out_rot), math.sin(out_rot)
+    r_neg = torch.tensor([[ct, st], [-st, ct]], dtype=torch.float64)
+    r_out = torch.tensor([[cp, -sp], [sp, cp]], dtype=torch.float64)
+    a_lin = r_out @ torch.diag(torch.tensor([s_min, s_max], dtype=torch.float64)) @ r_neg
+    px = px_rel / float(ww)
+    py = py_rel / float(hh)
+    cx = 0.5 * float(ww - 1)
+    cy = 0.5 * float(hh - 1)
+    gy, gx = torch.meshgrid(
+        torch.arange(hh, dtype=torch.float64), torch.arange(ww, dtype=torch.float64), indexing="ij"
+    )
+    xc, yc = gx - cx, gy - cy
+
+    def _fwd_uv(x_c: torch.Tensor, y_c: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        wp = px * x_c + py * y_c + 1.0
+        u = (a_lin[0, 0] * x_c + a_lin[0, 1] * y_c) / wp + cx
+        v = (a_lin[1, 0] * x_c + a_lin[1, 1] * y_c) / wp + cy
+        return u, v
+
+    eps = 1e-5
+    ux_p, vx_p = _fwd_uv(xc + eps, yc)
+    ux_m, vx_m = _fwd_uv(xc - eps, yc)
+    uy_p, vy_p = _fwd_uv(xc, yc + eps)
+    uy_m, vy_m = _fwd_uv(xc, yc - eps)
+    j00 = (ux_p - ux_m) / (2.0 * eps)
+    j10 = (vx_p - vx_m) / (2.0 * eps)
+    j01 = (uy_p - uy_m) / (2.0 * eps)
+    j11 = (vy_p - vy_m) / (2.0 * eps)
+    g_fd = torch.stack([j00 * j00 + j10 * j10, j00 * j01 + j10 * j11, j01 * j01 + j11 * j11], dim=0).unsqueeze(0)
+    max_g_err = float((aniso.double() - g_fd).abs().max().item())
+    assert max_g_err < 1e-4, f"Homography analytical G = J^T J mismatch: {max_g_err:.2e}"
+
+    # 3. Physical directional anti-aliasing: stretched X axis attenuates high-freq X waves far more than Y waves.
+    y_g, x_g = torch.meshgrid(
+        torch.arange(48, dtype=torch.float32), torch.arange(48, dtype=torch.float32), indexing="ij"
+    )
+    wave_x = (2.0 + 1.0 * torch.sin(1.4 * x_g)).view(1, 1, 48, 48).expand(1, 3, 48, 48).contiguous()
+    wave_y = (2.0 + 1.0 * torch.sin(1.4 * y_g)).view(1, 1, 48, 48).expand(1, 3, 48, 48).contiguous()
+    foot_x, _ = synthesize_homography_footage(wave_x, scale_min=0.25, scale_max=1.0, theta=0.0, supersample=4)
+    foot_y, _ = synthesize_homography_footage(wave_y, scale_min=0.25, scale_max=1.0, theta=0.0, supersample=4)
+    ratio_x = float(foot_x[:, :, 8:-8, 8:-8].std().item() / wave_x[:, :, 8:-8, 8:-8].std().item())
+    ratio_y = float(foot_y[:, :, 8:-8, 8:-8].std().item() / wave_y[:, :, 8:-8, 8:-8].std().item())
+    assert ratio_x < 0.45, f"Stretched X axis failed to attenuate sub-Nyquist wave (ratio={ratio_x:.3f})"
+    assert ratio_y > 0.70, f"Unstretched Y axis over-attenuated wave (ratio={ratio_y:.3f})"
+
+
+def test_real_hdr_selfsup_dataset_training_mixed_kpb2_and_cli(tmp_path: Path) -> None:
+    """Verify RealHdrSelfSupervisedDataset invariants, disjoint split, standalone + mixed training, and CLI."""
+    import numpy as np
+
+    from glint import kpb2
+    from glint.data import RealHdrSelfSupervisedDataset, write_radiance_hdr
+    from glint.serve import cli_main
+    from glint.train import _split_image_train_val
+
+    img_dir = tmp_path / "real_hdr_bank"
+    img_dir.mkdir()
+    ih, iw = 48, 64
+    ys = np.linspace(-1.0, 1.0, ih, dtype=np.float32)[:, None]
+    xs = np.linspace(-1.0, 1.0, iw, dtype=np.float32)[None, :]
+    for idx in range(6):
+        sun = np.exp(-((xs - 0.1 * (idx - 2)) ** 2 + (ys + 0.15) ** 2) * 12.0) * (15.0 + 20.0 * idx)
+        tex = 0.25 + 0.15 * np.sin((10.0 + 2.0 * idx) * xs + 3.0 * ys) * np.cos(12.0 * ys)
+        arr = np.stack(
+            [
+                np.clip(tex * 1.1 + sun, 0.01, 250.0),
+                np.clip(tex * 0.9 + 0.85 * sun, 0.01, 250.0),
+                np.clip(tex * 0.8 + 0.65 * sun, 0.01, 250.0),
+            ],
+            axis=-1,
+        ).astype(np.float32)
+        if idx < 4:
+            write_radiance_hdr(img_dir / f"scene_{idx:02d}.hdr", arr, rle=True)
+        else:
+            np.save(img_dir / f"scene_{idx:02d}.npy", arr)
+
+    # 1. Dataset invariants: Conditioning Dropout, exact hard_lock, backward optical flow, mixed ref collation.
+    proj = MetricNyquistOrthogonalProjector(radius=2, prior_tau=1.0)
+    ds = RealHdrSelfSupervisedDataset(
+        sorted(img_dir.iterdir()),
+        height=32,
+        width=32,
+        seq_frames=3,
+        projector=proj,
+        seed=7,
+    )
+    assert ds.num_hdr_files == 6 and ds.num_sdr_files == 0
+
+    forbidden_fake_keys = (
+        "indirect_diffuse",
+        "indirect_specular",
+        "volume_radiance",
+        "sss_radiance",
+        "normals_cam",
+        "depth",
+        "pbr",
+    )
+    saw_with_ref = False
+    saw_without_ref = False
+    flow_checked = 0
+    batch_samples = []
+    for s_idx in range(12):
+        seq = ds.sample_sequence(s_idx)
+        assert len(seq) == 3
+        if seq[0]["paired_refs"]:
+            saw_with_ref = True
+        else:
+            saw_without_ref = True
+        if len(batch_samples) < 4:
+            batch_samples.append(seq[0])
+
+        for t_i, fr in enumerate(seq):
+            for fk in forbidden_fake_keys:
+                assert fk not in fr, f"Conditioning Dropout violated: fake key `{fk}` present"
+            gates = proj.build_gates(
+                fr["precision"],
+                fr["anisotropy"],
+                (32, 32),
+                1,
+                torch.device("cpu"),
+                torch.float32,
+                preserve_threshold=fr["preserve_threshold"],
+            )
+            hl = gates["hard_lock"].expand_as(fr["target_rgb"])
+            if bool(hl.any()):
+                obs_diff = float((fr["footage_rgb"] - fr["target_rgb"]).abs()[hl].max().item())
+                assert obs_diff < 1e-6, f"hard_lock mismatch on real HDR sample: {obs_diff:.2e}"
+
+            # Check exact backward optical flow alignment on continuous frames.
+            if t_i > 0 and fr["continuity"] == "continuous":
+                prev_tgt = seq[t_i - 1]["target_rgb"]
+                cur_tgt = fr["target_rgb"]
+                valid = (fr["disocclusion"] < 0.5)
+                # Trim 1px inner margin around disocclusion seam for clean bilinear verification.
+                interior = torch.zeros_like(valid)
+                interior[:, :, 5:-5, 5:-5] = True
+                mask = (valid & interior).expand_as(cur_tgt)
+                if bool(mask.any()) and float(fr["motion_bwd"].abs().max().item()) > 0.5:
+                    warped_good = warp_feature_backward(prev_tgt, fr["motion_bwd"], fr["disocclusion"])
+                    warped_flip = warp_feature_backward(prev_tgt, -fr["motion_bwd"], fr["disocclusion"])
+                    err_good = float((warped_good - cur_tgt).abs()[mask].mean().item())
+                    err_flip = float((warped_flip - cur_tgt).abs()[mask].mean().item())
+                    assert err_good < 0.35 * err_flip + 1e-3, (
+                        f"Backward motion sign/alignment error: good={err_good:.4f}, flipped={err_flip:.4f}"
+                    )
+                    flow_checked += 1
+
+    assert saw_with_ref and saw_without_ref, "Expected both active paired_refs and 25% ref dropout"
+    assert flow_checked >= 1, "Expected at least one moving continuous frame pair to verify motion_bwd"
+
+    # Mixed paired_refs collation must produce clean disjoint batched entity_ids.
+    collated = collate_frame_batch(batch_samples)
+    assert collated["direct_radiance"].shape == (4, 3, 32, 32)
+    assert "indirect_diffuse" not in collated
+
+    # 2. Strictly disjoint train/val file split.
+    train_ds, val_seqs, stats, _ = _split_image_train_val(
+        [img_dir],
+        None,
+        height=32,
+        width=32,
+        seq_frames=2,
+        projector=proj,
+        hdr_sampling_weight=3.0,
+        seed=42,
+        n_val_seqs=2,
+    )
+    assert train_ds is not None and stats["train_hdr"] == 5 and stats["val_files"] == 1
+    assert len(val_seqs) >= 1
+
+    # 3. Standalone real-HDR end-to-end 3-stage training + .kmdl export.
+    hdr_kmdl = tmp_path / "glint_real_hdr.kmdl"
+    _, rep = train_glint(
+        TrainConfig(
+            preset="nano",
+            stage1_steps=3,
+            stage2_steps=2,
+            stage3_steps=2,
+            batch_size=2,
+            seq_frames=2,
+            height=32,
+            width=32,
+            use_amp=False,
+            device="cpu",
+            out_kmdl=str(hdr_kmdl),
+        ),
+        image_paths=[img_dir],
+        hdr_sampling_weight=3.0,
+    )
+    assert rep["data"]["source"] == "real_hdr"
+    assert rep["data"]["image_train_hdr_files"] == 5 and rep["data"]["image_val_files"] == 1
+    assert rep["steps_run"] == 7 and rep["skipped_nonfinite_steps"] == 0
+    assert rep["val"]["val_max_obs_err"] < 1e-5
+    assert hdr_kmdl.is_file()
+
+    # 4. Mixed .kpb2 + real-HDR co-training smoke test.
+    h_k, w_k, n_fk = 32, 32, 3
+    direct_k = np.full((n_fk, h_k, w_k, 3), 0.45, dtype=np.float16)
+    target_k = np.full((n_fk, h_k, w_k, 3), 0.85, dtype=np.float16)
+    alpha_k = np.ones((n_fk, h_k, w_k, 1), dtype=np.float16)
+    prec_k = np.full((n_fk, h_k, w_k, 1), 10.0, dtype=np.float32)
+    aniso_k = np.zeros((n_fk, h_k, w_k, 3), dtype=np.float16)
+    aniso_k[:, :, :, 0] = 10.0
+    aniso_k[:, :, :, 2] = 10.0
+    manifest_k = {
+        "frames": n_fk,
+        "size": [w_k, h_k],
+        "stream_c": [
+            {
+                "camera": {"fov_y": 45.0},
+                "clock": {"continuity": "cut" if t_i == 0 else "continuous", "speed_ratio": 1.0},
+                "policy": {"mode": "forward", "preserve_observed_min_precision": 5.0},
+                "extra": {"role": "target"},
+            }
+            for t_i in range(n_fk)
+        ],
+        "cross_time_holdout": {"observation_version": 1},
+    }
+    kpb2_file = tmp_path / "mix.kpb2"
+    kpb2_file.write_bytes(
+        kpb2.encode(
+            "file",
+            manifest_k,
+            [
+                {"name": "direct_radiance", "dtype": "f16", "shape": [n_fk, h_k, w_k, 3], "data": direct_k},
+                {"name": "target_rgb", "dtype": "f16", "shape": [n_fk, h_k, w_k, 3], "data": target_k},
+                {"name": "footage_rgb", "dtype": "f16", "shape": [n_fk, h_k, w_k, 3], "data": target_k},
+                {"name": "footage_alpha", "dtype": "f16", "shape": [n_fk, h_k, w_k, 1], "data": alpha_k},
+                {"name": "precision", "dtype": "f32", "shape": [n_fk, h_k, w_k, 1], "data": prec_k},
+                {"name": "anisotropy", "dtype": "f16", "shape": [n_fk, h_k, w_k, 3], "data": aniso_k},
+            ],
+        )
+    )
+    _, rep_mix = train_glint(
+        TrainConfig(
+            preset="nano",
+            stage1_steps=2,
+            stage2_steps=1,
+            stage3_steps=1,
+            batch_size=2,
+            seq_frames=2,
+            height=32,
+            width=32,
+            use_amp=False,
+            device="cpu",
+        ),
+        kpb2_paths=[kpb2_file],
+        image_paths=[img_dir],
+        kpb2_mix_ratio=0.5,
+    )
+    assert rep_mix["data"]["source"] == "kpb2+real_hdr"
+    assert rep_mix["steps_run"] == 4 and rep_mix["skipped_nonfinite_steps"] == 0
+    assert rep_mix["val"]["val_max_obs_err"] < 1e-5
+
+    # 5. CLI `glint train --image-dir ...` smoke test.
+    cli_out = tmp_path / "cli_real_hdr.kmdl"
+    rc = cli_main(
+        [
+            "train",
+            "--preset",
+            "nano",
+            "--image-dir",
+            str(img_dir),
+            "--stage1",
+            "2",
+            "--stage2",
+            "1",
+            "--stage3",
+            "1",
+            "--batch-size",
+            "2",
+            "--height",
+            "32",
+            "--width",
+            "32",
+            "--out",
+            str(cli_out),
+        ]
+    )
+    assert rc == 0 and cli_out.is_file()
+
+

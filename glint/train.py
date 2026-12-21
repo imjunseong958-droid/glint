@@ -21,11 +21,17 @@ from typing import Any
 import torch
 
 from glint.baseline import compute_metric_nyquist_base
-from glint.data import Kpb2SequenceDataset, collate_frame_batch, make_synthetic_sequence
+from glint.data import (
+    Kpb2SequenceDataset,
+    RealHdrSelfSupervisedDataset,
+    collate_frame_batch,
+    discover_image_files,
+    make_synthetic_sequence,
+)
 from glint.flow import GlintFlowMatcher
 from glint.kmdl import export_glint_to_kmdl
 from glint.model import pack_conditioning_tensors, warp_feature_backward, warp_unit_noise_backward
-from glint.projector import LogRadianceCodec
+from glint.projector import LogRadianceCodec, MetricNyquistOrthogonalProjector
 from glint.spec import GLINT_MODEL_VERSION, GlintConfig
 
 
@@ -328,13 +334,106 @@ def _split_kpb2_train_val(
     return full_ds, [full_ds[0]], None, warnings_out
 
 
+def _split_image_train_val(
+    image_paths: list[str | Path],
+    val_image_paths: list[str | Path] | None,
+    *,
+    height: int,
+    width: int,
+    seq_frames: int,
+    projector: MetricNyquistOrthogonalProjector,
+    hdr_sampling_weight: float,
+    seed: int,
+    n_val_seqs: int,
+) -> tuple[RealHdrSelfSupervisedDataset | None, list[list[dict[str, Any]]], dict[str, int], list[str]]:
+    """Build strictly disjoint stratified HDR/SDR train & val sets for RealHdrSelfSupervisedDataset."""
+    warnings_out: list[str] = []
+    hdr_files, sdr_files = discover_image_files(list(image_paths), filter_decodable=True)
+    if not hdr_files and not sdr_files:
+        warnings_out.append(
+            "No decodable HDR/SDR images found under supplied `image_paths`; falling back to synthetic/other data."
+        )
+        return None, [], {"train_hdr": 0, "train_sdr": 0, "val_files": 0}, warnings_out
+
+    if val_image_paths:
+        val_hdr, val_sdr = discover_image_files(list(val_image_paths), filter_decodable=True)
+        train_files = hdr_files + sdr_files
+        val_files = val_hdr + val_sdr
+    else:
+        train_hdr: list[Path] = []
+        val_hdr_split: list[Path] = []
+        train_sdr: list[Path] = []
+        val_sdr_split: list[Path] = []
+        if len(hdr_files) >= 2:
+            nv = max(1, min(8, len(hdr_files) // 10))
+            train_hdr, val_hdr_split = hdr_files[:-nv], hdr_files[-nv:]
+        else:
+            train_hdr = list(hdr_files)
+        if len(sdr_files) >= 2:
+            nv = max(1, min(8, len(sdr_files) // 10))
+            train_sdr, val_sdr_split = sdr_files[:-nv], sdr_files[-nv:]
+        else:
+            train_sdr = list(sdr_files)
+
+        train_files = train_hdr + train_sdr
+        val_files = val_hdr_split + val_sdr_split
+        if not val_files:
+            # Handle 2 total files (1 HDR + 1 SDR) or single-file folder cleanly.
+            if len(train_files) >= 2:
+                val_files = [train_files[-1]]
+                train_files = train_files[:-1]
+            else:
+                val_files = list(train_files)
+                warnings_out.append(
+                    "Only one image file was supplied; validation uses separate crops/seeds from the same image."
+                )
+
+    train_ds = RealHdrSelfSupervisedDataset(
+        train_files,
+        height=height,
+        width=width,
+        seq_frames=seq_frames,
+        projector=projector,
+        hdr_sampling_weight=hdr_sampling_weight,
+        seed=seed,
+        deterministic=False,
+    )
+    val_ds = RealHdrSelfSupervisedDataset(
+        val_files,
+        height=height,
+        width=width,
+        seq_frames=seq_frames,
+        projector=projector,
+        hdr_sampling_weight=1.0,
+        seed=9000 + seed,
+        deterministic=True,
+    )
+    val_count = max(1, min(int(n_val_seqs), max(len(val_ds), 2)))
+    val_seqs = [val_ds.sample_sequence(i) for i in range(val_count)]
+    stats = {
+        "train_hdr": train_ds.num_hdr_files,
+        "train_sdr": train_ds.num_sdr_files,
+        "val_files": len(val_ds),
+    }
+    return train_ds, val_seqs, stats, warnings_out
+
+
 def train_glint(
     tcfg: TrainConfig,
     *,
     kpb2_paths: list[str | Path] | None = None,
     val_kpb2_paths: list[str | Path] | None = None,
+    image_paths: list[str | Path] | None = None,
+    val_image_paths: list[str | Path] | None = None,
+    hdr_sampling_weight: float = 3.0,
+    kpb2_mix_ratio: float = 0.5,
 ) -> tuple[GlintFlowMatcher, dict[str, Any]]:
-    """Run the full 3-stage GLINT 0002 curriculum (Stage 1 -> Stage 2 -> Stage 3 ReFlow)."""
+    """Run the full 3-stage GLINT 0002 curriculum (Stage 1 -> Stage 2 -> Stage 3 ReFlow).
+
+    Accepts `.kpb2` bundles (`kpb2_paths`), real HDR/EXR/PNG/JPG folders (`image_paths`),
+    or both simultaneously (mixing batches by `kpb2_mix_ratio`), with automatic disjoint
+    train/val splits and fallback to procedural HDR sequences when neither is supplied.
+    """
     torch.manual_seed(tcfg.seed)
     device = torch.device(tcfg.device)
     mcfg = GlintConfig.preset(tcfg.preset)
@@ -369,13 +468,39 @@ def train_glint(
 
     warnings_list: list[str] = []
     train_frame_slice: list[int] | None = None
+    kpb2_dataset: Kpb2SequenceDataset | None = None
+    img_dataset: RealHdrSelfSupervisedDataset | None = None
+    val_seqs: list[list[dict[str, Any]]] = []
+    img_stats = {"train_hdr": 0, "train_sdr": 0, "val_files": 0}
+
     if kpb2_paths:
-        dataset, val_seqs, train_frame_slice, split_warns = _split_kpb2_train_val(
+        kpb2_dataset, kpb2_val_seqs, train_frame_slice, split_warns = _split_kpb2_train_val(
             kpb2_paths, val_kpb2_paths
         )
         warnings_list.extend(split_warns)
-    else:
-        dataset = None
+        val_seqs.extend(kpb2_val_seqs)
+
+    if image_paths:
+        cpu_proj = MetricNyquistOrthogonalProjector(
+            radius=mcfg.ewa_radius,
+            prior_tau=mcfg.prior_tau,
+            strang_fix_ewa=mcfg.strang_fix_ewa,
+        )
+        img_dataset, img_val_seqs, img_stats, img_warns = _split_image_train_val(
+            image_paths,
+            val_image_paths,
+            height=tcfg.height,
+            width=tcfg.width,
+            seq_frames=tcfg.seq_frames,
+            projector=cpu_proj,
+            hdr_sampling_weight=hdr_sampling_weight,
+            seed=tcfg.seed,
+            n_val_seqs=4 if device.type == "cuda" else 2,
+        )
+        warnings_list.extend(img_warns)
+        val_seqs.extend(img_val_seqs)
+
+    if not val_seqs:
         val_seqs = [
             make_synthetic_sequence(
                 tcfg.seq_frames,
@@ -388,6 +513,15 @@ def train_glint(
             )
             for i in range(3 if tcfg.rich_hdr_data else 2)
         ]
+
+    if kpb2_dataset is not None and img_dataset is not None:
+        data_source = "kpb2+real_hdr"
+    elif kpb2_dataset is not None:
+        data_source = "kpb2"
+    elif img_dataset is not None:
+        data_source = "real_hdr"
+    else:
+        data_source = "synthetic"
 
     # Measure FNO spectral mode coverage at the effective training resolution.
     if val_seqs and val_seqs[0] and val_seqs[0][0].get("direct_radiance") is not None:
@@ -405,18 +539,31 @@ def train_glint(
 
     data_gen = torch.Generator().manual_seed(int(tcfg.seed) + 101)
 
-    def fetch_seq(step: int, *, frame_indices: list[int] | None = None) -> list[dict[str, Any]]:
-        if dataset is not None and len(dataset) > 0:
-            file_idx = int(torch.randint(0, len(dataset), (1,), generator=data_gen).item())
+    def _pick_use_kpb2() -> bool:
+        if kpb2_dataset is not None and img_dataset is not None:
+            return float(torch.rand((), generator=data_gen).item()) < float(kpb2_mix_ratio)
+        return kpb2_dataset is not None
+
+    def fetch_seq(
+        step: int,
+        *,
+        frame_indices: list[int] | None = None,
+        use_kpb2: bool | None = None,
+    ) -> list[dict[str, Any]]:
+        pick_kpb2 = _pick_use_kpb2() if use_kpb2 is None else use_kpb2
+        if pick_kpb2 and kpb2_dataset is not None and len(kpb2_dataset) > 0:
+            file_idx = int(torch.randint(0, len(kpb2_dataset), (1,), generator=data_gen).item())
             if train_frame_slice is not None:
                 allowed = train_frame_slice
                 if frame_indices is not None:
-                    return [dataset.get_frame(file_idx, allowed[i % len(allowed)]) for i in frame_indices]
-                return [dataset.get_frame(file_idx, t) for t in allowed]
+                    return [kpb2_dataset.get_frame(file_idx, allowed[i % len(allowed)]) for i in frame_indices]
+                return [kpb2_dataset.get_frame(file_idx, t) for t in allowed]
             if frame_indices is not None:
-                n_f = dataset.num_frames(file_idx)
-                return [dataset.get_frame(file_idx, i % n_f) for i in frame_indices]
-            return dataset[file_idx]
+                n_f = kpb2_dataset.num_frames(file_idx)
+                return [kpb2_dataset.get_frame(file_idx, i % n_f) for i in frame_indices]
+            return kpb2_dataset[file_idx]
+        if img_dataset is not None and len(img_dataset) > 0:
+            return img_dataset.sample_sequence(step, frame_indices=frame_indices, device="cpu")
         return make_synthetic_sequence(
             tcfg.seq_frames,
             tcfg.height,
@@ -431,28 +578,30 @@ def train_glint(
     def fetch_batch(base_step: int) -> dict[str, Any]:
         bs = max(1, int(tcfg.batch_size))
         samples = []
-        if dataset is not None and len(dataset) > 0:
+        pick_kpb2 = _pick_use_kpb2()
+        if pick_kpb2 and kpb2_dataset is not None and len(kpb2_dataset) > 0:
             for _ in range(bs):
-                file_idx = int(torch.randint(0, len(dataset), (1,), generator=data_gen).item())
-                t_cands = dataset.target_frame_indices(file_idx)
+                file_idx = int(torch.randint(0, len(kpb2_dataset), (1,), generator=data_gen).item())
+                t_cands = kpb2_dataset.target_frame_indices(file_idx)
                 if train_frame_slice is not None:
                     allowed_set = set(train_frame_slice)
                     t_cands = [t for t in t_cands if t in allowed_set] or list(train_frame_slice)
                 pick = int(torch.randint(0, len(t_cands), (1,), generator=data_gen).item())
-                samples.append(dataset.get_frame(file_idx, t_cands[pick]))
+                samples.append(kpb2_dataset.get_frame(file_idx, t_cands[pick]))
             return collate_frame_batch(samples)
         for bi in range(bs):
             f_idx = (base_step + bi) % max(1, int(tcfg.seq_frames))
-            seq = fetch_seq(base_step * bs + bi, frame_indices=[f_idx])
+            seq = fetch_seq(base_step * bs + bi, frame_indices=[f_idx], use_kpb2=False)
             samples.append(seq[0])
         return collate_frame_batch(samples)
 
     def fetch_seq_batch(base_step: int) -> list[dict[str, Any]]:
         """Fetch and collate up to `batch_size` compatible sequences for batched Stage-2 rollout."""
         bs = max(1, int(tcfg.batch_size))
+        pick_kpb2 = _pick_use_kpb2()
         if bs == 1:
-            return fetch_seq(base_step)
-        seqs = [fetch_seq(base_step * bs + bi) for bi in range(bs)]
+            return fetch_seq(base_step, use_kpb2=pick_kpb2)
+        seqs = [fetch_seq(base_step * bs + bi, use_kpb2=pick_kpb2) for bi in range(bs)]
         n_frames = len(seqs[0])
         ref_hw = seqs[0][0]["direct_radiance"].shape[-2:]
         if all(
@@ -657,6 +806,13 @@ def train_glint(
         "preset": tcfg.preset,
         "params": ema_matcher.net.num_parameters(),
         "fp16_mb": round(ema_matcher.net.footprint_bytes_fp16() / (1024 * 1024), 3),
+        "data": {
+            "source": data_source,
+            "kpb2_train_files": len(kpb2_dataset) if kpb2_dataset is not None else 0,
+            "image_train_hdr_files": img_stats["train_hdr"],
+            "image_train_sdr_files": img_stats["train_sdr"],
+            "image_val_files": img_stats["val_files"],
+        },
         "fno_active_modes": [active_fno_y, active_fno_x],
         "fno_total_modes": mcfg.fno_modes,
         "warnings": warnings_list,

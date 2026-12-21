@@ -813,6 +813,14 @@ def cli_main(argv: list[str] | None = None) -> int:
     tr.add_argument("--stage1", type=int, default=50)
     tr.add_argument("--stage2", type=int, default=20)
     tr.add_argument("--stage3", type=int, default=20)
+    tr.add_argument("--batch-size", type=int, default=1)
+    tr.add_argument("--height", type=int, default=32)
+    tr.add_argument("--width", type=int, default=32)
+    tr.add_argument("--lr", type=float, default=3e-4)
+    tr.add_argument("--image-dir", action="append", default=None, help="HDR/EXR/PNG/JPG image folder or file (repeatable)")
+    tr.add_argument("--kpb2-dir", action="append", default=None, help=".kpb2 bundle folder or file (repeatable)")
+    tr.add_argument("--hdr-weight", type=float, default=3.0, help="Relative sampling weight for true linear HDR over SDR")
+    tr.add_argument("--rich-hdr", action="store_true", help="Use rich sunlit HDR procedural generator if no data attached")
     tr.add_argument("--out", default="glint_nano.kmdl")
     tr.add_argument("--device", default="cpu")
 
@@ -842,15 +850,34 @@ def cli_main(argv: list[str] | None = None) -> int:
     if args.cmd == "train":
         from glint.train import TrainConfig, train_glint
 
+        kpb2_files: list[Path] | None = None
+        if args.kpb2_dir:
+            found_kpb2: list[Path] = []
+            for entry in args.kpb2_dir:
+                p = Path(entry)
+                if p.is_file():
+                    found_kpb2.append(p)
+                elif p.is_dir():
+                    found_kpb2.extend(sorted(p.rglob("*.kpb2")))
+            kpb2_files = sorted(set(found_kpb2)) or None
+
         _, report = train_glint(
             TrainConfig(
                 preset=args.preset,
                 stage1_steps=args.stage1,
                 stage2_steps=args.stage2,
                 stage3_steps=args.stage3,
+                batch_size=args.batch_size,
+                height=args.height,
+                width=args.width,
+                lr=args.lr,
+                rich_hdr_data=bool(args.rich_hdr),
                 device=args.device,
                 out_kmdl=args.out,
-            )
+            ),
+            kpb2_paths=kpb2_files,
+            image_paths=args.image_dir,
+            hdr_sampling_weight=args.hdr_weight,
         )
         print(json.dumps(report, indent=2))
         return 0
