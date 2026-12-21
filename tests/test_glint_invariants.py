@@ -1446,3 +1446,192 @@ def test_real_hdr_selfsup_dataset_training_mixed_kpb2_and_cli(tmp_path: Path) ->
     assert rc == 0 and cli_out.is_file()
 
 
+def test_checkpoint_resume_finetune_kmdl_pt_and_cli(tmp_path: Path) -> None:
+    """Verify Phase-1 -> Phase-2 fine-tuning from .kmdl and .pt checkpoints, exact weight parity, and CLI."""
+    from glint.serve import cli_main
+
+    kmdl_p1 = tmp_path / "phase1_nano.kmdl"
+    pt_p1 = tmp_path / "phase1_nano.pt"
+
+    # 1. Stage-1 pretrain and export both FP16 .kmdl and FP32 .pt checkpoints.
+    ema_p1, rep_p1 = train_glint(
+        TrainConfig(
+            preset="nano",
+            stage1_steps=3,
+            stage2_steps=0,
+            stage3_steps=0,
+            batch_size=2,
+            height=24,
+            width=24,
+            seed=11,
+            use_amp=False,
+            device="cpu",
+            out_kmdl=str(kmdl_p1),
+        )
+    )
+    assert rep_p1["init_checkpoint"] is None and kmdl_p1.is_file()
+    torch.save(
+        {
+            "preset": "nano",
+            "version": rep_p1["version"],
+            "config": ema_p1.cfg.to_dict(),
+            "state_dict": {k: v.detach().cpu() for k, v in ema_p1.net.state_dict().items()},
+        },
+        pt_p1,
+    )
+
+    # 2. Zero-step resume from FP32 .pt must preserve weights bit-identically; .kmdl within FP16 quantization.
+    ema_pt0, rep_pt0 = train_glint(
+        TrainConfig(
+            preset="nano",
+            stage1_steps=0,
+            stage2_steps=0,
+            stage3_steps=0,
+            height=24,
+            width=24,
+            use_amp=False,
+            device="cpu",
+            init_checkpoint=str(pt_p1),
+        )
+    )
+    assert rep_pt0["init_checkpoint"]["format"] == "pt"
+    for k, v1 in ema_p1.net.state_dict().items():
+        v2 = ema_pt0.net.state_dict()[k]
+        assert torch.equal(v1.cpu(), v2.cpu()), f".pt resume weight drift on `{k}`"
+
+    ema_km0, rep_km0 = train_glint(
+        TrainConfig(
+            preset="nano",
+            stage1_steps=0,
+            stage2_steps=0,
+            stage3_steps=0,
+            height=24,
+            width=24,
+            use_amp=False,
+            device="cpu",
+            init_checkpoint=str(kmdl_p1),
+        )
+    )
+    assert rep_km0["init_checkpoint"]["format"] == "kmdl"
+    for k, v1 in ema_p1.net.state_dict().items():
+        max_diff = float((v1.cpu() - ema_km0.net.state_dict()[k].cpu()).abs().max().item())
+        assert max_diff < 2e-3, f".kmdl FP16 resume drift on `{k}`: {max_diff:.3e}"
+
+    # 3. Loading a Nano checkpoint into Base preset must fail loudly with ValueError.
+    with pytest.raises(ValueError, match="architecture does not match"):
+        train_glint(
+            TrainConfig(
+                preset="base",
+                stage1_steps=0,
+                stage2_steps=0,
+                stage3_steps=0,
+                height=24,
+                width=24,
+                init_checkpoint=str(kmdl_p1),
+            )
+        )
+
+    # 4. Fine-tune end-to-end via CLI `--init-checkpoint` + `--kpb2-mix`.
+    cli_ft = tmp_path / "phase2_ft.kmdl"
+    rc = cli_main(
+        [
+            "train",
+            "--preset",
+            "nano",
+            "--init-checkpoint",
+            str(kmdl_p1),
+            "--kpb2-mix",
+            "0.7",
+            "--lr",
+            "1e-4",
+            "--stage1",
+            "2",
+            "--stage2",
+            "1",
+            "--stage3",
+            "1",
+            "--batch-size",
+            "2",
+            "--height",
+            "24",
+            "--width",
+            "24",
+            "--out",
+            str(cli_ft),
+        ]
+    )
+    assert rc == 0 and cli_ft.is_file()
+
+
+def test_kpb2_wire_format_matches_industrial_kerf_64b_header() -> None:
+    """`glint.kpb2` must match Industrial Kerf's canonical 64-byte KPB2 v2 binary header byte-for-byte."""
+    import struct
+    import numpy as np
+    from glint import kpb2
+
+    assert kpb2.HEADER_LEN == 64
+    assert kpb2.HEADER_STRUCT.size == 64
+    assert kpb2.ALIGN == 64
+
+    rgb = np.linspace(0.1, 1.5, 1 * 3 * 5 * 3, dtype=np.float32).reshape(1, 3, 5, 3)
+    raw_req = kpb2.encode(
+        "request",
+        {"size": [5, 3], "stream_c": {}},
+        [{"name": "direct_radiance", "dtype": "f16", "shape": [1, 3, 5, 3], "data": rgb}],
+        seq_id=42,
+        continuity="edit_delta",
+    )
+    assert len(raw_req) % 64 == 0
+    (
+        magic,
+        version,
+        total_len,
+        manifest_off,
+        manifest_len,
+        data_off,
+        data_len,
+        seq_id,
+        cont_code,
+        zero_pad,
+        flags,
+    ) = struct.unpack_from("<4sIQQQQQQB3sI", raw_req, 0)
+    assert magic == b"KPRQ"
+    assert version == 2
+    assert total_len == len(raw_req)
+    assert manifest_off == 64
+    assert data_off % 64 == 0 and data_off >= 64 + manifest_len
+    assert data_len % 64 == 0 and data_off + data_len == total_len
+    assert seq_id == 42
+    assert cont_code == kpb2.CONTINUITY_CODE["edit_delta"]
+    assert zero_pad == b"\x00\x00\x00"
+    assert flags == 0
+
+    parsed = kpb2.parse(raw_req, expected_kind="request")
+    assert parsed.seq_id == 42 and parsed.continuity == "edit_delta"
+    np.testing.assert_allclose(parsed.array("direct_radiance"), rgb.astype(np.float16))
+
+    # Non-zero flags must be refused (matches Kerf's Kpb2Error::UnknownFlags).
+    bad_flags = bytearray(raw_req)
+    struct.pack_into("<I", bad_flags, 60, 1)
+    with pytest.raises(kpb2.Kpb2Error):
+        kpb2.parse(bytes(bad_flags), expected_kind="request")
+
+    # File containers must forbid slabs and zero out header continuity code.
+    raw_file = kpb2.encode(
+        "file",
+        {"frames": 1, "size": [5, 3], "stream_c": [{}]},
+        [{"name": "direct_radiance", "dtype": "f16", "shape": [1, 3, 5, 3], "data": rgb}],
+        continuity="cut",
+    )
+    assert raw_file[56] == 0
+    parsed_file = kpb2.parse(raw_file, expected_kind="file")
+    parsed_file.verify_hashes()
+    with pytest.raises(kpb2.Kpb2Error):
+        kpb2.encode(
+            "file",
+            {"frames": 1, "size": [5, 3], "stream_c": [{}]},
+            [{"name": "direct_radiance", "dtype": "f16", "shape": [1, 3, 5, 3], "slab": "a" * 64}],
+        )
+
+
+

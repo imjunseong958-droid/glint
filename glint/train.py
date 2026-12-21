@@ -29,7 +29,7 @@ from glint.data import (
     make_synthetic_sequence,
 )
 from glint.flow import GlintFlowMatcher
-from glint.kmdl import export_glint_to_kmdl
+from glint.kmdl import export_glint_to_kmdl, load_glint_from_kmdl
 from glint.model import pack_conditioning_tensors, warp_feature_backward, warp_unit_noise_backward
 from glint.projector import LogRadianceCodec, MetricNyquistOrthogonalProjector
 from glint.spec import GLINT_MODEL_VERSION, GlintConfig
@@ -78,6 +78,7 @@ class TrainConfig:
     val_every: int = 0
     kmdl_dtype: str = "f16"
     out_kmdl: str | None = None
+    init_checkpoint: str | None = None
 
 
 def _prepare_step_inputs(
@@ -418,6 +419,78 @@ def _split_image_train_val(
     return train_ds, val_seqs, stats, warnings_out
 
 
+_ARCH_COMPAT_FIELDS: tuple[str, ...] = (
+    "base_dim",
+    "mem_dim",
+    "ref_dim",
+    "fno_modes",
+    "use_fno_bottleneck",
+    "use_canonical_ref_fusion",
+    "residual_x1_param",
+)
+
+
+def _check_checkpoint_arch_compat(
+    target_cfg: GlintConfig,
+    ckpt_cfg_dict: dict[str, Any],
+    ckpt_path: Path,
+) -> None:
+    target_dict = target_cfg.to_dict()
+    mismatches: list[str] = []
+    for key in _ARCH_COMPAT_FIELDS:
+        if key in ckpt_cfg_dict and ckpt_cfg_dict[key] != target_dict[key]:
+            mismatches.append(f"{key}: ckpt={ckpt_cfg_dict[key]!r} != target={target_dict[key]!r}")
+    if mismatches:
+        raise ValueError(
+            f"Checkpoint `{ckpt_path}` architecture does not match target preset: "
+            + ", ".join(mismatches)
+        )
+
+
+def _load_init_checkpoint(
+    matcher: GlintFlowMatcher,
+    checkpoint_path: str | Path,
+    device: torch.device,
+) -> dict[str, Any]:
+    """Load pretrained weights from a `.kmdl` capsule or `.pt` PyTorch checkpoint for fine-tuning."""
+    p = Path(checkpoint_path)
+    if not p.is_file():
+        raise FileNotFoundError(f"init_checkpoint not found: `{p}`")
+
+    if p.suffix.lower() == ".kmdl":
+        cfg_ckpt, sd_ckpt, manifest = load_glint_from_kmdl(p, device=device)
+        _check_checkpoint_arch_compat(matcher.cfg, cfg_ckpt.to_dict(), p)
+        matcher.net.load_state_dict(sd_ckpt, strict=True)
+        return {
+            "path": str(p),
+            "format": "kmdl",
+            "version": str(manifest.get("version", "")),
+            "tensors": len(sd_ckpt),
+        }
+
+    try:
+        payload = torch.load(p, map_location=device, weights_only=True)
+    except TypeError:
+        payload = torch.load(p, map_location=device)
+    if isinstance(payload, dict) and "state_dict" in payload:
+        if isinstance(payload.get("config"), dict):
+            _check_checkpoint_arch_compat(matcher.cfg, payload["config"], p)
+        sd_ckpt = payload["state_dict"]
+        ckpt_ver = str(payload.get("version", ""))
+    elif isinstance(payload, dict):
+        sd_ckpt = payload
+        ckpt_ver = ""
+    else:
+        raise ValueError(f"Unsupported checkpoint payload type `{type(payload).__name__}` in `{p}`")
+    matcher.net.load_state_dict(sd_ckpt, strict=True)
+    return {
+        "path": str(p),
+        "format": "pt",
+        "version": ckpt_ver,
+        "tensors": len(sd_ckpt),
+    }
+
+
 def train_glint(
     tcfg: TrainConfig,
     *,
@@ -432,12 +505,16 @@ def train_glint(
 
     Accepts `.kpb2` bundles (`kpb2_paths`), real HDR/EXR/PNG/JPG folders (`image_paths`),
     or both simultaneously (mixing batches by `kpb2_mix_ratio`), with automatic disjoint
-    train/val splits and fallback to procedural HDR sequences when neither is supplied.
+    train/val splits, optional pretrained `.kmdl`/`.pt` checkpoint resume (`tcfg.init_checkpoint`),
+    and fallback to procedural HDR sequences when neither is supplied.
     """
     torch.manual_seed(tcfg.seed)
     device = torch.device(tcfg.device)
     mcfg = GlintConfig.preset(tcfg.preset)
     matcher = GlintFlowMatcher(mcfg).to(device)
+    init_info: dict[str, Any] | None = None
+    if tcfg.init_checkpoint:
+        init_info = _load_init_checkpoint(matcher, tcfg.init_checkpoint, device)
     ema_matcher = copy.deepcopy(matcher).to(device)
     optimizer: torch.optim.Optimizer | None = None
     if device.type == "cuda":
@@ -806,6 +883,7 @@ def train_glint(
         "preset": tcfg.preset,
         "params": ema_matcher.net.num_parameters(),
         "fp16_mb": round(ema_matcher.net.footprint_bytes_fp16() / (1024 * 1024), 3),
+        "init_checkpoint": init_info,
         "data": {
             "source": data_source,
             "kpb2_train_files": len(kpb2_dataset) if kpb2_dataset is not None else 0,

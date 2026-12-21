@@ -819,7 +819,9 @@ def cli_main(argv: list[str] | None = None) -> int:
     tr.add_argument("--lr", type=float, default=3e-4)
     tr.add_argument("--image-dir", action="append", default=None, help="HDR/EXR/PNG/JPG image folder or file (repeatable)")
     tr.add_argument("--kpb2-dir", action="append", default=None, help=".kpb2 bundle folder or file (repeatable)")
+    tr.add_argument("--kpb2-mix", type=float, default=0.5, help="Fraction of batches drawn from .kpb2 when co-training with --image-dir")
     tr.add_argument("--hdr-weight", type=float, default=3.0, help="Relative sampling weight for true linear HDR over SDR")
+    tr.add_argument("--init-checkpoint", default=None, help="Optional pretrained .kmdl or .pt checkpoint to fine-tune from")
     tr.add_argument("--rich-hdr", action="store_true", help="Use rich sunlit HDR procedural generator if no data attached")
     tr.add_argument("--out", default="glint_nano.kmdl")
     tr.add_argument("--device", default="cpu")
@@ -874,10 +876,12 @@ def cli_main(argv: list[str] | None = None) -> int:
                 rich_hdr_data=bool(args.rich_hdr),
                 device=args.device,
                 out_kmdl=args.out,
+                init_checkpoint=args.init_checkpoint,
             ),
             kpb2_paths=kpb2_files,
             image_paths=args.image_dir,
             hdr_sampling_weight=args.hdr_weight,
+            kpb2_mix_ratio=args.kpb2_mix,
         )
         print(json.dumps(report, indent=2))
         return 0

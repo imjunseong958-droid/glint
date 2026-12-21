@@ -38,11 +38,14 @@ pytest -v
 # Run quantitative mathematical, sunlit HDR passband, & GN retraction benchmarks
 glint benchmark --size 48
 
-# Train on real HDR/EXR/PNG/JPG folders (zero manual labels) and/or Kerf .kpb2 bundles
+# Stage 1 pretrain on real HDR/EXR/PNG/JPG folders (zero manual labels)
 glint train --preset base --image-dir ./hdris --height 256 --width 256 --batch-size 4 --stage1 400 --stage2 120 --stage3 120 --device cuda --out glint_base.kmdl
+
+# Stage 2 fine-tune from a Phase-1 .kmdl/.pt checkpoint onto Kerf .kpb2 bundles (optional HDR replay mix)
+glint train --preset base --init-checkpoint glint_base.kmdl --kpb2-dir ./kerf_kpb2 --image-dir ./hdris --kpb2-mix 0.7 --lr 1e-4 --height 256 --width 256 --batch-size 4 --device cuda --out glint_base_ft.kmdl
 
 # Serve Posterior v2 (/v2) for Industrial Kerf (`protocol: "posterior-v2"`)
 glint serve --data /tmp/glint-data --listen 127.0.0.1:8191 --preset base --kmdl glint_base.kmdl
 ```
 
-For dual-GPU cloud training, upload [`notebooks/glint_kaggle_suite.ipynb`](notebooks/glint_kaggle_suite.ipynb) to Kaggle with **Accelerator: GPU T4 x2**, **Internet: ON**, and a read-only GitHub PAT stored in Kaggle Secrets as `GITHUB_TOKEN` (trains `GLINT 0002 Base` on `cuda:0` and `GLINT 0002 Nano` on `cuda:1` in parallel at `256×256`, auto-discovers attached Linear HDR `.hdr`/`.exr`/`.pfm`/`.npy` datasets, SDR `.png`/`.jpg` datasets, and `.kpb2` bundles under `/kaggle/input`, runs held-out HDR benchmarks, and exports verified FP16 `.kmdl` capsules).
+For dual-GPU cloud training, upload [`notebooks/glint_kaggle_suite.ipynb`](notebooks/glint_kaggle_suite.ipynb) to Kaggle with **Accelerator: GPU T4 x2**, **Internet: ON**, and a read-only GitHub PAT stored in Kaggle Secrets as `GITHUB_TOKEN` (trains `GLINT 0002 Base` on `cuda:0` and `GLINT 0002 Nano` on `cuda:1` in parallel at `256×256`, auto-discovers attached Linear HDR `.hdr`/`.exr`/`.pfm`/`.npy` datasets, SDR `.png`/`.jpg` datasets, `.kpb2` bundles, and optional Phase-1 `glint_{tier}.{pt,kmdl}` checkpoints for fine-tuning under `/kaggle/input`, runs held-out HDR benchmarks, and exports verified FP16 `.kmdl` capsules).
