@@ -120,6 +120,7 @@ class GlintFlowMatcher(nn.Module):
         entity_id: torch.Tensor | None = None,
         paired_refs: list[PairedRefTensor] | None = None,
         y_obs_linear: torch.Tensor | None = None,
+        y_obs_already_filtered: bool = False,
     ) -> tuple[torch.Tensor, dict[str, float]]:
         """Stage 3 ReFlow straight-trajectory distillation from a multi-step teacher into 1-2 NFEs."""
         with torch.no_grad():
@@ -135,6 +136,7 @@ class GlintFlowMatcher(nn.Module):
                 steps=teacher_steps,
                 method="heun",
                 y_obs_linear=y_obs_linear,
+                y_obs_already_filtered=y_obs_already_filtered,
             )
         return self.compute_training_loss(
             l_init_rgb,

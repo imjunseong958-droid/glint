@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import json
 import threading
+import urllib.error
 import urllib.request
 from pathlib import Path
 
 import numpy as np
+import pytest
 
 from glint import kpb2
 from glint.serve import (
@@ -183,6 +185,75 @@ def test_posterior_v2_http_session_slabs_paired_refs_and_batch(tmp_path: Path) -
         assert st == 200
         out_c = kpb2.parse(out_file_bytes, expected_kind="file")
         assert out_c.array("hdr_linear_rgb").shape == (2, h, w, 3)
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+
+
+def test_posterior_v2_security_failfast_and_f32_footage_hardening(tmp_path: Path) -> None:
+    """Verify explicit missing .kmdl fails fast, f32 footage hard-lock works, and malformed HTTP requests return clean 400/401."""
+    # 1. Explicit non-existent .kmdl path must raise FileNotFoundError (never silently load untrained weights)
+    with pytest.raises(FileNotFoundError):
+        GlintPosteriorAdapter(kmdl_path=tmp_path / "does_not_exist.kmdl", device="cpu")
+
+    # 2. f32 footage_rgb hard-lock must work cleanly without assuming f16 wire dtype
+    adapter = GlintPosteriorAdapter(cfg=GlintConfig.nano(), device="cpu")
+    w, h = 16, 16
+    direct = np.full((1, h, w, 3), 0.25, dtype=np.float16)
+    footage_f32 = np.full((1, h, w, 3), 1.5, dtype=np.float32)
+    precision = np.full((1, h, w, 1), 10.0, dtype=np.float32)
+    tensors = {
+        "direct_radiance": ({"name": "direct_radiance", "dtype": "f16", "shape": [1, h, w, 3]}, kpb2.pack_array("f16", direct)),
+        "footage_rgb": ({"name": "footage_rgb", "dtype": "f32", "shape": [1, h, w, 3]}, kpb2.pack_array("f32", footage_f32)),
+        "precision": ({"name": "precision", "dtype": "f32", "shape": [1, h, w, 1]}, kpb2.pack_array("f32", precision)),
+    }
+    outputs, rms, _ = adapter.step(adapter.new_state(), _stream_c("cut"), "cut", (w, h), tensors)
+    assert rms == 0.0
+    out_rgb = kpb2.unpack_array("f16", outputs[0]["data"], [1, h, w, 3])
+    assert np.allclose(out_rgb.astype(np.float32), 1.5, atol=1e-3)
+
+    # 3. HTTP server rejects bad auth (401) and malformed session/batch manifests (400 JSON, no crash)
+    httpd = make_http_server(tmp_path / "srv2", "127.0.0.1:0", adapter, api_key="secret-token")
+    host, port = httpd.server_address[:2]
+    base_url = f"http://{host}:{port}"
+    th = threading.Thread(target=httpd.serve_forever, daemon=True)
+    th.start()
+    try:
+        with pytest.raises(urllib.error.HTTPError) as exc_auth:
+            _req(base_url, "GET", "/v2/capabilities", key="wrong-token")
+        assert exc_auth.value.code == 401
+
+        with pytest.raises(urllib.error.HTTPError) as exc_ref:
+            _req(
+                base_url,
+                "POST",
+                "/v2/sessions",
+                body=json.dumps({
+                    "model": "glint",
+                    "size": [16, 16],
+                    "chunk_frames": 1,
+                    "paired_refs": [{"size": [0, 0]}],
+                }).encode(),
+                content_type="application/json",
+                key="secret-token",
+            )
+        assert exc_ref.value.code == 400
+
+        bad_batch = kpb2.encode(
+            "file",
+            {"frames": 1, "size": [w, h], "stream_c": [{"camera": {}}]},
+            [{"name": "direct_radiance", "dtype": "f16", "shape": [1, h, w, 3], "data": direct}],
+        )
+        with pytest.raises(urllib.error.HTTPError) as exc_batch:
+            _req(
+                base_url,
+                "POST",
+                "/v2/posterior?model=glint",
+                body=bad_batch,
+                content_type=KPB2_CONTENT_TYPE,
+                key="secret-token",
+            )
+        assert exc_batch.value.code == 400
     finally:
         httpd.shutdown()
         httpd.server_close()

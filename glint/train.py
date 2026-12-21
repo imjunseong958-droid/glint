@@ -122,6 +122,32 @@ def _prepare_step_inputs(
     return l_init, target, cond_phys, gates
 
 
+def _safe_optimizer_step(
+    parameters: Any,
+    optimizer: torch.optim.Optimizer,
+    scheduler: Any | None,
+    grad_clip: float,
+) -> bool:
+    """Clip gradients and step optimizer only when total gradient norm is finite.
+
+    Prevents transient NaN/Inf gradients (e.g. extreme sunlit HDR spikes on CUDA) from
+    permanently corrupting model or EMA weights.
+    """
+    params = [p for p in parameters if p.grad is not None]
+    if not params:
+        optimizer.zero_grad(set_to_none=True)
+        return False
+    grad_norm = torch.nn.utils.clip_grad_norm_(params, grad_clip)
+    if not bool(torch.isfinite(grad_norm).item()):
+        optimizer.zero_grad(set_to_none=True)
+        return False
+    optimizer.step()
+    if scheduler is not None:
+        scheduler.step()
+    optimizer.zero_grad(set_to_none=True)
+    return True
+
+
 def _update_ema(
     ema_model: GlintFlowMatcher, model: GlintFlowMatcher, decay: float, step: int
 ) -> None:
@@ -161,6 +187,7 @@ def evaluate_matcher(
                     disocc.to(device) if disocc is not None else None,
                 )
             footage_dev = sample["footage_rgb"].to(device) if sample.get("footage_rgb") is not None else None
+            obs_filtered = bool(sample.get("y_obs_already_filtered", False))
             pred, next_mem = matcher.sample_ode(
                 l_init,
                 cond_phys,
@@ -178,7 +205,7 @@ def evaluate_matcher(
                 paired_refs=sample.get("paired_refs"),
                 steps=nfe_steps,
                 y_obs_linear=footage_dev,
-                y_obs_already_filtered=True,
+                y_obs_already_filtered=obs_filtered,
             )
             prev_mem = next_mem
             u_tgt = LogRadianceCodec.encode(target)
@@ -196,8 +223,15 @@ def evaluate_matcher(
             sub_hard = gates["hard_obs"] & gates["sub_nyquist"]
             if footage_dev is not None and gates["has_sub_nyquist"] and bool(sub_hard.any()):
                 pred_low = matcher.projector.apply_ewa(pred, gates["ewa_weights"], gates["gather_indices"])
+                ref_low = (
+                    footage_dev
+                    if obs_filtered
+                    else matcher.projector.apply_ewa(
+                        footage_dev, gates["ewa_weights"], gates["gather_indices"]
+                    )
+                )
                 sub3 = sub_hard.expand_as(pred_low)
-                err = ((pred_low - footage_dev).abs() / (1.0 + footage_dev.abs()))[sub3].mean().item()
+                err = ((pred_low - ref_low).abs() / (1.0 + ref_low.abs()))[sub3].mean().item()
                 rel_hdr_ewa_err += float(err)
             count += 1
     denom = max(1, count)
@@ -276,6 +310,7 @@ def train_glint(
     history: list[dict[str, float]] = []
     val_history: list[dict[str, float]] = []
     global_step = 0
+    skipped_nonfinite = 0
     t_start = time.perf_counter()
 
     def maybe_log_and_val(stage: int, local_step: int, loss_val: float) -> None:
@@ -314,12 +349,14 @@ def train_glint(
             ),
             paired_refs=sample.get("paired_refs"),
         )
-        loss.backward()
-        torch.nn.utils.clip_grad_norm_(matcher.parameters(), tcfg.grad_clip)
-        optimizer.step()
-        if scheduler is not None:
-            scheduler.step()
-        _update_ema(ema_matcher, matcher, tcfg.ema_decay, global_step)
+        if math.isfinite(metrics["loss"]):
+            loss.backward()
+            if _safe_optimizer_step(matcher.parameters(), optimizer, scheduler, tcfg.grad_clip):
+                _update_ema(ema_matcher, matcher, tcfg.ema_decay, global_step)
+            else:
+                skipped_nonfinite += 1
+        else:
+            skipped_nonfinite += 1
         global_step += 1
         history.append({"stage": 1.0, "step": float(global_step), **metrics})
         maybe_log_and_val(1, step, metrics["loss"])
@@ -362,14 +399,16 @@ def train_glint(
             )
             total_loss = total_loss + step_loss / max(1, len(seq))
             prev_mem = next_mem
-        total_loss.backward()
-        torch.nn.utils.clip_grad_norm_(matcher.parameters(), tcfg.grad_clip)
-        optimizer.step()
-        if scheduler is not None:
-            scheduler.step()
-        _update_ema(ema_matcher, matcher, tcfg.ema_decay, global_step)
-        global_step += 1
         lv = float(total_loss.detach().item())
+        if math.isfinite(lv):
+            total_loss.backward()
+            if _safe_optimizer_step(matcher.parameters(), optimizer, scheduler, tcfg.grad_clip):
+                _update_ema(ema_matcher, matcher, tcfg.ema_decay, global_step)
+            else:
+                skipped_nonfinite += 1
+        else:
+            skipped_nonfinite += 1
+        global_step += 1
         history.append({"stage": 2.0, "step": float(global_step), "loss": lv})
         maybe_log_and_val(2, step, lv)
 
@@ -380,6 +419,7 @@ def train_glint(
             sample = fetch_batch(200_000 + step)
             l_init, _, cond_phys, gates = _prepare_step_inputs(matcher, sample, device)
             footage_dev = sample["footage_rgb"].to(device) if sample.get("footage_rgb") is not None else None
+            obs_filtered = bool(sample.get("y_obs_already_filtered", False))
             optimizer.zero_grad(set_to_none=True)
             loss, metrics = matcher.compute_reflow_distill_loss(
                 teacher,
@@ -398,19 +438,25 @@ def train_glint(
                 ),
                 paired_refs=sample.get("paired_refs"),
                 y_obs_linear=footage_dev,
+                y_obs_already_filtered=obs_filtered,
             )
-            loss.backward()
-            torch.nn.utils.clip_grad_norm_(matcher.parameters(), tcfg.grad_clip)
-            optimizer.step()
-            if scheduler is not None:
-                scheduler.step()
-            _update_ema(ema_matcher, matcher, tcfg.ema_decay, global_step)
+            if math.isfinite(metrics["loss"]):
+                loss.backward()
+                if _safe_optimizer_step(matcher.parameters(), optimizer, scheduler, tcfg.grad_clip):
+                    _update_ema(ema_matcher, matcher, tcfg.ema_decay, global_step)
+                else:
+                    skipped_nonfinite += 1
+            else:
+                skipped_nonfinite += 1
             global_step += 1
             history.append({"stage": 3.0, "step": float(global_step), **metrics})
             maybe_log_and_val(3, step, metrics["loss"])
 
-    val_metrics = evaluate_matcher(ema_matcher, val_seqs, device, nfe_steps=mcfg.nfe_steps)
-    val_history.append({"global_step": float(global_step), **val_metrics})
+    if val_history and val_history[-1].get("global_step") == float(global_step):
+        val_metrics = {k: v for k, v in val_history[-1].items() if k != "global_step"}
+    else:
+        val_metrics = evaluate_matcher(ema_matcher, val_seqs, device, nfe_steps=mcfg.nfe_steps)
+        val_history.append({"global_step": float(global_step), **val_metrics})
     report: dict[str, Any] = {
         "version": GLINT_MODEL_VERSION,
         "preset": tcfg.preset,
@@ -418,6 +464,7 @@ def train_glint(
         "fp16_mb": round(ema_matcher.net.footprint_bytes_fp16() / (1024 * 1024), 3),
         "val": val_metrics,
         "steps_run": len(history),
+        "skipped_nonfinite_steps": skipped_nonfinite,
         "wall_sec": round(time.perf_counter() - t_start, 2),
         "last_loss": history[-1]["loss"] if history else 0.0,
         "history": history,

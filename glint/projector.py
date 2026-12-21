@@ -663,20 +663,23 @@ class MetricNyquistOrthogonalProjector(nn.Module):
             (rhs_obs.double() * rhs_obs.double()).sum(dim=(1, 2, 3), keepdim=True), min=1e-24
         )
         n_iters = self.cg_iters if cg_iters is None else max(1, int(cg_iters))
+        zeros_s = torch.zeros_like(rz)
         for _ in range(n_iters):
             r_norm2 = (r.double() * r.double()).sum(dim=(1, 2, 3), keepdim=True)
-            if bool((r_norm2 <= (tol * tol) * b_norm2).all()):
+            active = r_norm2 > (tol * tol) * b_norm2
+            if not bool(active.any()):
                 break
             ap = apply_s(p)
             pap = (p.double() * ap.double()).sum(dim=(1, 2, 3), keepdim=True)
-            alpha = (rz / torch.clamp(pap, min=1e-24)).to(dtype=x.dtype)
+            step_ok = active & (pap > 1e-24) & (rz > 1e-24)
+            alpha = torch.where(step_ok, rz / torch.clamp(pap, min=1e-24), zeros_s).to(dtype=x.dtype)
             x = x + alpha * p
             r = r - alpha * ap
             z = apply_precond(r)
             rz_new = (r.double() * z.double()).sum(dim=(1, 2, 3), keepdim=True)
-            beta = (rz_new / torch.clamp(rz, min=1e-24)).to(dtype=x.dtype)
-            p = z + beta * p
-            rz = rz_new
+            beta = torch.where(step_ok, rz_new / torch.clamp(rz, min=1e-24), zeros_s).to(dtype=x.dtype)
+            p = torch.where(step_ok, z + beta * p, torch.zeros_like(p))
+            rz = torch.where(step_ok, rz_new, rz)
         return x
 
     def _solve_h_inv(
@@ -727,20 +730,23 @@ class MetricNyquistOrthogonalProjector(nn.Module):
             (b_vec.double() * b_vec.double()).sum(dim=(1, 2, 3), keepdim=True), min=1e-24
         )
         n_iters = self.cg_iters if cg_iters is None else max(1, int(cg_iters))
+        zeros_s = torch.zeros_like(rz)
         for _ in range(n_iters):
             r_norm2 = (r.double() * r.double()).sum(dim=(1, 2, 3), keepdim=True)
-            if bool((r_norm2 <= (tol * tol) * b_norm2).all()):
+            active = r_norm2 > (tol * tol) * b_norm2
+            if not bool(active.any()):
                 break
             ap = apply_h_local(p)
             pap = (p.double() * ap.double()).sum(dim=(1, 2, 3), keepdim=True)
-            alpha = (rz / torch.clamp(pap, min=1e-24)).to(dtype=x.dtype)
+            step_ok = active & (pap > 1e-24) & (rz > 1e-24)
+            alpha = torch.where(step_ok, rz / torch.clamp(pap, min=1e-24), zeros_s).to(dtype=x.dtype)
             x = x + alpha * p
             r = r - alpha * ap
             z = inv_diag * r
             rz_new = (r.double() * z.double()).sum(dim=(1, 2, 3), keepdim=True)
-            beta = (rz_new / torch.clamp(rz, min=1e-24)).to(dtype=x.dtype)
-            p = z + beta * p
-            rz = rz_new
+            beta = torch.where(step_ok, rz_new / torch.clamp(rz, min=1e-24), zeros_s).to(dtype=x.dtype)
+            p = torch.where(step_ok, z + beta * p, torch.zeros_like(p))
+            rz = torch.where(step_ok, rz_new, rz)
         return x * unlocked_f
 
     def project_velocity(

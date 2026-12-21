@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import hmac
 import http.server
 import json
 import math
@@ -92,11 +93,18 @@ class GlintPosteriorAdapter:
         self.device = torch.device(dev_str)
         self.checkpoint_loaded = False
 
-        if kmdl_path and Path(kmdl_path).is_file():
-            loaded_cfg, state_dict, _ = load_glint_from_kmdl(kmdl_path, device=self.device)
+        if kmdl_path is not None and str(kmdl_path).strip() != "":
+            k_path = Path(kmdl_path)
+            if not k_path.is_file():
+                raise FileNotFoundError(f"GLINT .kmdl checkpoint not found: {k_path}")
+            loaded_cfg, state_dict, _ = load_glint_from_kmdl(k_path, device=self.device)
             self.cfg = loaded_cfg
             self.matcher = GlintFlowMatcher(self.cfg).to(self.device)
-            self.matcher.net.load_state_dict(state_dict, strict=False)
+            missing, _ = self.matcher.net.load_state_dict(state_dict, strict=False)
+            if missing:
+                raise ValueError(
+                    f"incompatible GLINT .kmdl checkpoint `{k_path}` missing {len(missing)} keys (e.g. {missing[:3]})"
+                )
             self.checkpoint_loaded = True
         else:
             preset = os.environ.get("GLINT_PRESET", "nano")
@@ -291,6 +299,7 @@ class GlintPosteriorAdapter:
 
         paired_refs = self._resolve_paired_refs(stream_c, slab_reader)
         retract_obs = footage_t if (footage_t is not None and not (mode == "harmonize" and harmonize_obs)) else None
+        obs_filtered = bool(policy.get("y_obs_already_filtered", False))
         out_rgb_t, next_mem = self.matcher.sample_ode(
             l_init_t,
             cond_phys,
@@ -302,6 +311,7 @@ class GlintPosteriorAdapter:
             paired_refs=paired_refs,
             steps=nfe,
             y_obs_linear=retract_obs,
+            y_obs_already_filtered=obs_filtered,
         )
 
         if continuity not in ("drag_preview", "edit_delta"):
@@ -323,9 +333,12 @@ class GlintPosteriorAdapter:
         preserved_count = 0
         rms: float | None = None
         if apply_hard_copy:
-            footage_f16 = kpb2.unpack_array("f16", tensors["footage_rgb"][1], [1, height, width, 3])
+            foot_entry, foot_raw = tensors["footage_rgb"]
+            foot_dt = str(foot_entry.get("dtype", "f16")).lower()
+            foot_arr = kpb2.unpack_array(foot_dt, foot_raw, [1, height, width, 3])
+            footage_f16 = foot_arr if foot_dt == "f16" else foot_arr.astype(np.float16)
             out_u16 = out_np.view(np.uint16).copy()
-            foot_u16 = footage_f16.view(np.uint16)
+            foot_u16 = np.ascontiguousarray(footage_f16).view(np.uint16)
             out_u16[0, hard_lock_np, :] = foot_u16[0, hard_lock_np, :]
             rgb_bytes = np.ascontiguousarray(out_u16).tobytes()
             preserved_count = int(hard_lock_np.sum())
@@ -342,9 +355,11 @@ class GlintPosteriorAdapter:
                     rms = 0.0
 
         for entity in stream_c.get("entities") or []:
-            state["bank"].setdefault(f"inst:{entity['inst_id']}", {"seen": 0})["seen"] += 1
+            if isinstance(entity, dict) and "inst_id" in entity:
+                state["bank"].setdefault(f"inst:{entity['inst_id']}", {"seen": 0})["seen"] += 1
         for ref in stream_c.get("paired_refs") or []:
-            state["bank"].setdefault(f"ref:{ref['ref_rgb']}", {"seen": 0})["seen"] += 1
+            if isinstance(ref, dict) and "ref_rgb" in ref:
+                state["bank"].setdefault(f"ref:{ref['ref_rgb']}", {"seen": 0})["seen"] += 1
 
         outputs = [
             {
@@ -446,8 +461,13 @@ class PosteriorService:
             self.sessions[session_id] = session
         return {"session_id": session_id, "chunk_frames": chunk}
 
-    def _check_reference(self, ref: dict[str, Any]) -> None:
-        rw, rh = ref.get("size") or (0, 0)
+    def _check_reference(self, ref: Any) -> None:
+        if not isinstance(ref, dict):
+            raise Refused("each entry in `paired_refs` must be a JSON object")
+        size = ref.get("size")
+        if not (isinstance(size, list) and len(size) == 2 and all(isinstance(s, int) and s > 0 for s in size)):
+            raise Refused("paired reference `size` must be `[width, height]` of positive ints")
+        rw, rh = size[0], size[1]
         for key, dt, ch in (("ref_rgb", "f16", 3), ("ref_canonical_xyz", "f32", 3), ("ref_mask", "u8", 1)):
             sha = ref.get(key)
             if sha is None and key == "ref_mask":
@@ -536,8 +556,18 @@ class PosteriorService:
         container = kpb2.parse(body, expected_kind="file")
         container.verify_hashes()
         manifest = container.manifest
-        n_frames = int(manifest["frames"])
-        width, height = int(manifest["size"][0]), int(manifest["size"][1])
+        n_frames_raw = manifest.get("frames")
+        size_raw = manifest.get("size")
+        if not isinstance(n_frames_raw, int) or n_frames_raw <= 0:
+            raise Refused("file manifest `frames` must be a positive integer")
+        if not (
+            isinstance(size_raw, list)
+            and len(size_raw) == 2
+            and all(isinstance(s, int) and s > 0 for s in size_raw)
+        ):
+            raise Refused("file manifest `size` must be `[width, height]` of positive ints")
+        n_frames = n_frames_raw
+        width, height = size_raw[0], size_raw[1]
         stream_cs = manifest.get("stream_c")
         if not isinstance(stream_cs, list) or len(stream_cs) != n_frames:
             raise Refused("file must contain one Stream C per frame")
@@ -559,6 +589,11 @@ class PosteriorService:
         frame_meta: list[dict[str, Any]] = []
         for t in range(n_frames):
             sc = stream_cs[t]
+            if not isinstance(sc, dict) or not isinstance(sc.get("clock"), dict):
+                raise Refused(f"frame {t} Stream C missing `clock` object")
+            cont = sc["clock"].get("continuity")
+            if cont not in kpb2.CONTINUITY_CODE:
+                raise Refused(f"frame {t} invalid clock continuity `{cont}`")
             tensors: dict[str, tuple[dict[str, Any], bytes]] = {}
             for entry in container.entries:
                 if kpb2.SPEC.get(entry["name"], {}).get("stream") == "reference":
@@ -571,7 +606,7 @@ class PosteriorService:
             outputs, rms, extra = adapter.step(
                 state,
                 sc,
-                sc["clock"]["continuity"],
+                cont,
                 (width, height),
                 tensors,
                 slab_reader=reader,
@@ -651,7 +686,7 @@ def make_http_server(
         def _check_headers(self) -> bool:
             if expected_key:
                 auth = self.headers.get("Authorization", "")
-                if auth != f"Bearer {expected_key}":
+                if not hmac.compare_digest(auth, f"Bearer {expected_key}"):
                     self._refuse(401, "missing or invalid Bearer key")
                     return False
             ver = self.headers.get(VERSION_HEADER)
@@ -724,7 +759,7 @@ def make_http_server(
                     out_bytes = service.run_batch(body, model_name=model)
                     return self._send(200, out_bytes, KPB2_CONTENT_TYPE)
                 return self._refuse(404, "no such path in Posterior v2")
-            except (Refused, kpb2.Kpb2Error, ValueError) as err:
+            except (Refused, kpb2.Kpb2Error, ValueError, KeyError, TypeError) as err:
                 return self._refuse(400, str(err))
 
         do_GET = _dispatch

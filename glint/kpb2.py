@@ -293,9 +293,18 @@ def parse_at(buf: bytes | memoryview, offset: int = 0, expected_kind: str | None
 
     blob_view = view[blob_start:blob_end]
     for ent in entries:
+        if not isinstance(ent, dict) or not all(k in ent for k in ("name", "dtype", "shape", "length")):
+            raise Kpb2Error("manifest tensor entry missing required fields (name, dtype, shape, length)")
+        expected_len = byte_length(ent["dtype"], ent["shape"])
+        length = int(ent["length"])
+        if length != expected_len:
+            raise Kpb2Error(
+                f"tensor `{ent['name']}` length {length} does not match {ent['dtype']} {ent['shape']} ({expected_len})"
+            )
         if "slab" not in ent:
+            if "offset" not in ent:
+                raise Kpb2Error(f"tensor `{ent['name']}` missing `offset`")
             off = int(ent["offset"])
-            length = int(ent["length"])
             if off < 0 or length < 0 or off + length > blob_len:
                 raise Kpb2Error(f"tensor `{ent.get('name')}` out of bounds")
 
