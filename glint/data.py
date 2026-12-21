@@ -40,7 +40,8 @@ def _make_procedural_hdr_frame(
     sub-Nyquist high-frequency material micro-texture (`micro_detail`) so GLINT learns the exact
     epistemic residual `L_true - L_init`.
     """
-    gen = torch.Generator(device=device).manual_seed(int(seed))
+    # CPU generator guarantees identical procedural scenes across CPU and CUDA without GPU sync stalls.
+    gen = torch.Generator().manual_seed(int(seed))
     ys = torch.linspace(-1.0, 1.0, height, device=device)
     xs = torch.linspace(-1.0, 1.0, width, device=device)
     gy, gx = torch.meshgrid(ys, xs, indexing="ij")
@@ -67,7 +68,7 @@ def _make_procedural_hdr_frame(
 
     # Crisp material micro-texture (woven fabric / pores) coupled to canonical surface coords
     # and local albedo so GLINT can learn both local material priors and paired_ref transfer.
-    phase_jit = 0.25 * float(torch.rand((), generator=gen, device=device).item())
+    phase_jit = 0.25 * float(torch.rand((), generator=gen).item())
     micro_scalar = (
         0.12
         * torch.sin(16.0 * u + 3.0 * v + phase_jit)
@@ -109,20 +110,20 @@ def make_synthetic_sequence(
     xs = torch.linspace(-1.0, 1.0, width, device=device)
     gy, gx = torch.meshgrid(ys, xs, indexing="ij")
 
-    gen = torch.Generator(device=device).manual_seed(int(seed) * 7919 + 13)
+    gen = torch.Generator().manual_seed(int(seed) * 7919 + 13)
     if rich_hdr:
         # Log-uniform sunlit HDR peak from 3.0 to 220.0 linear radiance + randomized stretch ellipse.
-        log_peak = float(torch.empty((), device=device).uniform_(math.log(3.0), math.log(220.0), generator=gen).item())
+        log_peak = float(torch.empty(()).uniform_(math.log(3.0), math.log(220.0), generator=gen).item())
         hdr_scale = math.exp(log_peak) / 4.5
-        theta = float(torch.empty((), device=device).uniform_(0.0, math.pi, generator=gen).item())
-        lam_min_val = float(torch.empty((), device=device).uniform_(0.10, 0.42, generator=gen).item())
-        lam_max_val = float(torch.empty((), device=device).uniform_(0.75, 1.0, generator=gen).item())
-        dx_px = float(torch.empty((), device=device).uniform_(-2.5, 2.5, generator=gen).item())
-        dy_px = float(torch.empty((), device=device).uniform_(-1.5, 1.5, generator=gen).item())
+        theta = float(torch.empty(()).uniform_(0.0, math.pi, generator=gen).item())
+        lam_min_val = float(torch.empty(()).uniform_(0.10, 0.42, generator=gen).item())
+        lam_max_val = float(torch.empty(()).uniform_(0.75, 1.0, generator=gen).item())
+        dx_px = float(torch.empty(()).uniform_(-2.5, 2.5, generator=gen).item())
+        dy_px = float(torch.empty(()).uniform_(-1.5, 1.5, generator=gen).item())
         mode_choices = ("forward", "relight", "harmonize", "complete", "compose_4d")
         mode_idx = MODE_TO_ID[mode_choices[int(seed) % len(mode_choices)]]
-        freq_x = float(torch.empty((), device=device).uniform_(12.0, 26.0, generator=gen).item())
-        freq_y = float(torch.empty((), device=device).uniform_(12.0, 26.0, generator=gen).item())
+        freq_x = float(torch.empty(()).uniform_(12.0, 26.0, generator=gen).item())
+        freq_y = float(torch.empty(()).uniform_(12.0, 26.0, generator=gen).item())
     else:
         hdr_scale = 1.0
         theta = 0.0
@@ -235,6 +236,7 @@ def make_synthetic_sequence(
             "mode_id": torch.tensor([mode_idx], device=device, dtype=torch.long),
             "continuity": "cut" if t_idx == 0 else "continuous",
             "preserve_threshold": 5.0,
+            "y_obs_already_filtered": True,
         }
         if rich_hdr:
             frame_dict["indirect_specular"] = ind_spec.unsqueeze(0)
@@ -253,9 +255,12 @@ def make_synthetic_sequence(
 def collate_frame_batch(samples: list[dict[str, Any]]) -> dict[str, Any]:
     """Collate `B` single-frame sample dicts into one batched GPU training sample.
 
-    Offsets per-sample `entity_id` and `paired_refs` so each element in the batch attends strictly
-    to its own canonical 3D references without cross-scene leakage.
+    Offsets per-sample `entity_id` and `paired_refs` using dynamic non-overlapping intervals so
+    each element in the batch attends strictly to its own canonical 3D references without
+    cross-scene leakage even for arbitrary u32 entity IDs.
     """
+    if not samples:
+        raise ValueError("collate_frame_batch requires at least one sample")
     if len(samples) == 1:
         return samples[0]
     tensor_keys = (
@@ -282,23 +287,29 @@ def collate_frame_batch(samples: list[dict[str, Any]]) -> dict[str, Any]:
         if all(s.get(key) is not None for s in samples):
             out[key] = torch.cat([s[key] for s in samples], dim=0)
 
-    # Remap entity_id & paired_refs cleanly per batch item.
+    # Remap entity_id & paired_refs cleanly into disjoint non-overlapping intervals per batch item.
     if all(s.get("entity_id") is not None for s in samples):
         eids = []
         merged_refs: list[PairedRefTensor] = []
-        for bi, s in enumerate(samples):
-            offset = bi * 16
+        cur_offset = 0
+        for s in samples:
             eid = s["entity_id"]
-            eids.append(torch.where(eid > 0, eid + offset, eid))
-            for ref in s.get("paired_refs") or []:
+            refs = s.get("paired_refs") or []
+            max_e = int(eid.max().item()) if eid.numel() > 0 else 0
+            for ref in refs:
+                max_e = max(max_e, int(ref.entity_id))
+            eids.append(torch.where(eid > 0, eid + cur_offset, eid))
+            for ref in refs:
+                ref_eid = int(ref.entity_id)
                 merged_refs.append(
                     PairedRefTensor(
-                        entity_id=int(ref.entity_id) + (offset if int(ref.entity_id) > 0 else 0),
+                        entity_id=ref_eid + cur_offset if ref_eid > 0 else 0,
                         ref_rgb=ref.ref_rgb,
                         ref_canonical_xyz=ref.ref_canonical_xyz,
                         ref_mask=ref.ref_mask,
                     )
                 )
+            cur_offset += max(16, max_e + 1)
         out["entity_id"] = torch.cat(eids, dim=0)
         out["paired_refs"] = merged_refs
     else:
@@ -306,6 +317,7 @@ def collate_frame_batch(samples: list[dict[str, Any]]) -> dict[str, Any]:
 
     out["continuity"] = samples[0].get("continuity", "continuous")
     out["preserve_threshold"] = samples[0].get("preserve_threshold")
+    out["y_obs_already_filtered"] = all(bool(s.get("y_obs_already_filtered", False)) for s in samples)
     return out
 
 

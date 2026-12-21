@@ -113,11 +113,15 @@ class CanonicalRefFusion(nn.Module):
         if not bool(valid_q.any()):
             return feat
 
-        ent_ds = (
-            F.interpolate(entity_id.to(device=device, dtype=torch.float32), size=(fh, fw), mode="nearest").long()
-            if entity_id is not None
-            else None
-        )
+        if entity_id is not None:
+            # Exact integer nearest-neighbor downsample so large u32 entity IDs (> 2^24)
+            # are never rounded by float32 interpolation.
+            eh, ew = entity_id.shape[-2], entity_id.shape[-1]
+            iy = (torch.arange(fh, device=device, dtype=torch.long) * eh) // fh
+            ix = (torch.arange(fw, device=device, dtype=torch.long) * ew) // fw
+            ent_ds = entity_id.to(device=device, dtype=torch.long)[:, :, iy][:, :, :, ix]
+        else:
+            ent_ds = None
 
         # Group paired references by entity_id (0 matches any valid pixel if entity_id absent).
         by_entity: dict[int, list[tuple[torch.Tensor, torch.Tensor]]] = {}

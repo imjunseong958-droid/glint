@@ -134,6 +134,8 @@ def load_glint_from_kmdl(
     m_start = HEADER_BYTES
     m_end = m_start + manifest_len
     slab_start = _align_up(m_end, KMDL_ALIGNMENT)
+    if m_end > len(raw) or slab_start > len(raw):
+        raise ValueError("truncated .kmdl v2 manifest or slab header")
     manifest_json = raw[m_start:m_end]
     slab = raw[slab_start:]
     if _compute_kmdl_sha256(manifest_json, slab) != expected_digest:
@@ -147,10 +149,26 @@ def load_glint_from_kmdl(
     dtype_map = {"f16": np.float16, "f32": np.float32}
     state_dict: dict[str, torch.Tensor] = {}
     for spec in manifest.get("tensors") or []:
-        np_dt = dtype_map[spec["dtype"]]
+        dt_key = str(spec["dtype"]).lower()
+        if dt_key not in dtype_map:
+            raise ValueError(f"tensor `{spec['name']}` has unsupported dtype `{spec['dtype']}`")
+        np_dt = dtype_map[dt_key]
         off = int(spec["byte_offset"])
         length = int(spec["byte_len"])
+        if off < 0 or length < 0 or off + length > len(slab):
+            raise ValueError(
+                f"tensor `{spec['name']}` slice [{off}:{off + length}] out of slab bounds ({len(slab)})"
+            )
+        if off % KMDL_ALIGNMENT != 0:
+            raise ValueError(f"tensor `{spec['name']}` offset {off} is not 64-byte aligned")
+        expected_elems = int(np.prod(spec["shape"])) if spec["shape"] else 1
+        if length != expected_elems * np.dtype(np_dt).itemsize:
+            raise ValueError(
+                f"tensor `{spec['name']}` byte_len {length} does not match shape {spec['shape']} ({dt_key})"
+            )
         arr = np.frombuffer(slab[off : off + length], dtype=np_dt).reshape(spec["shape"]).copy()
         tensor = torch.from_numpy(arr.astype(np.float32)).to(device=device)
+        if not bool(torch.isfinite(tensor).all().item()):
+            raise ValueError(f"tensor `{spec['name']}` contains non-finite values")
         state_dict[spec["name"]] = tensor
     return cfg, state_dict, manifest

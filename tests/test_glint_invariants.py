@@ -5,18 +5,25 @@ from __future__ import annotations
 import math
 from pathlib import Path
 
+import pytest
 import torch
 
 from glint.baseline import compute_metric_nyquist_base
 from glint.benchmarks import benchmark_linear_hdr_conservation, benchmark_projector_leakage
 from glint.canonical_ref import PairedRefTensor
-from glint.data import make_synthetic_sequence
+from glint.data import collate_frame_batch, make_synthetic_sequence
 from glint.flow import GlintFlowMatcher
 from glint.kmdl import export_glint_to_kmdl, load_glint_from_kmdl
 from glint.model import pack_conditioning_tensors, warp_feature_backward
 from glint.projector import LogRadianceCodec, MetricNyquistOrthogonalProjector
 from glint.spec import GLINT_MODEL_FAMILY, GLINT_MODEL_VERSION, GlintConfig
-from glint.train import TrainConfig, train_glint
+from glint.train import TrainConfig, _safe_optimizer_step, train_glint
+
+
+@pytest.fixture(autouse=True)
+def _reset_rng_state() -> None:
+    """Keep every test independent of global RNG state regardless of execution order."""
+    torch.manual_seed(0)
 
 
 def test_log_radiance_bijection_and_jacobian() -> None:
@@ -324,3 +331,272 @@ def test_gauss_newton_retraction_and_physics_anchor_dual_band() -> None:
     hi_out = proj.project_velocity(checker, gates)
     assert float(dc_out[:, :, 4:-4, 4:-4].abs().mean().item()) < 0.20
     assert float(hi_out[:, :, 4:-4, 4:-4].abs().mean().item()) > 0.95
+
+
+def test_batched_cg_per_sample_masking_and_rich_hdr_batch_training() -> None:
+    """Converged batch items must stay frozen in batched CG, and rich_hdr batched training must stay finite."""
+    size = 24
+    for dual_flag in (True, False):
+        proj = MetricNyquistOrthogonalProjector(
+            radius=2,
+            prior_tau=1.0,
+            cg_iters=16,
+            lock_stiffness=1000.0,
+            linear_hdr_tangent=True,
+            strang_fix_ewa=True,
+            fisher_exposure_norm=True,
+            dual_woodbury_proj=dual_flag,
+        )
+        prec = torch.full((2, 1, size, size), 10.0)
+        aniso = torch.zeros((2, 3, size, size))
+        aniso[:, 0] = 0.20
+        aniso[:, 2] = 1.0
+        gates_b = proj.build_gates(prec, aniso, (size, size), 2, torch.device("cpu"), torch.float32, preserve_threshold=5.0)
+        gates_1 = proj.build_gates(prec[:1], aniso[:1], (size, size), 1, torch.device("cpu"), torch.float32, preserve_threshold=5.0)
+
+        l_hdr = torch.full((2, 3, size, size), 0.1)
+        l_hdr[:, :, :, size // 2 :] = 150.0
+        u0 = LogRadianceCodec.encode(l_hdr)
+        v = torch.randn_like(u0)
+        v[0].zero_()  # Batch item 0 is already converged at iter 0!
+
+        out_b = proj.project_velocity(v, gates_b, u_state=u0)
+        out_1 = proj.project_velocity(v[1:2], gates_1, u_state=u0[1:2])
+        assert float(out_b[0].abs().max().item()) == 0.0
+        assert torch.allclose(out_b[1:2], out_1, atol=1e-4, rtol=1e-4)
+
+    # Batched rich_hdr 3-stage training with val_every dividing total_steps (no duplicate final val)
+    _, rep = train_glint(
+        TrainConfig(
+            preset="nano",
+            stage1_steps=4,
+            stage2_steps=2,
+            stage3_steps=2,
+            batch_size=2,
+            seq_frames=2,
+            height=24,
+            width=24,
+            rich_hdr_data=True,
+            val_every=4,
+            seed=19,
+        )
+    )
+    assert rep["skipped_nonfinite_steps"] == 0
+    assert math.isfinite(rep["last_loss"])
+    val_steps = [v["global_step"] for v in rep["val_history"]]
+    assert val_steps == [4.0, 8.0]
+
+
+def test_stage3_reflow_respects_y_obs_already_filtered_flag(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Stage 3 ReFlow distillation must forward y_obs_already_filtered so synthetic footage is not double-blurred."""
+    cfg = GlintConfig.nano()
+    student = GlintFlowMatcher(cfg)
+    teacher = GlintFlowMatcher(cfg).eval()
+    seq = make_synthetic_sequence(num_frames=1, height=24, width=24, seed=3, projector=student.projector)
+    sample = seq[0]
+    assert sample["y_obs_already_filtered"] is True
+
+    seen_flags: list[bool] = []
+    orig_sample = teacher.sample_ode
+
+    def spy_sample_ode(*args, **kwargs):
+        seen_flags.append(bool(kwargs.get("y_obs_already_filtered", False)))
+        return orig_sample(*args, **kwargs)
+
+    monkeypatch.setattr(teacher, "sample_ode", spy_sample_ode)
+    gates = student.projector.build_gates(
+        sample["precision"], sample["anisotropy"], (24, 24), 1, torch.device("cpu"), torch.float32, preserve_threshold=5.0
+    )
+    l_init, _, _ = compute_metric_nyquist_base(
+        sample["direct_radiance"],
+        indirect_diffuse=sample["indirect_diffuse"],
+        footage_rgb=sample["footage_rgb"],
+        footage_alpha=sample["footage_alpha"],
+        gates=gates,
+        projector=student.projector,
+    )
+    cond = pack_conditioning_tensors(LogRadianceCodec.encode(l_init), indirect_diffuse=sample["indirect_diffuse"], gates=gates)
+    student.compute_reflow_distill_loss(
+        teacher,
+        l_init,
+        cond,
+        gates,
+        sample["mode_id"],
+        teacher_steps=2,
+        y_obs_linear=sample["footage_rgb"],
+        y_obs_already_filtered=True,
+    )
+    assert seen_flags == [True]
+
+
+def test_collate_high_u32_entity_ids_no_collision_and_exact_ref_fusion() -> None:
+    """Large u32 entity_ids (> 2^24) must neither collide in collate_frame_batch nor lose precision in CanonicalRefFusion."""
+    from glint.canonical_ref import CanonicalRefFusion
+
+    seq_a = make_synthetic_sequence(num_frames=1, height=16, width=16, seed=1)
+    seq_b = make_synthetic_sequence(num_frames=1, height=16, width=16, seed=2)
+    s0, s1 = seq_a[0], seq_b[0]
+
+    # Use entity IDs > 2^24 (16,777,216) where float32 rounding would corrupt exact equality!
+    big_id_0 = 20_000_001
+    big_id_1 = 20_000_002
+    s0["entity_id"] = torch.full((1, 1, 16, 16), big_id_0, dtype=torch.long)
+    s0["paired_refs"] = [
+        PairedRefTensor(
+            entity_id=big_id_0,
+            ref_rgb=s0["paired_refs"][0].ref_rgb,
+            ref_canonical_xyz=s0["paired_refs"][0].ref_canonical_xyz,
+            ref_mask=s0["paired_refs"][0].ref_mask,
+        )
+    ]
+    s1["entity_id"] = torch.full((1, 1, 16, 16), big_id_1, dtype=torch.long)
+    s1["paired_refs"] = [
+        PairedRefTensor(
+            entity_id=big_id_1,
+            ref_rgb=s1["paired_refs"][0].ref_rgb * 5.0,
+            ref_canonical_xyz=s1["paired_refs"][0].ref_canonical_xyz,
+            ref_mask=s1["paired_refs"][0].ref_mask,
+        )
+    ]
+
+    batched = collate_frame_batch([s0, s1])
+    e0_set = set(batched["entity_id"][0].unique().tolist())
+    e1_set = set(batched["entity_id"][1].unique().tolist())
+    assert e0_set.isdisjoint(e1_set), f"Cross-batch entity_id collision: {e0_set} vs {e1_set}"
+    assert batched["paired_refs"][0].entity_id in e0_set
+    assert batched["paired_refs"][1].entity_id in e1_set
+
+    # Verify CanonicalRefFusion matches exact > 2^24 entity_id after 4x integer downsampling
+    fusion = CanonicalRefFusion(feat_dim=16, ref_dim=8, max_tokens=32)
+    feat = torch.zeros((2, 16, 4, 4))
+    out = fusion(feat, batched["canonical_xyz"], batched["entity_id"], batched["paired_refs"])
+    assert float(out[0].abs().sum().item()) > 0.0
+    assert float(out[1].abs().sum().item()) > 0.0
+    assert not torch.allclose(out[0], out[1])
+
+
+def test_odd_non_power_of_two_resolution_forward_backward_and_ode() -> None:
+    """Verify arbitrary odd resolutions (e.g. 25x37, matching 1080p's odd 135 1/8x bottleneck) work cleanly."""
+    cfg = GlintConfig.nano()
+    matcher = GlintFlowMatcher(cfg)
+    with torch.no_grad():
+        matcher.net.out_proj.weight.normal_(0.0, 0.01)
+
+    h, w = 25, 37
+    seq = make_synthetic_sequence(num_frames=1, height=h, width=w, seed=9, projector=matcher.projector, rich_hdr=True)
+    sample = seq[0]
+    gates = matcher.projector.build_gates(
+        sample["precision"], sample["anisotropy"], (h, w), 1, torch.device("cpu"), torch.float32, preserve_threshold=5.0
+    )
+    l_init, _, _ = compute_metric_nyquist_base(
+        sample["direct_radiance"],
+        indirect_diffuse=sample["indirect_diffuse"],
+        indirect_specular=sample["indirect_specular"],
+        footage_rgb=sample["footage_rgb"],
+        footage_alpha=sample["footage_alpha"],
+        gates=gates,
+        projector=matcher.projector,
+    )
+    cond = pack_conditioning_tensors(
+        LogRadianceCodec.encode(l_init),
+        indirect_diffuse=sample["indirect_diffuse"],
+        indirect_specular=sample["indirect_specular"],
+        normals_cam=sample["normals_cam"],
+        depth=sample["depth"],
+        pbr=sample["pbr"],
+        disocclusion=sample["disocclusion"],
+        gates=gates,
+    )
+    loss, _ = matcher.compute_training_loss(
+        l_init,
+        sample["target_rgb"],
+        cond,
+        gates,
+        sample["mode_id"],
+        canonical_xyz=sample["canonical_xyz"],
+        entity_id=sample["entity_id"],
+        paired_refs=sample["paired_refs"],
+    )
+    loss.backward()
+    assert matcher.net.mid_fno.w_x.grad is not None and bool(torch.isfinite(matcher.net.mid_fno.w_x.grad).all().item())
+    assert matcher.net.mid_fno.w_y.grad is not None and bool(torch.isfinite(matcher.net.mid_fno.w_y.grad).all().item())
+
+    out_rgb, next_mem = matcher.sample_ode(
+        l_init,
+        cond,
+        gates,
+        sample["mode_id"],
+        canonical_xyz=sample["canonical_xyz"],
+        entity_id=sample["entity_id"],
+        paired_refs=sample["paired_refs"],
+        steps=2,
+        y_obs_linear=sample["footage_rgb"],
+        y_obs_already_filtered=True,
+    )
+    assert out_rgb.shape == (1, 3, h, w)
+    assert next_mem.shape == (1, cfg.mem_dim, h, w)
+    assert bool(torch.isfinite(out_rgb).all().item())
+
+
+def test_safe_optimizer_step_kmdl_corruption_and_kaggle_notebook_contract(tmp_path: Path) -> None:
+    """Verify NaN grad guard, .kmdl corruption rejection, and Kaggle notebook syntax/contracts."""
+    import ast
+    import json
+
+    # 1. _safe_optimizer_step must skip NaN/Inf gradients without touching weights
+    p = torch.nn.Parameter(torch.tensor([1.0, -2.0, 3.0], dtype=torch.float32))
+    opt = torch.optim.AdamW([p], lr=1e-1)
+    sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=10)
+    p_orig = p.detach().clone()
+
+    p.grad = torch.tensor([0.1, float("nan"), 0.2])
+    assert _safe_optimizer_step([p], opt, sched, grad_clip=1.0) is False
+    assert torch.equal(p.detach(), p_orig) and p.grad is None
+
+    p.grad = torch.tensor([float("inf"), 0.0, 0.0])
+    assert _safe_optimizer_step([p], opt, sched, grad_clip=1.0) is False
+    assert torch.equal(p.detach(), p_orig)
+
+    p.grad = torch.tensor([0.5, -0.5, 0.25])
+    assert _safe_optimizer_step([p], opt, sched, grad_clip=1.0) is True
+    assert not torch.equal(p.detach(), p_orig) and bool(torch.isfinite(p).all().item())
+
+    # 2. .kmdl SHA-256 and truncation rejection
+    cfg = GlintConfig.nano()
+    m = GlintFlowMatcher(cfg)
+    good = tmp_path / "nano.kmdl"
+    export_glint_to_kmdl(m.net, cfg, good, dtype="f16")
+    raw = bytearray(good.read_bytes())
+
+    bad_sha = tmp_path / "bad_sha.kmdl"
+    b1 = bytearray(raw)
+    b1[-1] ^= 0xFF
+    bad_sha.write_bytes(bytes(b1))
+    with pytest.raises(ValueError, match="SHA-256"):
+        load_glint_from_kmdl(bad_sha)
+
+    trunc = tmp_path / "trunc.kmdl"
+    trunc.write_bytes(bytes(raw[:52]))
+    with pytest.raises(ValueError, match="truncated"):
+        load_glint_from_kmdl(trunc)
+
+    # 3. Kaggle notebook JSON, AST (including embedded GPU-1 worker script), and Cell 4/5 contracts
+    nb_path = Path(__file__).resolve().parents[1] / "notebooks" / "glint_kaggle_suite.ipynb"
+    if nb_path.exists():
+        nb = json.loads(nb_path.read_text(encoding="utf-8"))
+        code_cells = [c for c in nb["cells"] if c.get("cell_type") == "code"]
+        assert len(code_cells) >= 5
+        for cell in code_cells:
+            src = "".join(cell.get("source", []))
+            tree = ast.parse(src)
+            # Also syntax-check embedded multi-line worker script strings
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Assign):
+                    for tgt in node.targets:
+                        if isinstance(tgt, ast.Name) and tgt.id == "_GPU1_NANO_WORKER":
+                            assert isinstance(node.value, ast.Constant) and isinstance(node.value.value, str)
+                            ast.parse(node.value.value)
+        cell4_src = "".join(code_cells[3].get("source", []))
+        assert "_prepare_step_inputs" in cell4_src, "Cell 4 visual audit must use _prepare_step_inputs for rich_hdr parity"
+        cell5_src = "".join(code_cells[4].get("source", []))
+        assert "'precision': ({'name': 'precision', 'dtype': 'f32'" in cell5_src

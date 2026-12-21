@@ -24,3 +24,7 @@ glint = "glint.serve:cli_main"
 
 [tool.setuptools.packages.find]
 include = ["glint*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = ["-ra"]
