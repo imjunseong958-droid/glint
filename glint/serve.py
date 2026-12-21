@@ -35,9 +35,10 @@ import torch
 from glint import kpb2
 from glint.baseline import compute_metric_nyquist_base
 from glint.canonical_ref import PairedRefTensor
+from glint.data import is_precision_weighted_anisotropy, normalize_anisotropy_by_precision
 from glint.flow import GlintFlowMatcher
 from glint.kmdl import export_glint_to_kmdl, load_glint_from_kmdl
-from glint.model import pack_conditioning_tensors, warp_feature_backward
+from glint.model import pack_conditioning_tensors, warp_feature_backward, warp_unit_noise_backward
 from glint.projector import LogRadianceCodec
 from glint.spec import (
     GLINT_MODES,
@@ -144,7 +145,7 @@ class GlintPosteriorAdapter:
         }
 
     def new_state(self) -> dict[str, Any]:
-        return {"mem": None, "prev_rgb": None, "frames": 0, "bank": {}}
+        return {"mem": None, "prev_rgb": None, "raw_noise": None, "frames": 0, "bank": {}}
 
     def _decode_tensor(
         self,
@@ -221,6 +222,7 @@ class GlintPosteriorAdapter:
         if flushed:
             state["mem"] = None
             state["prev_rgb"] = None
+            state["raw_noise"] = None
             state["frames"] = 0
 
         direct_t = self._decode_tensor(tensors, "direct_radiance", height, width, 3)
@@ -247,7 +249,11 @@ class GlintPosteriorAdapter:
         use_nyquist = bool(policy.get("use_metric_nyquist_gating", True))
         direct_is_beauty = bool(policy.get("direct_radiance_is_beauty", False))
         harmonize_obs = bool(policy.get("harmonize_delta_on_observed", False))
+        if bool(policy.get("anisotropy_is_precision_weighted", False)):
+            anisotropy_t = normalize_anisotropy_by_precision(anisotropy_t, precision_t)
         nfe = int(policy.get("glint_nfe", policy.get("bridge_nfe", self.cfg.nfe_steps)))
+        noise_scale_raw = policy.get("glint_noise_scale")
+        noise_scale = float(noise_scale_raw) if noise_scale_raw is not None else None
         speed_ratio = float((stream_c.get("clock") or {}).get("speed_ratio", 1.0))
 
         gates = self.matcher.projector.build_gates(
@@ -297,10 +303,18 @@ class GlintPosteriorAdapter:
         else:
             prev_mem = None
 
+        prev_raw_noise = state.get("raw_noise")
+        warped_noise = None
+        if prev_raw_noise is not None and tuple(prev_raw_noise[0].shape[-2:]) == (height, width):
+            warped_noise = (
+                warp_unit_noise_backward(prev_raw_noise[0], motion_bwd_t, disocc_t),
+                warp_unit_noise_backward(prev_raw_noise[1], motion_bwd_t, disocc_t),
+            )
+
         paired_refs = self._resolve_paired_refs(stream_c, slab_reader)
         retract_obs = footage_t if (footage_t is not None and not (mode == "harmonize" and harmonize_obs)) else None
         obs_filtered = bool(policy.get("y_obs_already_filtered", False))
-        out_rgb_t, next_mem = self.matcher.sample_ode(
+        out_rgb_t, next_mem, next_raw_noise = self.matcher.sample_ode(
             l_init_t,
             cond_phys,
             gates,
@@ -312,11 +326,15 @@ class GlintPosteriorAdapter:
             steps=nfe,
             y_obs_linear=retract_obs,
             y_obs_already_filtered=obs_filtered,
+            noise_scale=noise_scale,
+            raw_noise_pair=warped_noise,
+            return_raw_noise=True,
         )
 
         if continuity not in ("drag_preview", "edit_delta"):
             state["mem"] = next_mem
             state["prev_rgb"] = out_rgb_t.detach()
+            state["raw_noise"] = next_raw_noise
             state["frames"] += 1
 
         # Zero-copy NumPy f16 packing + bit-exact observed-pixel copy on hard-locked mask.
@@ -584,6 +602,7 @@ class PosteriorService:
             return held_refs.get(sha) or self.read_slab(sha)
 
         state = adapter.new_state()
+        aniso_weighted = is_precision_weighted_anisotropy(manifest)
         rgb_chunks: list[bytes] = []
         conf_chunks: list[bytes] = []
         frame_meta: list[dict[str, Any]] = []
@@ -594,6 +613,11 @@ class PosteriorService:
             cont = sc["clock"].get("continuity")
             if cont not in kpb2.CONTINUITY_CODE:
                 raise Refused(f"frame {t} invalid clock continuity `{cont}`")
+            sc_eff = sc
+            if aniso_weighted:
+                pol = dict(sc.get("policy") or {})
+                pol.setdefault("anisotropy_is_precision_weighted", True)
+                sc_eff = {**sc, "policy": pol}
             tensors: dict[str, tuple[dict[str, Any], bytes]] = {}
             for entry in container.entries:
                 if kpb2.SPEC.get(entry["name"], {}).get("stream") == "reference":
@@ -605,7 +629,7 @@ class PosteriorService:
             started = time.perf_counter()
             outputs, rms, extra = adapter.step(
                 state,
-                sc,
+                sc_eff,
                 cont,
                 (width, height),
                 tensors,

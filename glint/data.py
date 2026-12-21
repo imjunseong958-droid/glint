@@ -357,25 +357,65 @@ def collate_frame_batch(samples: list[dict[str, Any]]) -> dict[str, Any]:
     return out
 
 
-class Kpb2SequenceDataset(Dataset):
-    """PyTorch Dataset reading `.kpb2` training sequences exported by Industrial Kerf."""
+def is_precision_weighted_anisotropy(manifest: dict[str, Any]) -> bool:
+    """Detect Kerf `pack --holdout` files storing additive natural-parameter `G = sum(w J^T J)`."""
+    if manifest.get("cross_time_holdout") is not None:
+        return True
+    extra = manifest.get("extra")
+    return isinstance(extra, dict) and isinstance(extra.get("holdout"), dict)
 
-    def __init__(self, paths: list[str | Path]) -> None:
+
+def normalize_anisotropy_by_precision(
+    anisotropy: torch.Tensor | None,
+    precision: torch.Tensor | None,
+) -> torch.Tensor | None:
+    """Normalize additive Kerf `G = sum(w J^T J)` by `precision = sum(w)` into weighted-mean `J^T J`."""
+    if anisotropy is None or precision is None:
+        return anisotropy
+    prec = torch.clamp(torch.nan_to_num(precision, nan=0.0, posinf=1e6, neginf=0.0), min=0.0)
+    valid = prec > 1e-8
+    inv_p = torch.where(valid, 1.0 / torch.clamp(prec, min=1e-8), torch.zeros_like(prec))
+    return torch.where(valid, anisotropy * inv_p, torch.zeros_like(anisotropy))
+
+
+class Kpb2SequenceDataset(Dataset):
+    """PyTorch Dataset reading `.kpb2` training sequences exported by Industrial Kerf.
+
+    Caches parsed `.kpb2` containers (bounded LRU) and verifies SHA-256 hashes once per file
+    instead of re-reading and re-hashing entire containers on every training step. Automatically
+    normalizes Kerf `pack --holdout` additive `anisotropy = sum(w J^T J)` by `precision` and
+    tracks per-frame `role` (`target` vs `anchor`).
+    """
+
+    def __init__(self, paths: list[str | Path], *, max_cached_files: int = 32) -> None:
+        from collections import OrderedDict
+
         self.paths = [Path(p) for p in paths]
+        self.max_cached_files = max(1, int(max_cached_files))
+        self._cache: OrderedDict[int, dict[str, Any]] = OrderedDict()
+        self._verified: set[int] = set()
 
     def __len__(self) -> int:
         return len(self.paths)
 
-    def __getitem__(self, idx: int) -> list[dict[str, Any]]:
+    def _load_file(self, idx: int) -> dict[str, Any]:
+        cached = self._cache.get(idx)
+        if cached is not None:
+            self._cache.move_to_end(idx)
+            return cached
+
         raw = self.paths[idx].read_bytes()
         container = kpb2.parse(raw, expected_kind="file")
-        container.verify_hashes()
+        if idx not in self._verified:
+            container.verify_hashes()
+            self._verified.add(idx)
+
         manifest = container.manifest
         n_frames = int(manifest["frames"])
         width, height = int(manifest["size"][0]), int(manifest["size"][1])
         stream_cs = manifest["stream_c"]
+        aniso_weighted = is_precision_weighted_anisotropy(manifest)
 
-        # Decode file-embedded paired references by SHA-256.
         ref_slices: dict[str, tuple[str, bytes]] = {}
         for ref_row in container.references():
             for name, data in ref_row.items():
@@ -387,69 +427,113 @@ class Kpb2SequenceDataset(Dataset):
                 continue
             loaded_arrays[ent["name"]] = container.array(ent["name"])
 
-        def frame_tensor(name: str, t: int, dtype: torch.dtype = torch.float32) -> torch.Tensor | None:
+        target_indices = [
+            t
+            for t in range(n_frames)
+            if str((stream_cs[t].get("extra") or {}).get("role", "target")).lower() != "anchor"
+        ]
+        if not target_indices:
+            target_indices = list(range(n_frames))
+
+        entry = {
+            "manifest": manifest,
+            "n_frames": n_frames,
+            "size": (width, height),
+            "stream_cs": stream_cs,
+            "aniso_weighted": aniso_weighted,
+            "ref_slices": ref_slices,
+            "loaded_arrays": loaded_arrays,
+            "target_indices": target_indices,
+        }
+        self._cache[idx] = entry
+        while len(self._cache) > self.max_cached_files:
+            self._cache.popitem(last=False)
+        return entry
+
+    def num_frames(self, idx: int) -> int:
+        return int(self._load_file(idx)["n_frames"])
+
+    def target_frame_indices(self, idx: int) -> list[int]:
+        return list(self._load_file(idx)["target_indices"])
+
+    def get_frame(self, idx: int, t: int) -> dict[str, Any]:
+        info = self._load_file(idx)
+        n_frames = info["n_frames"]
+        t_idx = int(t) % max(1, n_frames)
+        width, height = info["size"]
+        sc = info["stream_cs"][t_idx]
+        loaded_arrays = info["loaded_arrays"]
+        ref_slices = info["ref_slices"]
+
+        def frame_tensor(name: str, dtype: torch.dtype = torch.float32) -> torch.Tensor | None:
             arr = loaded_arrays.get(name)
             if arr is None:
                 return None
-            sl = np.ascontiguousarray(arr[t : t + 1])
+            sl = np.ascontiguousarray(arr[t_idx : t_idx + 1])
             ten = torch.from_numpy(sl.astype(np.float32 if dtype.is_floating_point else np.int64))
             return ten.permute(0, 3, 1, 2).contiguous().to(dtype=dtype)
 
-        frames: list[dict[str, Any]] = []
-        for t in range(n_frames):
-            sc = stream_cs[t]
-            policy = sc.get("policy") or {}
-            mode = str(policy.get("mode", "forward"))
-            paired_refs: list[PairedRefTensor] = []
-            for pref in sc.get("paired_refs") or []:
-                rw, rh = int(pref["size"][0]), int(pref["size"][1])
-                rgb_item = ref_slices.get(pref.get("ref_rgb", ""))
-                xyz_item = ref_slices.get(pref.get("ref_canonical_xyz", ""))
-                if rgb_item is None or xyz_item is None:
-                    continue
-                rgb_arr = kpb2.unpack_array("f16", rgb_item[1], [1, rh, rw, 3]).astype(np.float32)
-                xyz_arr = kpb2.unpack_array("f32", xyz_item[1], [1, rh, rw, 3]).astype(np.float32)
-                mask_t = None
-                if pref.get("ref_mask") in ref_slices:
-                    m_arr = kpb2.unpack_array("u8", ref_slices[pref["ref_mask"]][1], [1, rh, rw, 1])
-                    mask_t = (
-                        torch.from_numpy(m_arr.astype(np.float32) / 255.0)
-                        .permute(0, 3, 1, 2)
-                        .contiguous()
-                    )
-                paired_refs.append(
-                    PairedRefTensor(
-                        entity_id=int(pref.get("entity_id", 0)),
-                        ref_rgb=torch.from_numpy(rgb_arr).permute(0, 3, 1, 2).contiguous(),
-                        ref_canonical_xyz=torch.from_numpy(xyz_arr).permute(0, 3, 1, 2).contiguous(),
-                        ref_mask=mask_t,
-                    )
+        policy = sc.get("policy") or {}
+        mode = str(policy.get("mode", "forward"))
+        role = (sc.get("extra") or {}).get("role")
+        paired_refs: list[PairedRefTensor] = []
+        for pref in sc.get("paired_refs") or []:
+            rw, rh = int(pref["size"][0]), int(pref["size"][1])
+            rgb_item = ref_slices.get(pref.get("ref_rgb", ""))
+            xyz_item = ref_slices.get(pref.get("ref_canonical_xyz", ""))
+            if rgb_item is None or xyz_item is None:
+                continue
+            rgb_arr = kpb2.unpack_array("f16", rgb_item[1], [1, rh, rw, 3]).astype(np.float32)
+            xyz_arr = kpb2.unpack_array("f32", xyz_item[1], [1, rh, rw, 3]).astype(np.float32)
+            mask_t = None
+            if pref.get("ref_mask") in ref_slices:
+                m_arr = kpb2.unpack_array("u8", ref_slices[pref["ref_mask"]][1], [1, rh, rw, 1])
+                mask_t = (
+                    torch.from_numpy(m_arr.astype(np.float32) / 255.0)
+                    .permute(0, 3, 1, 2)
+                    .contiguous()
                 )
-
-            frames.append(
-                {
-                    "direct_radiance": frame_tensor("direct_radiance", t),
-                    "indirect_diffuse": frame_tensor("indirect_diffuse", t),
-                    "indirect_specular": frame_tensor("indirect_specular", t),
-                    "volume_radiance": frame_tensor("volume_radiance", t),
-                    "sss_radiance": frame_tensor("sss_radiance", t),
-                    "target_rgb": frame_tensor("target_rgb", t),
-                    "footage_rgb": frame_tensor("footage_rgb", t),
-                    "footage_alpha": frame_tensor("footage_alpha", t),
-                    "normals_cam": frame_tensor("normals_cam", t),
-                    "depth": frame_tensor("depth", t),
-                    "pbr": frame_tensor("pbr", t),
-                    "precision": frame_tensor("precision", t),
-                    "anisotropy": frame_tensor("anisotropy", t),
-                    "motion_bwd": frame_tensor("motion_bwd", t),
-                    "disocclusion": frame_tensor("disocclusion", t),
-                    "canonical_xyz": frame_tensor("canonical_xyz", t),
-                    "entity_id": frame_tensor("entity_id", t, dtype=torch.long),
-                    "paired_refs": paired_refs,
-                    "mode_id": torch.tensor([MODE_TO_ID.get(mode, 0)], dtype=torch.long),
-                    "continuity": str((sc.get("clock") or {}).get("continuity", "continuous")),
-                    "preserve_threshold": policy.get("preserve_observed_min_precision"),
-                    "size": (width, height),
-                }
+            paired_refs.append(
+                PairedRefTensor(
+                    entity_id=int(pref.get("entity_id", 0)),
+                    ref_rgb=torch.from_numpy(rgb_arr).permute(0, 3, 1, 2).contiguous(),
+                    ref_canonical_xyz=torch.from_numpy(xyz_arr).permute(0, 3, 1, 2).contiguous(),
+                    ref_mask=mask_t,
+                )
             )
-        return frames
+
+        precision_t = frame_tensor("precision")
+        anisotropy_t = frame_tensor("anisotropy")
+        if info["aniso_weighted"]:
+            anisotropy_t = normalize_anisotropy_by_precision(anisotropy_t, precision_t)
+
+        return {
+            "direct_radiance": frame_tensor("direct_radiance"),
+            "indirect_diffuse": frame_tensor("indirect_diffuse"),
+            "indirect_specular": frame_tensor("indirect_specular"),
+            "volume_radiance": frame_tensor("volume_radiance"),
+            "sss_radiance": frame_tensor("sss_radiance"),
+            "target_rgb": frame_tensor("target_rgb"),
+            "footage_rgb": frame_tensor("footage_rgb"),
+            "footage_alpha": frame_tensor("footage_alpha"),
+            "normals_cam": frame_tensor("normals_cam"),
+            "depth": frame_tensor("depth"),
+            "pbr": frame_tensor("pbr"),
+            "precision": precision_t,
+            "anisotropy": anisotropy_t,
+            "motion_bwd": frame_tensor("motion_bwd"),
+            "disocclusion": frame_tensor("disocclusion"),
+            "canonical_xyz": frame_tensor("canonical_xyz"),
+            "entity_id": frame_tensor("entity_id", dtype=torch.long),
+            "paired_refs": paired_refs,
+            "mode_id": torch.tensor([MODE_TO_ID.get(mode, 0)], dtype=torch.long),
+            "continuity": str((sc.get("clock") or {}).get("continuity", "continuous")),
+            "preserve_threshold": policy.get("preserve_observed_min_precision"),
+            "y_obs_already_filtered": bool(policy.get("y_obs_already_filtered", False)),
+            "role": role,
+            "size": (width, height),
+        }
+
+    def __getitem__(self, idx: int) -> list[dict[str, Any]]:
+        n_frames = self.num_frames(idx)
+        return [self.get_frame(idx, t) for t in range(n_frames)]

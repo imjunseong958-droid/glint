@@ -706,3 +706,319 @@ def test_kaggle_t4_vectorized_ewa_self_adjoint_proj_and_batched_stage2():
     assert rep["steps_run"] == 6
     assert rep["skipped_nonfinite_steps"] == 0
     assert rep["val"]["val_max_obs_err"] < 1e-5
+
+
+def test_stochastic_x1_residual_homotopy_multimodal_diversity_and_coupled_reflow(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify stochastic z0 x1-residual flow preserves exact zero-init homotopy across all solvers,
+    breaks deterministic mean collapse into diverse ker(L_G) samples while preserving E_obs == 0,
+    couples identical init_noise in Stage 3 ReFlow, and penalizes micro-texture blur via wavelets.
+    """
+    from glint.flow import _compute_texture_losses
+
+    cfg = GlintConfig.nano()
+    assert cfg.residual_x1_param is True and cfg.init_noise_sigma > 0.0
+    matcher = GlintFlowMatcher(cfg)
+    seq = make_synthetic_sequence(num_frames=1, height=24, width=24, seed=13, projector=matcher.projector)
+    sample = seq[0]
+    gates = matcher.projector.build_gates(
+        sample["precision"], sample["anisotropy"], (24, 24), 1, torch.device("cpu"), torch.float32, preserve_threshold=5.0
+    )
+    l_init, _, _ = compute_metric_nyquist_base(
+        sample["direct_radiance"],
+        indirect_diffuse=sample["indirect_diffuse"],
+        footage_rgb=sample["footage_rgb"],
+        footage_alpha=sample["footage_alpha"],
+        gates=gates,
+        projector=matcher.projector,
+    )
+    cond = pack_conditioning_tensors(
+        LogRadianceCodec.encode(l_init), indirect_diffuse=sample["indirect_diffuse"], gates=gates
+    )
+
+    # 1. Step-0 exact zero-init homotopy across ALL solvers and NFE steps even with stochastic z0!
+    for solver in ("euler", "midpoint", "heun"):
+        for nfe in (1, 2, 4):
+            gen = torch.Generator().manual_seed(77)
+            out_rgb, _ = matcher.sample_ode(
+                l_init,
+                cond,
+                gates,
+                sample["mode_id"],
+                steps=nfe,
+                method=solver,
+                noise_scale=0.25,
+                generator=gen,
+            )
+            assert torch.allclose(out_rgb, l_init, atol=1e-5, rtol=1e-5), (
+                f"Zero-init homotopy violated for solver={solver}, nfe={nfe}"
+            )
+
+    # 2. Multimodal stochastic diversity with non-zero weights while preserving hard_lock and EWA obs!
+    with torch.no_grad():
+        matcher.net.out_proj.weight.normal_(0.0, 0.08)
+    out_a, _ = matcher.sample_ode(
+        l_init,
+        cond,
+        gates,
+        sample["mode_id"],
+        steps=2,
+        method="heun",
+        noise_scale=0.30,
+        y_obs_linear=sample["footage_rgb"],
+        y_obs_already_filtered=True,
+        generator=torch.Generator().manual_seed(101),
+    )
+    out_b, _ = matcher.sample_ode(
+        l_init,
+        cond,
+        gates,
+        sample["mode_id"],
+        steps=2,
+        method="heun",
+        noise_scale=0.30,
+        y_obs_linear=sample["footage_rgb"],
+        y_obs_already_filtered=True,
+        generator=torch.Generator().manual_seed(202),
+    )
+    active3 = ((gates["m_obs"] + gates["w_hi_free"]) > 0.05).expand_as(out_a)
+    lock3 = gates["hard_lock"].expand_as(out_a)
+    assert float((out_a - out_b).abs()[active3].max().item()) > 1e-3, "Expected multimodal stochastic diversity"
+    assert float((out_a - l_init).abs()[lock3].max().item()) < 1e-5
+    assert float((out_b - l_init).abs()[lock3].max().item()) < 1e-5
+
+    # 3. Stage 3 ReFlow must pass the exact same coupled init_noise to both teacher and student.
+    teacher = GlintFlowMatcher(cfg).eval()
+    seen: dict[str, torch.Tensor | None] = {}
+    orig_teacher_ode = teacher.sample_ode
+    orig_student_loss = matcher.compute_training_loss
+
+    def spy_teacher(*args, **kwargs):
+        seen["teacher"] = kwargs.get("init_noise")
+        return orig_teacher_ode(*args, **kwargs)
+
+    def spy_student(*args, **kwargs):
+        seen["student"] = kwargs.get("init_noise")
+        return orig_student_loss(*args, **kwargs)
+
+    monkeypatch.setattr(teacher, "sample_ode", spy_teacher)
+    monkeypatch.setattr(matcher, "compute_training_loss", spy_student)
+    matcher.compute_reflow_distill_loss(
+        teacher,
+        l_init,
+        cond,
+        gates,
+        sample["mode_id"],
+        teacher_steps=2,
+        y_obs_linear=sample["footage_rgb"],
+        y_obs_already_filtered=True,
+    )
+    assert seen["teacher"] is not None and seen["student"] is not None
+    assert torch.equal(seen["teacher"], seen["student"])
+
+    # 4. Multi-scale Haar wavelet loss strictly penalizes high-frequency micro-texture blur.
+    xs = torch.arange(24, dtype=torch.float32)
+    ys = torch.arange(24, dtype=torch.float32)
+    gy, gx = torch.meshgrid(ys, xs, indexing="ij")
+    sharp = (torch.sin(gx * 2.1) * torch.cos(gy * 2.1)).view(1, 1, 24, 24).expand(1, 3, 24, 24).clone()
+    blurred = torch.nn.functional.avg_pool2d(sharp, kernel_size=3, stride=1, padding=1)
+    active_w = torch.ones((1, 1, 24, 24))
+    t_w = torch.ones((1, 1, 1, 1))
+    _, wav_sharp = _compute_texture_losses(sharp, sharp, active_w, t_w)
+    _, wav_blur = _compute_texture_losses(blurred, sharp, active_w, t_w)
+    assert float(wav_sharp.item()) < 1e-6
+    assert float(wav_blur.item()) > 0.1
+
+
+def test_lagrangian_noise_transport_unit_variance_and_temporal_locking() -> None:
+    """Verify warp_unit_noise_backward locks noise rigidly on moving pixels, refreshes borders,
+    and preserves exact unit variance across partial disocclusion."""
+    from glint.model import warp_unit_noise_backward
+
+    gen = torch.Generator().manual_seed(55)
+    h, w = 64, 64
+    eta0 = torch.randn((1, 3, h, w), generator=gen)
+    # Backward flow (-3, 0): pixel x in frame t comes from x - 3 in frame t - 1.
+    motion_bwd = torch.zeros((1, 2, h, w))
+    motion_bwd[:, 0] = -3.0
+    disocc = torch.zeros((1, 1, h, w))
+    disocc[:, :, :, 20:44] = 0.5  # partial disocclusion
+    disocc[:, :, :, 44:] = 1.0    # full disocclusion
+
+    eta1 = warp_unit_noise_backward(eta0, motion_bwd, disocc, generator=gen)
+    # 1. Exact bit-identical transport on valid non-disoccluded interior pixels.
+    assert torch.equal(eta1[:, :, :, 3:20], eta0[:, :, :, 0:17])
+    # 2. Out-of-bounds newly entered border columns (x < 3) receive fresh independent noise, not border repeat.
+    assert not torch.allclose(eta1[:, :, :, 0], eta0[:, :, :, 0])
+    # 3. Partial disocclusion preserves unit marginal variance E[eta^2] ~= 1.
+    partial_var = float(eta1[:, :, :, 20:44].var().item())
+    full_var = float(eta1[:, :, :, 44:].var().item())
+    assert 0.85 <= partial_var <= 1.15, f"Partial disocclusion variance drifted: {partial_var}"
+    assert 0.85 <= full_var <= 1.15, f"Full disocclusion variance drifted: {full_var}"
+
+
+def test_kpb2_holdout_anisotropy_normalization_caching_and_zero_val_leakage(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify Kpb2SequenceDataset normalizes Kerf holdout additive G = sum(w J^T J), skips anchor
+    frames in Stage 1, caches SHA-256 verification, and train_glint keeps train/val strictly disjoint."""
+    import numpy as np
+
+    from glint import kpb2
+    from glint.data import Kpb2SequenceDataset
+    from glint.train import _split_kpb2_train_val
+
+    h, w, n_frames = 18, 24, 3
+    w1, w2 = w // 3, (2 * w) // 3
+
+    def write_holdout_kpb2(path: Path, seed_offset: float) -> None:
+        direct = np.full((n_frames, h, w, 3), 0.3 + seed_offset, dtype=np.float16)
+        target = np.full((n_frames, h, w, 3), 0.6 + seed_offset, dtype=np.float16)
+        footage = np.zeros((n_frames, h, w, 3), dtype=np.float16)
+        alpha = np.zeros((n_frames, h, w, 1), dtype=np.float16)
+        prec = np.zeros((n_frames, h, w, 1), dtype=np.float32)
+        aniso = np.zeros((n_frames, h, w, 3), dtype=np.float16)
+
+        # Frame 0: anchor frame (every pixel observed with precision=10, G = (10, 0, 10)).
+        footage[0] = target[0]
+        alpha[0] = 1.0
+        prec[0] = 10.0
+        aniso[0, :, :, 0] = 10.0
+        aniso[0, :, :, 2] = 10.0
+
+        # Frames 1, 2: target frames with 3 regimes in Kerf additive natural-parameter convention:
+        #   [0:w1]   unobserved: prec=0, aniso=(0, 0, 0)
+        #   [w1:w2]  stretched:  prec=10, G = 10 * diag(0.25, 1.0) = (2.5, 0, 10)
+        #   [w2:w]   well-samp:  prec=10, G = 10 * diag(1.0, 1.0)  = (10, 0, 10)
+        for t in (1, 2):
+            footage[t, :, w1:, :] = target[t, :, w1:, :]
+            alpha[t, :, w1:, :] = 1.0
+            prec[t, :, w1:, :] = 10.0
+            aniso[t, :, w1:w2, 0] = 2.5
+            aniso[t, :, w1:w2, 2] = 10.0
+            aniso[t, :, w2:, 0] = 10.0
+            aniso[t, :, w2:, 2] = 10.0
+
+        stream_cs = []
+        for t in range(n_frames):
+            stream_cs.append({
+                "camera": {"fov_y": 45.0},
+                "clock": {"continuity": "cut" if t == 0 else "continuous", "speed_ratio": 1.0},
+                "policy": {"mode": "forward", "preserve_observed_min_precision": 5.0},
+                "extra": {"role": "anchor" if t == 0 else "target"},
+            })
+        manifest = {
+            "frames": n_frames,
+            "size": [w, h],
+            "stream_c": stream_cs,
+            "cross_time_holdout": {"observation_version": 1, "targets": [{"frame": 1}, {"frame": 2}]},
+            "extra": {"holdout": {"anisotropy": "G = sum(w J^T J)"}},
+        }
+        blob = kpb2.encode(
+            "file",
+            manifest,
+            [
+                {"name": "direct_radiance", "dtype": "f16", "shape": [n_frames, h, w, 3], "data": direct},
+                {"name": "target_rgb", "dtype": "f16", "shape": [n_frames, h, w, 3], "data": target},
+                {"name": "footage_rgb", "dtype": "f16", "shape": [n_frames, h, w, 3], "data": footage},
+                {"name": "footage_alpha", "dtype": "f16", "shape": [n_frames, h, w, 1], "data": alpha},
+                {"name": "precision", "dtype": "f32", "shape": [n_frames, h, w, 1], "data": prec},
+                {"name": "anisotropy", "dtype": "f16", "shape": [n_frames, h, w, 3], "data": aniso},
+            ],
+        )
+        path.write_bytes(blob)
+
+    paths = [tmp_path / f"seq_{i}.kpb2" for i in range(3)]
+    for i, p in enumerate(paths):
+        write_holdout_kpb2(p, 0.05 * i)
+
+    # 1. Verify LRU cache + single SHA-256 verification per file + anchor-frame skipping.
+    verify_calls = 0
+    orig_verify = kpb2.Container.verify_hashes
+
+    def spy_verify(self):
+        nonlocal verify_calls
+        verify_calls += 1
+        return orig_verify(self)
+
+    monkeypatch.setattr(kpb2.Container, "verify_hashes", spy_verify)
+    ds = Kpb2SequenceDataset(paths)
+    assert ds.target_frame_indices(0) == [1, 2]
+    f1 = ds.get_frame(0, 1)
+    f2 = ds.get_frame(0, 2)
+    _ = ds.get_frame(0, 1)
+    assert verify_calls == 1, f"Expected 1 cached SHA-256 verification, got {verify_calls}"
+    assert f1["role"] == "target" and f2["role"] == "target"
+
+    # 2. Verify normalized anisotropy + unobserved prec==0 gating!
+    proj = MetricNyquistOrthogonalProjector()
+    gates = proj.build_gates(
+        f1["precision"], f1["anisotropy"], (h, w), 1, torch.device("cpu"), torch.float32, preserve_threshold=5.0
+    )
+    assert not bool(gates["sub_nyquist"][:, :, :, :w1].any()), "Unobserved prec==0 must NOT be sub-Nyquist"
+    assert bool(gates["sub_nyquist"][:, :, :, w1:w2].all()), "Stretched G=(2.5,0,10)/10 must be sub-Nyquist"
+    assert not bool(gates["sub_nyquist"][:, :, :, w2:].any()), "Well-sampled G=(10,0,10)/10 must NOT be sub-Nyquist"
+    assert bool(gates["hard_lock"][:, :, :, w2:].all()), "Well-sampled observed pixels must be hard-locked"
+
+    # 3. Verify zero train/val leakage on multi-file AND single-file splits!
+    train_ds, val_seqs, frame_slice, _ = _split_kpb2_train_val(paths, None)
+    assert frame_slice is None
+    assert len(train_ds) == 2 and len(val_seqs) == 1
+    assert set(train_ds.paths).isdisjoint({paths[-1]})
+
+    train_ds_1, val_seqs_1, frame_slice_1, _ = _split_kpb2_train_val([paths[0]], None)
+    assert frame_slice_1 == [0, 1] and len(val_seqs_1) == 1 and len(val_seqs_1[0]) == 1
+
+    # 4. End-to-end training on Kerf holdout .kpb2 files runs cleanly with zero obs error.
+    _, rep = train_glint(
+        TrainConfig(
+            preset="nano",
+            stage1_steps=3,
+            stage2_steps=2,
+            stage3_steps=2,
+            batch_size=2,
+            use_amp=False,
+            device="cpu",
+        ),
+        kpb2_paths=paths,
+    )
+    assert rep["steps_run"] == 7
+    assert rep["skipped_nonfinite_steps"] == 0
+    assert rep["val"]["val_max_obs_err"] < 1e-5
+
+
+def test_fno_full_mode_gradient_coverage_and_resolution_warning() -> None:
+    """Verify all SpectralFnoBlock2d modes train at sufficient resolution (128x128 for Nano / 256x256 for Base)
+    and train_glint warns clearly when resolution under-samples configured FNO modes."""
+    # Nano has fno_modes=8 -> at 128x128, bottleneck is 16x16 (rfft=9 >= 8), so ALL 8 modes get grad!
+    cfg_nano = GlintConfig.nano()
+    matcher = GlintFlowMatcher(cfg_nano)
+    with torch.no_grad():
+        matcher.net.out_proj.weight.normal_(0.0, 0.02)
+
+    x = torch.randn((1, 3, 128, 128))
+    cond = torch.randn((1, 29, 128, 128))
+    t = torch.tensor([0.5])
+    mid = torch.tensor([0], dtype=torch.long)
+    out, _ = matcher.net(x, t, cond, mid)
+    out.pow(2).mean().backward()
+
+    gx_per_mode = matcher.net.mid_fno.w_x.grad.abs().sum(dim=(0, 1, 2, 4))
+    gy_per_mode = matcher.net.mid_fno.w_y.grad.abs().sum(dim=(0, 1, 2, 4))
+    assert gx_per_mode.shape[0] == cfg_nano.fno_modes
+    assert bool((gx_per_mode > 0.0).all().item()), f"Dead w_x FNO modes at 128x128: {gx_per_mode}"
+    assert bool((gy_per_mode > 0.0).all().item()), f"Dead w_y FNO modes at 128x128: {gy_per_mode}"
+
+    # Base has fno_modes=16 -> 256x256 gives 32x32 bottleneck (rfft=17 >= 16) -> 100% mode coverage.
+    cfg_base = GlintConfig.base()
+    assert (256 // 8) // 2 + 1 >= cfg_base.fno_modes
+
+    # At 24x24, train_glint must report active FNO modes and emit a clear warning.
+    _, rep = train_glint(
+        TrainConfig(preset="nano", stage1_steps=1, stage2_steps=0, stage3_steps=0, height=24, width=24)
+    )
+    assert rep["fno_total_modes"] == cfg_nano.fno_modes
+    assert rep["fno_active_modes"][0] < cfg_nano.fno_modes
+    assert any("SpectralFnoBlock2d" in w for w in rep["warnings"])
+

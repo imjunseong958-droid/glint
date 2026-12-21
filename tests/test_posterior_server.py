@@ -257,3 +257,73 @@ def test_posterior_v2_security_failfast_and_f32_footage_hardening(tmp_path: Path
     finally:
         httpd.shutdown()
         httpd.server_close()
+
+
+def test_posterior_v2_batch_holdout_anisotropy_normalization_and_noise_flush(tmp_path: Path) -> None:
+    """Verify PosteriorService.run_batch auto-normalizes Kerf holdout `G = sum(w J^T J)` by precision
+    and GlintPosteriorAdapter tracks and flushes Lagrangian `raw_noise` cleanly on `cut`."""
+    from glint.serve import PosteriorService
+
+    adapter = GlintPosteriorAdapter(cfg=GlintConfig.nano(), device="cpu")
+    service = PosteriorService(tmp_path / "srv_holdout", adapter)
+    w, h = 18, 12
+    w1, w2 = w // 3, (2 * w) // 3
+
+    direct = np.full((2, h, w, 3), 0.3, dtype=np.float16)
+    footage = np.zeros((2, h, w, 3), dtype=np.float16)
+    footage[:, :, w1:, :] = 0.8
+    prec = np.zeros((2, h, w, 1), dtype=np.float32)
+    prec[:, :, w1:, :] = 10.0
+    aniso = np.zeros((2, h, w, 3), dtype=np.float16)
+    # Kerf additive natural-parameter convention:
+    #   [0:w1]  unobserved: (0, 0, 0)
+    #   [w1:w2] stretched:  10 * diag(0.25, 1.0) = (2.5, 0, 10)
+    #   [w2:w]  well-samp:  10 * diag(1.0, 1.0)  = (10, 0, 10)
+    aniso[:, :, w1:w2, 0] = 2.5
+    aniso[:, :, w1:w2, 2] = 10.0
+    aniso[:, :, w2:, 0] = 10.0
+    aniso[:, :, w2:, 2] = 10.0
+
+    batch_blob = kpb2.encode(
+        "file",
+        {
+            "frames": 2,
+            "size": [w, h],
+            "stream_c": [_stream_c("cut"), _stream_c("continuous")],
+            "cross_time_holdout": {"observation_version": 1, "targets": [{"frame": 0}, {"frame": 1}]},
+        },
+        [
+            {"name": "direct_radiance", "dtype": "f16", "shape": [2, h, w, 3], "data": direct},
+            {"name": "footage_rgb", "dtype": "f16", "shape": [2, h, w, 3], "data": footage},
+            {"name": "precision", "dtype": "f32", "shape": [2, h, w, 1], "data": prec},
+            {"name": "anisotropy", "dtype": "f16", "shape": [2, h, w, 3], "data": aniso},
+        ],
+    )
+    out_bytes = service.run_batch(batch_blob)
+    out_c = kpb2.parse(out_bytes, expected_kind="file")
+    frame_meta = out_c.manifest["extra"]["frames"]
+    # Only the middle third [w1:w2] is observed AND sub-Nyquist; right third [w2:w] is hard-locked!
+    expected_sub_px = h * (w2 - w1)
+    expected_lock_px = h * (w - w2)
+    for fm in frame_meta:
+        assert fm["observed_consistency_rms"] == 0.0
+        assert fm["extra"]["glint"]["preserved_pixels"] == expected_lock_px
+        assert fm["extra"]["glint"]["base"]["nyquist_gated_pixels"] == expected_sub_px
+
+    # Verify adapter tracks raw_noise on continuous frames and resets cleanly on cut.
+    state = adapter.new_state()
+    frame_tensors = {
+        "direct_radiance": ({"name": "direct_radiance", "dtype": "f16", "shape": [1, h, w, 3]}, kpb2.pack_array("f16", direct[:1])),
+    }
+    adapter.step(state, _stream_c("cut"), "cut", (w, h), frame_tensors)
+    assert state["raw_noise"] is not None
+    first_noise = state["raw_noise"][0].clone()
+    adapter.step(state, _stream_c("continuous"), "continuous", (w, h), frame_tensors)
+    assert state["raw_noise"] is not None
+    # With zero motion and zero disocclusion, Lagrangian raw_noise stays locked across continuous frames.
+    assert state["raw_noise"][0].shape == first_noise.shape
+    assert np.allclose(state["raw_noise"][0].cpu().numpy(), first_noise.cpu().numpy())
+    # On cut, raw_noise is flushed and re-sampled fresh!
+    adapter.step(state, _stream_c("cut"), "cut", (w, h), frame_tensors)
+    assert not np.allclose(state["raw_noise"][0].cpu().numpy(), first_noise.cpu().numpy())
+
