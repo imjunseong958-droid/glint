@@ -11,6 +11,8 @@ PyTorch on CPU or environments without Triton, preserving exact mathematical par
 
 from __future__ import annotations
 
+import warnings
+
 import torch
 
 try:
@@ -23,14 +25,30 @@ except Exception:  # pragma: no cover - CPU / non-Triton environments
     tl = None  # type: ignore[assignment]
     _TRITON_AVAILABLE = False
 
+_TRITON_RUNTIME_FAILED = False
+_TRITON_WARNED = False
+
 
 def triton_available() -> bool:
     """Return True if OpenAI Triton CUDA kernels can run in this environment."""
-    return bool(_TRITON_AVAILABLE and torch.cuda.is_available())
+    return bool(_TRITON_AVAILABLE and not _TRITON_RUNTIME_FAILED and torch.cuda.is_available())
 
 
 def _can_use_triton(t: torch.Tensor) -> bool:
-    return bool(_TRITON_AVAILABLE and t.is_cuda)
+    return bool(_TRITON_AVAILABLE and not _TRITON_RUNTIME_FAILED and t.is_cuda)
+
+
+def _disable_triton_after_error(op_name: str, err: Exception) -> None:
+    global _TRITON_RUNTIME_FAILED, _TRITON_WARNED
+    _TRITON_RUNTIME_FAILED = True
+    if not _TRITON_WARNED:
+        _TRITON_WARNED = True
+        warnings.warn(
+            f"GLINT Triton kernel `{op_name}` failed ({type(err).__name__}: {err}); "
+            "falling back to exact PyTorch implementation.",
+            RuntimeWarning,
+            stacklevel=3,
+        )
 
 
 if _TRITON_AVAILABLE:
@@ -100,6 +118,7 @@ if _TRITON_AVAILABLE:
         K_SQ: tl.constexpr,
         BLOCK_H: tl.constexpr,
         BLOCK_W: tl.constexpr,
+        P: tl.constexpr,
         C_BLOCK: tl.constexpr,
     ):
         """Exact gather-only adjoint of replicate-padded EWA (zero atomics, zero F.fold)."""
@@ -113,7 +132,6 @@ if _TRITON_AVAILABLE:
 
         row_start = pid_y * BLOCK_H
         col_start = pid_x * BLOCK_W
-        P: tl.constexpr = BLOCK_H * BLOCK_W
         p_offs = tl.arange(0, P)
         local_r = p_offs // BLOCK_W
         local_c = p_offs - local_r * BLOCK_W
@@ -168,7 +186,7 @@ if _TRITON_AVAILABLE:
                 ro_lo = tl.where(
                     r_flat == 0,
                     0,
-                    tl.where(r_flat == H - 1, tl.maximum(0, H - 1 - dy), r_flat - dy),
+                    tl.where(r_flat == H - 1, tl.maximum(H - 1 - dy, 0), r_flat - dy),
                 )
                 ro_hi = tl.where(
                     r_flat == H - 1,
@@ -183,7 +201,7 @@ if _TRITON_AVAILABLE:
                     co_lo = tl.where(
                         c_flat == 0,
                         0,
-                        tl.where(c_flat == W - 1, tl.maximum(0, W - 1 - dx), c_flat - dx),
+                        tl.where(c_flat == W - 1, tl.maximum(W - 1 - dx, 0), c_flat - dx),
                     )
                     co_hi = tl.where(
                         c_flat == W - 1,
@@ -194,12 +212,12 @@ if _TRITON_AVAILABLE:
                     co_hi = tl.minimum(co_hi, W - 1)
 
                     # At most R + 1 output indices map to any boundary pixel along each axis.
-                    for ry in tl.static_range(R + 1):
+                    for ry in range(R + 1):
                         ro = ro_lo + ry
                         ro_valid = ro <= ro_hi
                         ro_cl = tl.minimum(tl.maximum(ro, 0), H - 1)
                         ro_w = ro_cl.to(tl.int64) * W
-                        for rx in tl.static_range(R + 1):
+                        for rx in range(R + 1):
                             co = co_lo + rx
                             ok = p_mask & ro_valid & (co <= co_hi)
                             co_cl = tl.minimum(tl.maximum(co, 0), W - 1)
@@ -255,23 +273,27 @@ def triton_apply_ewa(x: torch.Tensor, weights: torch.Tensor, radius: int) -> tor
     block_hw = 128 if hw >= 128 else 64
     c_block = 8 if c > 4 else 4
     grid = (triton.cdiv(hw, block_hw), b, triton.cdiv(c, c_block))
-    _ewa_forward_kernel[grid](
-        x_c,
-        w_c,
-        out,
-        b,
-        c,
-        h,
-        w,
-        hw,
-        R=int(radius),
-        K_SIDE=k_side,
-        K_SQ=k_sq,
-        BLOCK_HW=block_hw,
-        C_BLOCK=c_block,
-        num_warps=4,
-    )
-    return out
+    try:
+        _ewa_forward_kernel[grid](
+            x_c,
+            w_c,
+            out,
+            b,
+            c,
+            h,
+            w,
+            hw,
+            R=int(radius),
+            K_SIDE=k_side,
+            K_SQ=k_sq,
+            BLOCK_HW=block_hw,
+            C_BLOCK=c_block,
+            num_warps=4,
+        )
+        return out
+    except Exception as err:
+        _disable_triton_after_error("triton_apply_ewa", err)
+        return None
 
 
 def triton_apply_ewa_adjoint(y: torch.Tensor, weights: torch.Tensor, radius: int) -> torch.Tensor | None:
@@ -292,24 +314,29 @@ def triton_apply_ewa_adjoint(y: torch.Tensor, weights: torch.Tensor, radius: int
     c_block = 8 if c > 4 else 4
     n_cb = triton.cdiv(c, c_block)
     grid = (triton.cdiv(w, block_w), triton.cdiv(h, block_h), b * n_cb)
-    _ewa_adjoint_kernel[grid](
-        y_c,
-        w_c,
-        out,
-        b,
-        c,
-        h,
-        w,
-        hw,
-        R=int(radius),
-        K_SIDE=k_side,
-        K_SQ=k_sq,
-        BLOCK_H=block_h,
-        BLOCK_W=block_w,
-        C_BLOCK=c_block,
-        num_warps=4,
-    )
-    return out
+    try:
+        _ewa_adjoint_kernel[grid](
+            y_c,
+            w_c,
+            out,
+            b,
+            c,
+            h,
+            w,
+            hw,
+            R=int(radius),
+            K_SIDE=k_side,
+            K_SQ=k_sq,
+            BLOCK_H=block_h,
+            BLOCK_W=block_w,
+            P=block_h * block_w,
+            C_BLOCK=c_block,
+            num_warps=4,
+        )
+        return out
+    except Exception as err:
+        _disable_triton_after_error("triton_apply_ewa_adjoint", err)
+        return None
 
 
 def batched_dot_fp64(a: torch.Tensor, b: torch.Tensor, *, groups: int = 1) -> torch.Tensor:
@@ -327,24 +354,27 @@ def batched_dot_fp64(a: torch.Tensor, b: torch.Tensor, *, groups: int = 1) -> to
     n_elems = cg * h * w
 
     if _can_use_triton(a) and b.is_cuda and a.dtype != torch.float64 and b.dtype != torch.float64:
-        a_2d = a.contiguous().reshape(bs * g, n_elems)
-        b_2d = b.contiguous().reshape(bs * g, n_elems)
-        block = 1024
-        num_tiles = triton.cdiv(n_elems, block)
-        partials = torch.empty((bs * g, num_tiles), device=a.device, dtype=torch.float64)
-        _fused_dot_partials_kernel[(num_tiles, bs * g)](
-            a_2d,
-            b_2d,
-            partials,
-            n_elems,
-            num_tiles,
-            BLOCK=block,
-            num_warps=4,
-        )
-        res = partials.sum(dim=1)
-        if g > 1:
-            return res.view(bs, g, 1, 1, 1)
-        return res.view(bs, 1, 1, 1)
+        try:
+            a_2d = a.contiguous().reshape(bs * g, n_elems)
+            b_2d = b.contiguous().reshape(bs * g, n_elems)
+            block = 1024
+            num_tiles = triton.cdiv(n_elems, block)
+            partials = torch.empty((bs * g, num_tiles), device=a.device, dtype=torch.float64)
+            _fused_dot_partials_kernel[(num_tiles, bs * g)](
+                a_2d,
+                b_2d,
+                partials,
+                n_elems,
+                num_tiles,
+                BLOCK=block,
+                num_warps=4,
+            )
+            res = partials.sum(dim=1)
+            if g > 1:
+                return res.view(bs, g, 1, 1, 1)
+            return res.view(bs, 1, 1, 1)
+        except Exception as err:
+            _disable_triton_after_error("batched_dot_fp64", err)
 
     if g > 1:
         a_g = a.reshape(bs, g, cg, h, w)

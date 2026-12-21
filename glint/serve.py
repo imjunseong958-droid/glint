@@ -1003,5 +1003,17 @@ def cli_main(argv: list[str] | None = None) -> int:
     return 1
 
 
+def _main_entry() -> int:
+    return cli_main()
+
+
+try:
+    from torch.distributed.elastic.multiprocessing.errors import record as _elastic_record
+except Exception:  # pragma: no cover - optional elastic helper
+    _main_entry_recorded = _main_entry
+else:
+    _main_entry_recorded = _elastic_record(_main_entry)
+
+
 if __name__ == "__main__":
-    raise SystemExit(cli_main())
+    raise SystemExit(_main_entry_recorded())

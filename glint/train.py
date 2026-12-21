@@ -41,7 +41,12 @@ from glint.data import (
 )
 from glint.flow import GlintFlowMatcher, _unwrap_module
 from glint.kmdl import export_glint_to_kmdl, load_glint_from_kmdl
-from glint.model import pack_conditioning_tensors, warp_feature_backward, warp_unit_noise_backward
+from glint.model import (
+    apply_channels_last_4d,
+    pack_conditioning_tensors,
+    warp_feature_backward,
+    warp_unit_noise_backward,
+)
 from glint.projector import LogRadianceCodec, MetricNyquistOrthogonalProjector
 from glint.spec import GLINT_MODEL_VERSION, GlintConfig
 from glint.triton_ops import triton_available
@@ -227,8 +232,9 @@ class _AsyncStagePrefetcher:
         self._prefetch = max(0, int(prefetch_batches))
         self._use_cuda_stream = device.type == "cuda" and self._prefetch > 0
         self._copy_stream = torch.cuda.Stream(device=device) if self._use_cuda_stream else None
+        worker_init = (lambda: torch.cuda.set_device(device)) if device.type == "cuda" else None
         self._executor: ThreadPoolExecutor | None = (
-            ThreadPoolExecutor(max_workers=max(1, int(max_workers)))
+            ThreadPoolExecutor(max_workers=max(1, int(max_workers)), initializer=worker_init)
             if (self._prefetch > 0 and len(jobs) > 0)
             else None
         )
@@ -1014,15 +1020,21 @@ def train_glint(
     if ddp_active:
         rank = int(os.environ.get("RANK", "0"))
         local_rank = int(os.environ.get("LOCAL_RANK", str(rank)))
-        if not torch.distributed.is_initialized():
-            backend = "nccl" if torch.cuda.is_available() else "gloo"
-            torch.distributed.init_process_group(backend=backend)
-            owns_pg = True
         if torch.cuda.is_available():
             torch.cuda.set_device(local_rank)
             device = torch.device(f"cuda:{local_rank}")
         else:
             device = torch.device("cpu")
+        if not torch.distributed.is_initialized():
+            backend = "nccl" if device.type == "cuda" else "gloo"
+            if device.type == "cuda":
+                try:
+                    torch.distributed.init_process_group(backend=backend, device_id=device)
+                except TypeError:
+                    torch.distributed.init_process_group(backend=backend)
+            else:
+                torch.distributed.init_process_group(backend=backend)
+            owns_pg = True
     else:
         device = torch.device(tcfg.device)
 
@@ -1045,15 +1057,16 @@ def train_glint(
 
         use_channels_last = bool(tcfg.channels_last) and nb_cuda
         if use_channels_last:
-            matcher.net = matcher.net.to(memory_format=torch.channels_last)
+            apply_channels_last_4d(matcher.net)
 
         # Keep EMA on unwrapped, uncompiled weights (channels_last on CUDA for fast eval).
         ema_matcher = copy.deepcopy(matcher).to(device)
         if use_channels_last:
-            ema_matcher.net = ema_matcher.net.to(memory_format=torch.channels_last)
+            apply_channels_last_4d(ema_matcher.net)
 
         warnings_list: list[str] = []
         raw_net = matcher.net
+        amp_active = bool(tcfg.use_amp) and nb_cuda
         compiled_active = False
         if bool(tcfg.use_compile) and nb_cuda and hasattr(torch, "compile"):
             try:
@@ -1075,7 +1088,9 @@ def train_glint(
                 ddp_kwargs["device_ids"] = [local_rank]
                 ddp_kwargs["output_device"] = local_rank
             ddp_net = DDP(matcher.net, **ddp_kwargs)
-            if nb_cuda:
+            # Skip FP16 comm compression while FP16 GradScaler is active: scaled gradients
+            # (initial scale 65536 > FP16 max 65504) can overflow to inf during all-reduce.
+            if nb_cuda and not amp_active:
                 try:
                     from torch.distributed.algorithms.ddp_comm_hooks import default_hooks as comm_hooks
 
@@ -1108,7 +1123,6 @@ def train_glint(
                     raw_net.parameters(), lr=tcfg.lr, weight_decay=tcfg.weight_decay
                 )
 
-        amp_active = bool(tcfg.use_amp) and nb_cuda
         scaler = torch.amp.GradScaler("cuda", enabled=amp_active) if amp_active else None
 
         total_steps = max(1, tcfg.stage1_steps + tcfg.stage2_steps + tcfg.stage3_steps)

@@ -1893,3 +1893,86 @@ def test_phase_abc_sync_free_canonical_ref_batched_gpu_synth_and_perf_trainer(tm
     assert rc == 0 and cli_kmdl.is_file() and cli_pt.is_file() and cli_rep.is_file()
     parsed_rep = json.loads(cli_rep.read_text(encoding="utf-8"))
     assert parsed_rep["perf"]["effective_batch_size"] == 4 and parsed_rep["val"]["val_max_obs_err"] == 0.0
+
+
+def test_channels_last_4d_fno_autocast_and_triton_fallback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Regression guard for Kaggle 2xT4 DDP/AMP crashes:
+    1. `apply_channels_last_4d` converts all 4D Conv2d weights without crashing on 5D FNO `w_x`/`w_y`.
+    2. `SpectralFnoBlock2d` stays FP32/complex64 inside `torch.amp.autocast` and exports cleanly to `.kmdl`.
+    3. `triton_ops` runtime fallback degrades cleanly to exact PyTorch ops.
+    """
+    import torch.nn as nn
+
+    from glint import triton_ops
+    from glint.model import SpectralFnoBlock2d, apply_channels_last_4d
+
+    cfg = GlintConfig.nano()
+    matcher = GlintFlowMatcher(cfg)
+    with torch.no_grad():
+        matcher.net.out_proj.weight.normal_(0.0, 0.02)
+
+    # Confirm raw `.to(memory_format=torch.channels_last)` fails on 5D FNO parameters.
+    with pytest.raises(RuntimeError, match="rank 4"):
+        matcher.net.to(memory_format=torch.channels_last)
+
+    # `apply_channels_last_4d` converts every Conv2d weight to NHWC while keeping 5D FNO weights intact.
+    apply_channels_last_4d(matcher.net)
+    assert matcher.net.stem.weight.is_contiguous(memory_format=torch.channels_last)
+    for sub in matcher.net.modules():
+        if isinstance(sub, nn.Conv2d):
+            assert sub.weight.is_contiguous(memory_format=torch.channels_last)
+    assert matcher.net.mid_fno is not None
+    assert matcher.net.mid_fno.w_x.dim() == 5 and matcher.net.mid_fno.w_x.is_contiguous()
+    assert matcher.net.mid_fno.w_y.dim() == 5 and matcher.net.mid_fno.w_y.is_contiguous()
+
+    # Forward + backward with channels_last inputs + autocast produce finite outputs & gradients.
+    x_t = torch.randn((2, 3, 64, 64)).to(memory_format=torch.channels_last)
+    cond = torch.randn((2, 29, 64, 64)).to(memory_format=torch.channels_last)
+    t = torch.tensor([0.25, 0.75])
+    mode_id = torch.tensor([0, 1], dtype=torch.long)
+    with torch.amp.autocast(device_type="cpu", dtype=torch.bfloat16):
+        raw_v, next_mem = matcher.net(x_t, t, cond, mode_id)
+    assert torch.isfinite(raw_v).all() and torch.isfinite(next_mem).all()
+    (raw_v.float().pow(2).mean() + 0.0 * next_mem.float().sum()).backward()
+    assert matcher.net.stem.weight.grad is not None and torch.isfinite(matcher.net.stem.weight.grad).all()
+    assert matcher.net.mid_fno.w_x.grad is not None and float(matcher.net.mid_fno.w_x.grad.abs().sum().item()) > 0.0
+    assert matcher.net.mid_fno.w_y.grad is not None and float(matcher.net.mid_fno.w_y.grad.abs().sum().item()) > 0.0
+
+    # `_cmul_1d` stays complex64 even when called inside autocast.
+    fno = SpectralFnoBlock2d(channels=16, modes=6, groups=4)
+    x_fno = torch.randn((2, 16, 16, 16))
+    ref_out = fno(x_fno)
+    with torch.amp.autocast(device_type="cpu", dtype=torch.bfloat16):
+        xg = x_fno.reshape(2, 4, 4, 16, 16)
+        fx = torch.fft.rfft(xg, dim=-1, norm="ortho")
+        cm = fno._cmul_1d(fx[..., :6], fno.w_x)
+        assert cm.dtype == torch.complex64
+        ac_out = fno(x_fno)
+    assert torch.isfinite(ac_out).all()
+    assert torch.allclose(ac_out.float(), ref_out, atol=5e-2, rtol=5e-2)
+
+    # `.kmdl` export/reload from a `channels_last` model remains numerically consistent.
+    kmdl_path = tmp_path / "channels_last_nano.kmdl"
+    export_glint_to_kmdl(matcher.net, cfg, kmdl_path, dtype="f32")
+    cfg_re, sd_re, _ = load_glint_from_kmdl(kmdl_path)
+    reloaded = GlintFlowMatcher(cfg_re)
+    reloaded.net.load_state_dict(sd_re, strict=True)
+    with torch.no_grad():
+        v_cl, _ = matcher.net(x_t, t, cond, mode_id)
+        v_re, _ = reloaded.net(x_t.contiguous(), t, cond.contiguous(), mode_id)
+    assert torch.allclose(v_cl.contiguous(), v_re, atol=1e-5, rtol=1e-5)
+
+    # Triton runtime fallback disables Triton cleanly and preserves exact FP64 dot products.
+    monkeypatch.setattr(triton_ops, "_TRITON_RUNTIME_FAILED", False)
+    monkeypatch.setattr(triton_ops, "_TRITON_WARNED", False)
+    with pytest.warns(RuntimeWarning, match="falling back to exact PyTorch"):
+        triton_ops._disable_triton_after_error("unit_test_op", RuntimeError("synthetic jit error"))
+    assert triton_ops.triton_available() is False
+    a = torch.randn((2, 6, 8, 8))
+    b = torch.randn((2, 6, 8, 8))
+    dot = triton_ops.batched_dot_fp64(a, b, groups=2)
+    expected = torch.sum(a.reshape(2, 2, 3, 8, 8) * b.reshape(2, 2, 3, 8, 8), dim=(2, 3, 4), keepdim=True, dtype=torch.float64)
+    assert dot.dtype == torch.float64 and torch.allclose(dot, expected, atol=1e-12, rtol=1e-12)
+
