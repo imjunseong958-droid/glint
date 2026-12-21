@@ -95,6 +95,17 @@ def _compute_texture_losses(
     return grad_loss, wavelet_loss
 
 
+def _unwrap_module(mod: nn.Module) -> nn.Module:
+    """Unwrap DDP (`.module`) and `torch.compile` (`._orig_mod`) wrappers cleanly."""
+    while True:
+        if hasattr(mod, "module") and isinstance(mod.module, nn.Module):
+            mod = mod.module
+        elif hasattr(mod, "_orig_mod") and isinstance(mod._orig_mod, nn.Module):
+            mod = mod._orig_mod
+        else:
+            return mod
+
+
 class GlintFlowMatcher(nn.Module):
     """Unified GLINT 0002 trainer (Stage 1/2/3) and 1–4 NFE ODE sampler."""
 
@@ -113,6 +124,8 @@ class GlintFlowMatcher(nn.Module):
             dual_woodbury_proj=cfg.dual_woodbury_proj,
             physics_anchor_weight=cfg.physics_anchor_weight,
         )
+        # Replaceable hook so `train.py` can optionally `torch.compile` the multi-scale Haar loss.
+        self._texture_loss_fn = _compute_texture_losses
 
     def _sample_time(self, batch_size: int, device: torch.device, dtype: torch.dtype) -> torch.Tensor:
         if self.cfg.logit_normal_time:
@@ -138,7 +151,10 @@ class GlintFlowMatcher(nn.Module):
         init_noise: torch.Tensor | None = None,
         return_next_mem: bool = False,
         use_amp: bool = False,
-    ) -> tuple[torch.Tensor, dict[str, float]] | tuple[torch.Tensor, dict[str, float], torch.Tensor]:
+        solve_ctx: dict[str, Any] | None = None,
+        defer_metrics_sync: bool = False,
+        allow_sync: bool = True,
+    ) -> tuple[torch.Tensor, dict[str, Any]] | tuple[torch.Tensor, dict[str, Any], torch.Tensor]:
         """Frozen-Tangent Stochastic Null-Space Residual Flow Matching loss.
 
         When `cfg.residual_x1_param=True` (default), initializes `z0 = x0 + sigma0 * eps0`
@@ -156,24 +172,39 @@ class GlintFlowMatcher(nn.Module):
         # Frozen-Tangent metric anchor H(x0) yields an exact flat Euclidean transport metric
         # with zero Itô Christoffel/metric-divergence bias; post-ODE GN retraction handles curvature.
         shared_ctx = (
-            self.projector.prepare_solve_context(gates, u_state=x0)
-            if self.cfg.frozen_tangent_bridge
-            else None
+            solve_ctx
+            if solve_ctx is not None
+            else (
+                self.projector.prepare_solve_context(gates, u_state=x0)
+                if self.cfg.frozen_tangent_bridge
+                else None
+            )
         )
 
+        target_v: torch.Tensor | None = None
         if self.cfg.residual_x1_param:
             sigma0 = self.cfg.init_noise_sigma if init_noise_sigma is None else float(init_noise_sigma)
             if init_noise is not None:
                 z0 = x0 + sigma0 * init_noise.to(device=x0.device, dtype=x0.dtype)
             elif sigma0 > 0.0:
-                eps0 = self.projector.sample_bridge_noise(
-                    x0.shape,
-                    gates,
-                    u_state=x0,
-                    device=x0.device,
-                    dtype=x0.dtype,
-                    solve_ctx=shared_ctx,
-                )
+                if self.cfg.frozen_tangent_bridge:
+                    # Fuse `eps0` sampling + `target_v = Pi(x1 - x0)` into ONE 6-channel Dual Woodbury PCG solve!
+                    with torch.no_grad():
+                        eps0, target_v = self.projector.sample_bridge_noise_and_project(
+                            x1 - x0,
+                            gates,
+                            u_state=x0,
+                            solve_ctx=shared_ctx,
+                        )
+                else:
+                    eps0 = self.projector.sample_bridge_noise(
+                        x0.shape,
+                        gates,
+                        u_state=x0,
+                        device=x0.device,
+                        dtype=x0.dtype,
+                        solve_ctx=shared_ctx,
+                    )
                 z0 = x0 + sigma0 * eps0
             else:
                 z0 = x0
@@ -220,8 +251,8 @@ class GlintFlowMatcher(nn.Module):
                 entity_id=entity_id,
                 paired_refs=paired_refs,
             )
-        raw_v = raw_v.to(dtype=x0.dtype)
-        next_mem = next_mem.to(dtype=x0.dtype)
+        raw_v = raw_v.to(dtype=x0.dtype, memory_format=torch.contiguous_format)
+        next_mem = next_mem.to(dtype=x0.dtype, memory_format=torch.contiguous_format)
 
         u_proj = x0 if self.cfg.frozen_tangent_bridge else x_t
         proj_ctx = (
@@ -230,10 +261,11 @@ class GlintFlowMatcher(nn.Module):
             else self.projector.prepare_solve_context(gates, u_state=u_proj)
         )
         pred_v = self.projector.project_velocity(raw_v, gates, u_state=u_proj, solve_ctx=proj_ctx)
-        with torch.no_grad():
-            target_v = self.projector.project_velocity(
-                x1 - x0, gates, u_state=u_proj, solve_ctx=proj_ctx
-            )
+        if target_v is None:
+            with torch.no_grad():
+                target_v = self.projector.project_velocity(
+                    x1 - x0, gates, u_state=u_proj, solve_ctx=proj_ctx
+                )
 
         # Active spatial weighting emphasizes unobserved + sub-Nyquist pixels where flow works.
         active_w = torch.clamp(gates["m_obs"] + gates["w_hi_free"], min=0.05, max=1.0)
@@ -245,19 +277,35 @@ class GlintFlowMatcher(nn.Module):
             (self.cfg.init_noise_sigma if init_noise_sigma is None else float(init_noise_sigma)) > 0.0
         )
         t_tex_w = (0.25 + 0.75 * t_view * t_view) if use_stochastic else torch.ones_like(t_view)
-        grad_loss, wavelet_loss = _compute_texture_losses(x1_hat, x1, active_w, t_tex_w)
+        grad_loss, wavelet_loss = self._texture_loss_fn(x1_hat, x1, active_w, t_tex_w)
 
         wav_w = max(0.0, float(self.cfg.wavelet_loss_weight))
         total = vel_loss + 0.15 * grad_loss + wav_w * wavelet_loss
-        loss_v, vel_v, grad_v, wav_v = torch.stack(
+
+        # Under DDP with `find_unused_parameters=False`, ensure `mem_head` (whose output is detached
+        # between frames) and `ref_fusion` (on ref-dropout batches) participate with exact 0.0 grad.
+        if self.training and torch.distributed.is_available() and torch.distributed.is_initialized():
+            ddp_zero = next_mem.sum() * 0.0
+            raw_net = _unwrap_module(self.net)
+            ref_mod = getattr(raw_net, "ref_fusion", None)
+            if ref_mod is not None and (not paired_refs or canonical_xyz is None):
+                for p in ref_mod.parameters():
+                    ddp_zero = ddp_zero + p.sum() * 0.0
+            total = total + ddp_zero
+
+        metrics_vec = torch.stack(
             [total.detach(), vel_loss.detach(), grad_loss.detach(), wavelet_loss.detach()]
-        ).tolist()
-        metrics = {
-            "loss": float(loss_v),
-            "vel_loss": float(vel_v),
-            "grad_loss": float(grad_v),
-            "wavelet_loss": float(wav_v),
-        }
+        )
+        if defer_metrics_sync:
+            metrics: dict[str, Any] = {"_tensor": metrics_vec}
+        else:
+            loss_v, vel_v, grad_v, wav_v = metrics_vec.tolist()
+            metrics = {
+                "loss": float(loss_v),
+                "vel_loss": float(vel_v),
+                "grad_loss": float(grad_v),
+                "wavelet_loss": float(wav_v),
+            }
         if return_next_mem:
             return total, metrics, next_mem
         return total, metrics
@@ -278,21 +326,29 @@ class GlintFlowMatcher(nn.Module):
         y_obs_linear: torch.Tensor | None = None,
         y_obs_already_filtered: bool = False,
         use_amp: bool = False,
-    ) -> tuple[torch.Tensor, dict[str, float]]:
+        solve_ctx: dict[str, Any] | None = None,
+        defer_metrics_sync: bool = False,
+        allow_sync: bool = True,
+    ) -> tuple[torch.Tensor, dict[str, Any]]:
         """Stage 3 ReFlow straight-trajectory distillation from a multi-step teacher into 1-2 NFEs.
 
-        Draws ONE shared null-space noise sample `eps0 ~ N(0, H(x0)^{-1})` so teacher and student
-        train on the exact coupled Rectified Flow pair `(z0, T(z0))`.
+        Draws ONE shared null-space noise sample `eps0 ~ N(0, H(x0)^{-1})` and shares ONE
+        precomputed Dual Woodbury `solve_ctx` across noise sampling, teacher ODE rollout,
+        and student velocity projection.
         """
         with torch.no_grad():
             x0 = LogRadianceCodec.encode(l_init_rgb)
-            coupled_noise = None
-            if self.cfg.residual_x1_param and self.cfg.init_noise_sigma > 0.0:
-                shared_ctx = (
+            shared_ctx = (
+                solve_ctx
+                if solve_ctx is not None
+                else (
                     self.projector.prepare_solve_context(gates, u_state=x0)
                     if self.cfg.frozen_tangent_bridge
                     else None
                 )
+            )
+            coupled_noise = None
+            if self.cfg.residual_x1_param and self.cfg.init_noise_sigma > 0.0:
                 coupled_noise = self.projector.sample_bridge_noise(
                     x0.shape,
                     gates,
@@ -316,6 +372,8 @@ class GlintFlowMatcher(nn.Module):
                 y_obs_already_filtered=y_obs_already_filtered,
                 init_noise=coupled_noise,
                 use_amp=use_amp,
+                solve_ctx=shared_ctx,
+                allow_sync=allow_sync,
             )
         return self.compute_training_loss(
             l_init_rgb,
@@ -330,6 +388,9 @@ class GlintFlowMatcher(nn.Module):
             bridge_sigma=0.0,
             init_noise=coupled_noise,
             use_amp=use_amp,
+            solve_ctx=shared_ctx,
+            defer_metrics_sync=defer_metrics_sync,
+            allow_sync=allow_sync,
         )
 
     @torch.no_grad()
@@ -355,6 +416,8 @@ class GlintFlowMatcher(nn.Module):
         generator: torch.Generator | None = None,
         return_raw_noise: bool = False,
         use_amp: bool = False,
+        solve_ctx: dict[str, Any] | None = None,
+        allow_sync: bool = True,
     ) -> tuple[torch.Tensor, torch.Tensor] | tuple[torch.Tensor, torch.Tensor, tuple[torch.Tensor, torch.Tensor] | None]:
         """Integrate the Metric-Nyquist residual ODE from `t=0` to `t=1` in 1-4 NFEs,
         followed by optional Gauss-Newton nonlinear manifold retraction onto `y_obs_linear`."""
@@ -366,9 +429,13 @@ class GlintFlowMatcher(nn.Module):
         mem_out = prev_mem
         amp_enabled = bool(use_amp) and (x0.device.type == "cuda")
         shared_ctx = (
-            self.projector.prepare_solve_context(gates, u_state=x0)
-            if self.cfg.frozen_tangent_bridge
-            else None
+            solve_ctx
+            if solve_ctx is not None
+            else (
+                self.projector.prepare_solve_context(gates, u_state=x0)
+                if self.cfg.frozen_tangent_bridge
+                else None
+            )
         )
 
         sigma0 = (
@@ -412,8 +479,8 @@ class GlintFlowMatcher(nn.Module):
                     entity_id=entity_id,
                     paired_refs=paired_refs,
                 )
-            raw_out = raw_out.to(dtype=x.dtype)
-            mem_cur = mem_cur.to(dtype=x.dtype)
+            raw_out = raw_out.to(dtype=x.dtype, memory_format=torch.contiguous_format)
+            mem_cur = mem_cur.to(dtype=x.dtype, memory_format=torch.contiguous_format)
             u_p = x0 if self.cfg.frozen_tangent_bridge else x_cur
             proj_out = self.projector.project_velocity(
                 raw_out, gates, u_state=u_p, solve_ctx=shared_ctx
@@ -454,16 +521,23 @@ class GlintFlowMatcher(nn.Module):
                 x = x + dt * v0
 
         n_retract = self.cfg.gn_retract_steps if retract_steps is None else int(retract_steps)
-        if y_obs_linear is not None and n_retract > 0 and bool((x - x0).abs().max().item() > 1e-7):
-            x = self.projector.retract_to_observation_manifold(
-                x,
-                y_obs_linear,
-                gates,
-                steps=n_retract,
-                y_obs_already_filtered=y_obs_already_filtered,
-            )
+        if y_obs_linear is not None and n_retract > 0:
+            should_retract = True if not allow_sync else bool((x - x0).abs().max().item() > 1e-7)
+            if should_retract:
+                x = self.projector.retract_to_observation_manifold(
+                    x,
+                    y_obs_linear,
+                    gates,
+                    steps=n_retract,
+                    y_obs_already_filtered=y_obs_already_filtered,
+                    allow_sync=allow_sync,
+                )
 
         out_rgb = torch.clamp(LogRadianceCodec.decode(x), min=0.0)
+        # Preserve bit-exact linear radiance on hard-locked pixels (eliminates FP32 sinh(asinh(L))
+        # roundtrip ULP drift on >1000.0 sunlit HDR hotspots where x == x0 identically).
+        if "hard_lock" in gates:
+            out_rgb = torch.where(gates["hard_lock"], torch.clamp(l_init_rgb, min=0.0), out_rgb)
         if return_raw_noise:
             return out_rgb, mem_out, used_raw_noise
         return out_rgb, mem_out

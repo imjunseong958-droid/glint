@@ -1,26 +1,37 @@
 """GLINT 0002 3-Stage Curriculum Trainer (Stage 1 Single-Frame, Stage 2 Causal Rollout, Stage 3 ReFlow).
 
-Includes:
-- Kaggle GPU (`T4 x2`) runtime thread pinning & cuDNN/TF32 tuning (`configure_kaggle_runtime`),
-- Batched Stage 1/3 GPU training + Cosine Annealing LR + Exponential Moving Average (EMA),
-- Fixed validation evaluation (`log-MSE` on sub-Nyquist + unobserved pixels, `E_obs == 0` audit,
-  and post-ODE Gauss-Newton linear-HDR drift),
+Industry-grade Kaggle `GPU T4 x2` & multi-GPU training engine:
+- Runtime tuning (`configure_kaggle_runtime`): thread pinning, cuDNN benchmark, expandable CUDA allocator,
+- Batched GPU self-supervised physics synthesis (`RealHdrSelfSupervisedDataset.synthesize_batch_on_device`)
+  + 4 GiB RAM FP16 image cache with parallel warmup + async `ThreadPoolExecutor` / pinned-memory /
+  dedicated CUDA H2D copy-stream prefetcher,
+- Zero mid-step CPU-GPU sync stalls (deferred metrics sync, sync-free gates & canonical ref fusion,
+  fused 6-channel `eps0` + `target_v` solve, shared Stage-3 `solve_ctx`, Stage-2 gate reuse),
+- `channels_last` (NHWC) Tensor Core layout, optional `torch.compile`, gradient accumulation,
+  linear LR warmup + Cosine Annealing, fused CUDA AdamW, and `_foreach_lerp_` EMA,
+- Native 2xT4 NCCL DDP (`torchrun` / `ddp=True`) with `gradient_as_bucket_view=True`, FP16 gradient
+  compression hook, and `no_sync()` across microsteps and Stage-2 frames,
+- Fast cached batched AMP validation (`log-MSE`, `E_obs == 0` audit, sub-Nyquist linear-HDR drift),
 - Automatic `.kmdl` v2 capsule export (`f16` or `f32`) for the trained EMA checkpoint.
 """
 
 from __future__ import annotations
 
+import contextlib
 import copy
 import math
 import os
 import time
+from collections import deque
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 import torch
 
 from glint.baseline import compute_metric_nyquist_base
+from glint.canonical_ref import PairedRefTensor
 from glint.data import (
     Kpb2SequenceDataset,
     RealHdrSelfSupervisedDataset,
@@ -28,11 +39,12 @@ from glint.data import (
     discover_image_files,
     make_synthetic_sequence,
 )
-from glint.flow import GlintFlowMatcher
+from glint.flow import GlintFlowMatcher, _unwrap_module
 from glint.kmdl import export_glint_to_kmdl, load_glint_from_kmdl
 from glint.model import pack_conditioning_tensors, warp_feature_backward, warp_unit_noise_backward
 from glint.projector import LogRadianceCodec, MetricNyquistOrthogonalProjector
 from glint.spec import GLINT_MODEL_VERSION, GlintConfig
+from glint.triton_ops import triton_available
 
 
 def configure_kaggle_runtime(*, num_workers: int = 1) -> dict[str, Any]:
@@ -41,6 +53,7 @@ def configure_kaggle_runtime(*, num_workers: int = 1) -> dict[str, Any]:
     threads = max(1, cpu_cnt // max(1, int(num_workers)))
     os.environ["OMP_NUM_THREADS"] = str(threads)
     os.environ["MKL_NUM_THREADS"] = str(threads)
+    os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
     torch.set_num_threads(threads)
     cuda_avail = torch.cuda.is_available()
     if cuda_avail:
@@ -79,12 +92,209 @@ class TrainConfig:
     kmdl_dtype: str = "f16"
     out_kmdl: str | None = None
     init_checkpoint: str | None = None
+    # High-throughput GPU & multi-GPU training options (backwards-compatible defaults).
+    channels_last: bool = True
+    use_compile: bool = False
+    grad_accum_steps: int = 1
+    warmup_steps: int = 0
+    gpu_data_synth: bool = True
+    prefetch_batches: int = 2
+    image_cache_gb: float = 4.0
+    ddp: bool = False
+
+
+def _transfer_paired_refs(
+    refs: list[PairedRefTensor] | None,
+    device: torch.device,
+    *,
+    non_blocking: bool = False,
+) -> list[PairedRefTensor] | None:
+    """Move `PairedRefTensor` payloads to `device` once (no-op if already resident)."""
+    if not refs:
+        return refs
+    needs_move = any(
+        r.ref_rgb.device != device
+        or r.ref_canonical_xyz.device != device
+        or (r.ref_mask is not None and r.ref_mask.device != device)
+        for r in refs
+    )
+    if not needs_move:
+        return refs
+    return [
+        PairedRefTensor(
+            entity_id=r.entity_id,
+            ref_rgb=(
+                r.ref_rgb
+                if r.ref_rgb.device == device
+                else r.ref_rgb.to(device=device, non_blocking=non_blocking)
+            ),
+            ref_canonical_xyz=(
+                r.ref_canonical_xyz
+                if r.ref_canonical_xyz.device == device
+                else r.ref_canonical_xyz.to(device=device, non_blocking=non_blocking)
+            ),
+            ref_mask=(
+                None
+                if r.ref_mask is None
+                else (
+                    r.ref_mask
+                    if r.ref_mask.device == device
+                    else r.ref_mask.to(device=device, non_blocking=non_blocking)
+                )
+            ),
+            batch_idx=r.batch_idx,
+            batch_size=r.batch_size,
+        )
+        for r in refs
+    ]
+
+
+def _pin_recursive(obj: Any) -> Any:
+    """Pin CPU tensors inside nested dicts/lists/PairedRefTensor for async CUDA DMA."""
+    if isinstance(obj, torch.Tensor):
+        return obj.pin_memory() if obj.device.type == "cpu" and not obj.is_pinned() else obj
+    if isinstance(obj, PairedRefTensor):
+        return PairedRefTensor(
+            entity_id=obj.entity_id,
+            ref_rgb=_pin_recursive(obj.ref_rgb),
+            ref_canonical_xyz=_pin_recursive(obj.ref_canonical_xyz),
+            ref_mask=_pin_recursive(obj.ref_mask) if obj.ref_mask is not None else None,
+            batch_idx=obj.batch_idx,
+            batch_size=obj.batch_size,
+        )
+    if isinstance(obj, dict):
+        return {k: _pin_recursive(v) for k, v in obj.items()}
+    if isinstance(obj, list):
+        return [_pin_recursive(v) for v in obj]
+    return obj
+
+
+def _stage_to_device_recursive(obj: Any, device: torch.device, *, non_blocking: bool) -> Any:
+    """Transfer CPU tensors in nested payload to `device` (preserves dtypes, e.g. FP16 sub_imgs)."""
+    if isinstance(obj, torch.Tensor):
+        return obj if obj.device == device else obj.to(device=device, non_blocking=non_blocking)
+    if isinstance(obj, PairedRefTensor):
+        return _transfer_paired_refs([obj], device, non_blocking=non_blocking)[0]  # type: ignore[index]
+    if isinstance(obj, dict):
+        return {k: _stage_to_device_recursive(v, device, non_blocking=non_blocking) for k, v in obj.items()}
+    if isinstance(obj, list):
+        return [_stage_to_device_recursive(v, device, non_blocking=non_blocking) for v in obj]
+    return obj
+
+
+def _record_stream_recursive(obj: Any, stream: Any) -> None:
+    """Register `stream` on tensors staged via a separate CUDA copy stream."""
+    if isinstance(obj, torch.Tensor):
+        if obj.is_cuda:
+            obj.record_stream(stream)
+    elif isinstance(obj, PairedRefTensor):
+        if obj.ref_rgb.is_cuda:
+            obj.ref_rgb.record_stream(stream)
+        if obj.ref_canonical_xyz.is_cuda:
+            obj.ref_canonical_xyz.record_stream(stream)
+        if obj.ref_mask is not None and obj.ref_mask.is_cuda:
+            obj.ref_mask.record_stream(stream)
+    elif isinstance(obj, dict):
+        for v in obj.values():
+            _record_stream_recursive(v, stream)
+    elif isinstance(obj, list):
+        for v in obj:
+            _record_stream_recursive(v, stream)
+
+
+class _AsyncStagePrefetcher:
+    """In-process ThreadPoolExecutor + CUDA copy-stream prefetcher.
+
+    Shares the 4 GiB in-RAM FP16 image cache across threads without multiprocessing RAM
+    duplication or fork-after-NCCL deadlocks, while overlapping CPU crop/mask prep and
+    pinned H2D DMA copies with GPU forward/backward execution.
+    """
+
+    def __init__(
+        self,
+        jobs: list[Any],
+        cpu_worker_fn: Callable[[Any], tuple[str, Any]],
+        finalize_fn: Callable[[str, Any], Any],
+        *,
+        device: torch.device,
+        prefetch_batches: int = 2,
+        max_workers: int = 2,
+    ) -> None:
+        self._jobs = jobs
+        self._cpu_worker_fn = cpu_worker_fn
+        self._finalize_fn = finalize_fn
+        self._device = device
+        self._prefetch = max(0, int(prefetch_batches))
+        self._use_cuda_stream = device.type == "cuda" and self._prefetch > 0
+        self._copy_stream = torch.cuda.Stream(device=device) if self._use_cuda_stream else None
+        self._executor: ThreadPoolExecutor | None = (
+            ThreadPoolExecutor(max_workers=max(1, int(max_workers)))
+            if (self._prefetch > 0 and len(jobs) > 0)
+            else None
+        )
+        self._next_submit = 0
+        self._futures: deque[Future[tuple[str, Any]]] = deque()
+        self._staged: tuple[str, Any] | None = None
+        if self._executor is not None:
+            self._fill_queue()
+            if self._use_cuda_stream:
+                self._stage_one()
+
+    def _fill_queue(self) -> None:
+        assert self._executor is not None
+        while self._next_submit < len(self._jobs) and len(self._futures) < self._prefetch + 1:
+            job = self._jobs[self._next_submit]
+            self._next_submit += 1
+            self._futures.append(self._executor.submit(self._cpu_worker_fn, job))
+
+    def _stage_one(self) -> None:
+        if not self._futures or self._copy_stream is None:
+            self._staged = None
+            return
+        kind, payload = self._futures.popleft().result()
+        self._fill_queue()
+        if kind != "synth_main":
+            with torch.cuda.stream(self._copy_stream):
+                payload = _stage_to_device_recursive(payload, self._device, non_blocking=True)
+        self._staged = (kind, payload)
+
+    def next(self) -> Any:
+        if self._executor is None:
+            job = self._jobs[self._next_submit]
+            self._next_submit += 1
+            kind, payload = self._cpu_worker_fn(job)
+            return self._finalize_fn(kind, payload)
+
+        if self._use_cuda_stream and self._copy_stream is not None:
+            assert self._staged is not None
+            kind, payload = self._staged
+            cur_stream = torch.cuda.current_stream(self._device)
+            cur_stream.wait_stream(self._copy_stream)
+            _record_stream_recursive(payload, cur_stream)
+            # Launch H2D staging for the next batch on `copy_stream` before running finalize/compute.
+            self._stage_one()
+            return self._finalize_fn(kind, payload)
+
+        kind, payload = self._futures.popleft().result()
+        self._fill_queue()
+        return self._finalize_fn(kind, payload)
+
+    def close(self) -> None:
+        if self._executor is not None:
+            self._executor.shutdown(wait=True, cancel_futures=True)
+            self._executor = None
+        self._futures.clear()
+        self._staged = None
 
 
 def _prepare_step_inputs(
     matcher: GlintFlowMatcher,
     sample: dict[str, Any],
     device: torch.device,
+    *,
+    cached_gates: dict[str, Any] | None = None,
+    non_blocking: bool | None = None,
+    allow_sync: bool | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, dict[str, Any]]:
     if sample.get("direct_radiance") is None:
         raise ValueError("training sample is missing required `direct_radiance` tensor")
@@ -93,24 +303,48 @@ def _prepare_step_inputs(
             "training sample is missing required `target_rgb` supervision tensor "
             "(export held-out `.kpb2` bundles with `kerf posterior pack --holdout`)"
         )
-    direct = sample["direct_radiance"].to(device)
-    target = sample["target_rgb"].to(device)
+    nb = (device.type == "cuda") if non_blocking is None else bool(non_blocking)
+    sync_ok = (device.type != "cuda") if allow_sync is None else bool(allow_sync)
+
+    direct_raw = sample["direct_radiance"]
+    target_raw = sample["target_rgb"]
+    direct = direct_raw if direct_raw.device == device else direct_raw.to(device, non_blocking=nb)
+    target = target_raw if target_raw.device == device else target_raw.to(device, non_blocking=nb)
     _, _, h, w = direct.shape
 
-    def opt(key: str) -> torch.Tensor | None:
-        v = sample.get(key)
-        return v.to(device) if v is not None else None
+    opt_cache: dict[str, torch.Tensor | None] = {}
 
-    gates = matcher.projector.build_gates(
-        opt("precision"),
-        opt("anisotropy"),
-        (h, w),
-        direct.shape[0],
-        device,
-        direct.dtype,
-        preserve_threshold=sample.get("preserve_threshold"),
-        use_nyquist=True,
-    )
+    def opt(key: str) -> torch.Tensor | None:
+        if key in opt_cache:
+            return opt_cache[key]
+        v = sample.get(key)
+        res = None if v is None else (v if v.device == device else v.to(device, non_blocking=nb))
+        opt_cache[key] = res
+        return res
+
+    pre_gates = cached_gates if cached_gates is not None else sample.get("_gates")
+    if (
+        pre_gates is not None
+        and isinstance(pre_gates, dict)
+        and isinstance(pre_gates.get("m_obs"), torch.Tensor)
+        and pre_gates["m_obs"].device == device
+        and tuple(pre_gates["m_obs"].shape[-2:]) == (h, w)
+        and pre_gates["m_obs"].shape[0] == direct.shape[0]
+    ):
+        gates = pre_gates
+    else:
+        gates = matcher.projector.build_gates(
+            opt("precision"),
+            opt("anisotropy"),
+            (h, w),
+            direct.shape[0],
+            device,
+            direct.dtype,
+            preserve_threshold=sample.get("preserve_threshold"),
+            use_nyquist=True,
+            allow_sync=sync_ok,
+        )
+
     l_init, _, _ = compute_metric_nyquist_base(
         direct,
         indirect_diffuse=opt("indirect_diffuse"),
@@ -174,7 +408,7 @@ def _safe_optimizer_step(
 
 
 def _update_ema(
-    ema_model: GlintFlowMatcher, model: GlintFlowMatcher, decay: float, step: int
+    ema_model: torch.nn.Module, model: torch.nn.Module, decay: float, step: int
 ) -> None:
     eff_decay = min(float(decay), (1.0 + step) / (10.0 + step))
     with torch.no_grad():
@@ -187,6 +421,154 @@ def _update_ema(
                 p_ema.mul_(eff_decay).add_(p, alpha=1.0 - eff_decay)
 
 
+def _prepare_val_cache(
+    matcher: GlintFlowMatcher,
+    val_sequences: list[list[dict[str, Any]]],
+    device: torch.device,
+) -> dict[str, Any]:
+    """Pre-collate and pre-prepare static validation sequences on `device` once."""
+    nb = device.type == "cuda"
+    # Check if all validation sequences share uniform frame count, spatial shape, and target role -> batch!
+    can_batch = len(val_sequences) > 1 and all(len(s) > 0 for s in val_sequences)
+    if can_batch:
+        n_f = len(val_sequences[0])
+        hw0 = tuple(val_sequences[0][0]["direct_radiance"].shape[-2:])
+        obs0 = bool(val_sequences[0][0].get("y_obs_already_filtered", False))
+        for sq in val_sequences:
+            if len(sq) != n_f:
+                can_batch = False
+                break
+            for fr in sq:
+                if (
+                    tuple(fr["direct_radiance"].shape[-2:]) != hw0
+                    or bool(fr.get("y_obs_already_filtered", False)) != obs0
+                    or str(fr.get("role") or "target").lower() == "anchor"
+                    or fr.get("direct_radiance").shape[0] != 1
+                ):
+                    can_batch = False
+                    break
+            if not can_batch:
+                break
+
+    if can_batch:
+        n_f = len(val_sequences[0])
+        batched_frames: list[dict[str, Any]] = []
+        last_prec = None
+        last_aniso = None
+        last_gates = None
+        for t_idx in range(n_f):
+            batch = collate_frame_batch([sq[t_idx] for sq in val_sequences])
+            prec_t = batch.get("precision")
+            aniso_t = batch.get("anisotropy")
+            cached_g = (
+                last_gates
+                if (last_gates is not None and prec_t is last_prec and aniso_t is last_aniso)
+                else None
+            )
+            l_init, target, cond_phys, gates = _prepare_step_inputs(
+                matcher, batch, device, cached_gates=cached_g, non_blocking=nb, allow_sync=True
+            )
+            last_prec, last_aniso, last_gates = prec_t, aniso_t, gates
+            batched_frames.append(
+                {
+                    "l_init": l_init,
+                    "target": target,
+                    "cond_phys": cond_phys,
+                    "gates": gates,
+                    "motion_dev": (
+                        batch["motion_bwd"].to(device, non_blocking=nb)
+                        if batch.get("motion_bwd") is not None
+                        else None
+                    ),
+                    "disocc_dev": (
+                        batch["disocclusion"].to(device, non_blocking=nb)
+                        if batch.get("disocclusion") is not None
+                        else None
+                    ),
+                    "footage_dev": (
+                        batch["footage_rgb"].to(device, non_blocking=nb)
+                        if batch.get("footage_rgb") is not None
+                        else None
+                    ),
+                    "mode_dev": batch["mode_id"].to(device, non_blocking=nb),
+                    "canon_dev": (
+                        batch["canonical_xyz"].to(device, non_blocking=nb)
+                        if batch.get("canonical_xyz") is not None
+                        else None
+                    ),
+                    "ent_dev": (
+                        batch["entity_id"].to(device, non_blocking=nb)
+                        if batch.get("entity_id") is not None
+                        else None
+                    ),
+                    "refs_dev": _transfer_paired_refs(batch.get("paired_refs"), device, non_blocking=nb),
+                    "continuities": batch.get("continuities") or [batch.get("continuity", "continuous")] * l_init.shape[0],
+                    "obs_filtered": bool(batch.get("y_obs_already_filtered", False)),
+                }
+            )
+        return {"batched": True, "frames": batched_frames}
+
+    # Heterogeneous fallback: pre-prepare per sequence.
+    prepared_seqs: list[list[dict[str, Any]]] = []
+    for seq in val_sequences:
+        p_seq: list[dict[str, Any]] = []
+        last_prec = None
+        last_aniso = None
+        last_gates = None
+        for sample in seq:
+            prec_t = sample.get("precision")
+            aniso_t = sample.get("anisotropy")
+            cached_g = (
+                last_gates
+                if (last_gates is not None and prec_t is last_prec and aniso_t is last_aniso)
+                else None
+            )
+            l_init, target, cond_phys, gates = _prepare_step_inputs(
+                matcher, sample, device, cached_gates=cached_g, non_blocking=nb, allow_sync=True
+            )
+            last_prec, last_aniso, last_gates = prec_t, aniso_t, gates
+            p_seq.append(
+                {
+                    "l_init": l_init,
+                    "target": target,
+                    "cond_phys": cond_phys,
+                    "gates": gates,
+                    "motion_dev": (
+                        sample["motion_bwd"].to(device, non_blocking=nb)
+                        if sample.get("motion_bwd") is not None
+                        else None
+                    ),
+                    "disocc_dev": (
+                        sample["disocclusion"].to(device, non_blocking=nb)
+                        if sample.get("disocclusion") is not None
+                        else None
+                    ),
+                    "footage_dev": (
+                        sample["footage_rgb"].to(device, non_blocking=nb)
+                        if sample.get("footage_rgb") is not None
+                        else None
+                    ),
+                    "mode_dev": sample["mode_id"].to(device, non_blocking=nb),
+                    "canon_dev": (
+                        sample["canonical_xyz"].to(device, non_blocking=nb)
+                        if sample.get("canonical_xyz") is not None
+                        else None
+                    ),
+                    "ent_dev": (
+                        sample["entity_id"].to(device, non_blocking=nb)
+                        if sample.get("entity_id") is not None
+                        else None
+                    ),
+                    "refs_dev": _transfer_paired_refs(sample.get("paired_refs"), device, non_blocking=nb),
+                    "continuity": sample.get("continuity"),
+                    "role": str(sample.get("role") or "target").lower(),
+                    "obs_filtered": bool(sample.get("y_obs_already_filtered", False)),
+                }
+            )
+        prepared_seqs.append(p_seq)
+    return {"batched": False, "seqs": prepared_seqs}
+
+
 @torch.no_grad()
 def evaluate_matcher(
     matcher: GlintFlowMatcher,
@@ -195,11 +577,14 @@ def evaluate_matcher(
     *,
     nfe_steps: int = 2,
     eval_seed: int = 12345,
+    use_amp: bool = False,
+    prepared_cache: dict[str, Any] | None = None,
 ) -> dict[str, float]:
     """Evaluate `matcher` on a fixed validation suite against `L_init` baseline.
 
     Uses deterministic seeded Lagrangian noise transport across continuous frames so
     validation metrics are reproducible and match streaming inference behavior.
+    Automatically batches uniform validation sequences and reuses `prepared_cache` when provided.
     """
     matcher.eval()
     mse_init = 0.0
@@ -207,19 +592,41 @@ def evaluate_matcher(
     max_obs_err = 0.0
     rel_hdr_ewa_err = 0.0
     count = 0
-    for seq_idx, seq in enumerate(val_sequences):
+
+    cache = (
+        prepared_cache
+        if (prepared_cache is not None and "batched" in prepared_cache)
+        else _prepare_val_cache(matcher, val_sequences, device)
+    )
+    if prepared_cache is not None and "batched" not in prepared_cache:
+        prepared_cache.update(cache)
+
+    amp_active = bool(use_amp) and (device.type == "cuda")
+
+    if cache["batched"]:
         prev_mem = None
         prev_raw_noise: tuple[torch.Tensor, torch.Tensor] | None = None
-        gen = torch.Generator(device=device).manual_seed(int(eval_seed) + seq_idx)
-        for sample in seq:
-            if sample.get("continuity") in ("cut", "seek"):
+        gen = torch.Generator(device=device).manual_seed(int(eval_seed))
+        for frame in cache["frames"]:
+            cont_list: list[str] = frame["continuities"]
+            if all(c in ("cut", "seek") for c in cont_list):
                 prev_mem = None
                 prev_raw_noise = None
-            l_init, target, cond_phys, gates = _prepare_step_inputs(matcher, sample, device)
-            motion_bwd = sample.get("motion_bwd")
-            disocc = sample.get("disocclusion")
-            motion_dev = motion_bwd.to(device) if motion_bwd is not None else None
-            disocc_dev = disocc.to(device) if disocc is not None else None
+            elif prev_mem is not None and any(c in ("cut", "seek") for c in cont_list):
+                keep_m = torch.tensor(
+                    [0.0 if c in ("cut", "seek") else 1.0 for c in cont_list],
+                    device=device,
+                    dtype=prev_mem.dtype,
+                ).view(-1, 1, 1, 1)
+                prev_mem = prev_mem * keep_m
+                if prev_raw_noise is not None:
+                    prev_raw_noise = (prev_raw_noise[0] * keep_m, prev_raw_noise[1] * keep_m)
+
+            l_init = frame["l_init"]
+            target = frame["target"]
+            gates = frame["gates"]
+            motion_dev = frame["motion_dev"]
+            disocc_dev = frame["disocc_dev"]
             if prev_mem is not None and tuple(prev_mem.shape[-2:]) == tuple(l_init.shape[-2:]):
                 prev_mem = warp_feature_backward(prev_mem, motion_dev, disocc_dev)
             else:
@@ -230,48 +637,42 @@ def evaluate_matcher(
                     warp_unit_noise_backward(prev_raw_noise[0], motion_dev, disocc_dev, generator=gen),
                     warp_unit_noise_backward(prev_raw_noise[1], motion_dev, disocc_dev, generator=gen),
                 )
-            footage_dev = sample["footage_rgb"].to(device) if sample.get("footage_rgb") is not None else None
-            obs_filtered = bool(sample.get("y_obs_already_filtered", False))
+            footage_dev = frame["footage_dev"]
+            obs_filtered = bool(frame["obs_filtered"])
             pred, next_mem, next_raw_noise = matcher.sample_ode(
                 l_init,
-                cond_phys,
+                frame["cond_phys"],
                 gates,
-                sample["mode_id"].to(device),
+                frame["mode_dev"],
                 prev_mem=prev_mem,
-                canonical_xyz=(
-                    sample["canonical_xyz"].to(device)
-                    if sample.get("canonical_xyz") is not None
-                    else None
-                ),
-                entity_id=(
-                    sample["entity_id"].to(device) if sample.get("entity_id") is not None else None
-                ),
-                paired_refs=sample.get("paired_refs"),
+                canonical_xyz=frame["canon_dev"],
+                entity_id=frame["ent_dev"],
+                paired_refs=frame["refs_dev"],
                 steps=nfe_steps,
                 y_obs_linear=footage_dev,
                 y_obs_already_filtered=obs_filtered,
                 raw_noise_pair=warped_noise,
                 generator=gen,
                 return_raw_noise=True,
+                use_amp=amp_active,
             )
             prev_mem = next_mem
             prev_raw_noise = next_raw_noise
-            if str(sample.get("role") or "target").lower() == "anchor":
-                continue
+
             u_tgt = LogRadianceCodec.encode(target)
             u_init = LogRadianceCodec.encode(l_init)
             u_pred = LogRadianceCodec.encode(pred)
             active = (gates["m_obs"] + gates["w_hi_free"]) > 0.05
-            if bool(active.any()):
-                active3 = active.expand_as(u_tgt)
-                mse_init += float(((u_init - u_tgt)[active3] ** 2).mean().item())
-                mse_pred += float(((u_pred - u_tgt)[active3] ** 2).mean().item())
             hard_lock = gates["hard_lock"]
             if bool(hard_lock.any()):
                 obs_diff = (pred - l_init).abs()[hard_lock.expand_as(pred)].max().item()
                 max_obs_err = max(max_obs_err, float(obs_diff))
+
             sub_hard = gates["hard_obs"] & gates["sub_nyquist"]
-            if footage_dev is not None and gates["has_sub_nyquist"] and bool(sub_hard.any()):
+            has_sub = footage_dev is not None and gates["has_sub_nyquist"] and bool(sub_hard.any())
+            pred_low = None
+            ref_low = None
+            if has_sub:
                 pred_low = matcher.projector.apply_ewa(pred, gates["ewa_weights"], gates["gather_indices"])
                 ref_low = (
                     footage_dev
@@ -280,10 +681,98 @@ def evaluate_matcher(
                         footage_dev, gates["ewa_weights"], gates["gather_indices"]
                     )
                 )
-                sub3 = sub_hard.expand_as(pred_low)
-                err = ((pred_low - ref_low).abs() / (1.0 + ref_low.abs()))[sub3].mean().item()
-                rel_hdr_ewa_err += float(err)
-            count += 1
+
+            b_val = l_init.shape[0]
+            for bi in range(b_val):
+                act_i = active[bi : bi + 1]
+                if bool(act_i.any()):
+                    a3 = act_i.expand_as(u_tgt[bi : bi + 1])
+                    mse_init += float(((u_init[bi : bi + 1] - u_tgt[bi : bi + 1])[a3] ** 2).mean().item())
+                    mse_pred += float(((u_pred[bi : bi + 1] - u_tgt[bi : bi + 1])[a3] ** 2).mean().item())
+                if has_sub and pred_low is not None and ref_low is not None:
+                    sh_i = sub_hard[bi : bi + 1]
+                    if bool(sh_i.any()):
+                        sub3 = sh_i.expand_as(pred_low[bi : bi + 1])
+                        err = (
+                            (pred_low[bi : bi + 1] - ref_low[bi : bi + 1]).abs()
+                            / (1.0 + ref_low[bi : bi + 1].abs())
+                        )[sub3].mean().item()
+                        rel_hdr_ewa_err += float(err)
+                count += 1
+    else:
+        for seq_idx, seq in enumerate(cache["seqs"]):
+            prev_mem = None
+            prev_raw_noise = None
+            gen = torch.Generator(device=device).manual_seed(int(eval_seed) + seq_idx)
+            for frame in seq:
+                if frame["continuity"] in ("cut", "seek"):
+                    prev_mem = None
+                    prev_raw_noise = None
+                l_init = frame["l_init"]
+                target = frame["target"]
+                gates = frame["gates"]
+                motion_dev = frame["motion_dev"]
+                disocc_dev = frame["disocc_dev"]
+                if prev_mem is not None and tuple(prev_mem.shape[-2:]) == tuple(l_init.shape[-2:]):
+                    prev_mem = warp_feature_backward(prev_mem, motion_dev, disocc_dev)
+                else:
+                    prev_mem = None
+                warped_noise = None
+                if prev_raw_noise is not None and tuple(prev_raw_noise[0].shape) == tuple(l_init.shape):
+                    warped_noise = (
+                        warp_unit_noise_backward(prev_raw_noise[0], motion_dev, disocc_dev, generator=gen),
+                        warp_unit_noise_backward(prev_raw_noise[1], motion_dev, disocc_dev, generator=gen),
+                    )
+                footage_dev = frame["footage_dev"]
+                obs_filtered = bool(frame["obs_filtered"])
+                pred, next_mem, next_raw_noise = matcher.sample_ode(
+                    l_init,
+                    frame["cond_phys"],
+                    gates,
+                    frame["mode_dev"],
+                    prev_mem=prev_mem,
+                    canonical_xyz=frame["canon_dev"],
+                    entity_id=frame["ent_dev"],
+                    paired_refs=frame["refs_dev"],
+                    steps=nfe_steps,
+                    y_obs_linear=footage_dev,
+                    y_obs_already_filtered=obs_filtered,
+                    raw_noise_pair=warped_noise,
+                    generator=gen,
+                    return_raw_noise=True,
+                    use_amp=amp_active,
+                )
+                prev_mem = next_mem
+                prev_raw_noise = next_raw_noise
+                if frame["role"] == "anchor":
+                    continue
+                u_tgt = LogRadianceCodec.encode(target)
+                u_init = LogRadianceCodec.encode(l_init)
+                u_pred = LogRadianceCodec.encode(pred)
+                active = (gates["m_obs"] + gates["w_hi_free"]) > 0.05
+                if bool(active.any()):
+                    active3 = active.expand_as(u_tgt)
+                    mse_init += float(((u_init - u_tgt)[active3] ** 2).mean().item())
+                    mse_pred += float(((u_pred - u_tgt)[active3] ** 2).mean().item())
+                hard_lock = gates["hard_lock"]
+                if bool(hard_lock.any()):
+                    obs_diff = (pred - l_init).abs()[hard_lock.expand_as(pred)].max().item()
+                    max_obs_err = max(max_obs_err, float(obs_diff))
+                sub_hard = gates["hard_obs"] & gates["sub_nyquist"]
+                if footage_dev is not None and gates["has_sub_nyquist"] and bool(sub_hard.any()):
+                    pred_low = matcher.projector.apply_ewa(pred, gates["ewa_weights"], gates["gather_indices"])
+                    ref_low = (
+                        footage_dev
+                        if obs_filtered
+                        else matcher.projector.apply_ewa(
+                            footage_dev, gates["ewa_weights"], gates["gather_indices"]
+                        )
+                    )
+                    sub3 = sub_hard.expand_as(pred_low)
+                    err = ((pred_low - ref_low).abs() / (1.0 + ref_low.abs()))[sub3].mean().item()
+                    rel_hdr_ewa_err += float(err)
+                count += 1
+
     denom = max(1, count)
     avg_init = mse_init / denom
     avg_pred = mse_pred / denom
@@ -346,6 +835,9 @@ def _split_image_train_val(
     hdr_sampling_weight: float,
     seed: int,
     n_val_seqs: int,
+    train_seed: int | None = None,
+    max_cache_bytes: int = 4 * 1024 * 1024 * 1024,
+    build_val: bool = True,
 ) -> tuple[RealHdrSelfSupervisedDataset | None, list[list[dict[str, Any]]], dict[str, int], list[str]]:
     """Build strictly disjoint stratified HDR/SDR train & val sets for RealHdrSelfSupervisedDataset."""
     warnings_out: list[str] = []
@@ -396,25 +888,29 @@ def _split_image_train_val(
         seq_frames=seq_frames,
         projector=projector,
         hdr_sampling_weight=hdr_sampling_weight,
-        seed=seed,
+        seed=seed if train_seed is None else int(train_seed),
         deterministic=False,
+        max_cache_bytes=max_cache_bytes,
     )
-    val_ds = RealHdrSelfSupervisedDataset(
-        val_files,
-        height=height,
-        width=width,
-        seq_frames=seq_frames,
-        projector=projector,
-        hdr_sampling_weight=1.0,
-        seed=9000 + seed,
-        deterministic=True,
-    )
-    val_count = max(1, min(int(n_val_seqs), max(len(val_ds), 2)))
-    val_seqs = [val_ds.sample_sequence(i) for i in range(val_count)]
+    val_seqs: list[list[dict[str, Any]]] = []
+    if build_val:
+        val_ds = RealHdrSelfSupervisedDataset(
+            val_files,
+            height=height,
+            width=width,
+            seq_frames=seq_frames,
+            projector=projector,
+            hdr_sampling_weight=1.0,
+            seed=9000 + seed,
+            deterministic=True,
+            max_cache_bytes=min(max_cache_bytes, 512 * 1024 * 1024),
+        )
+        val_count = max(1, min(int(n_val_seqs), max(len(val_ds), 2)))
+        val_seqs = [val_ds.sample_sequence(i) for i in range(val_count)]
     stats = {
         "train_hdr": train_ds.num_hdr_files,
         "train_sdr": train_ds.num_sdr_files,
-        "val_files": len(val_ds),
+        "val_files": len(val_files),
     }
     return train_ds, val_seqs, stats, warnings_out
 
@@ -506,413 +1002,977 @@ def train_glint(
     Accepts `.kpb2` bundles (`kpb2_paths`), real HDR/EXR/PNG/JPG folders (`image_paths`),
     or both simultaneously (mixing batches by `kpb2_mix_ratio`), with automatic disjoint
     train/val splits, optional pretrained `.kmdl`/`.pt` checkpoint resume (`tcfg.init_checkpoint`),
-    and fallback to procedural HDR sequences when neither is supplied.
+    GPU batched data synthesis + async prefetcher, `channels_last` + `torch.compile`, native
+    multi-GPU NCCL DDP (`tcfg.ddp=True`), and fallback to procedural HDR sequences.
     """
-    torch.manual_seed(tcfg.seed)
-    device = torch.device(tcfg.device)
-    mcfg = GlintConfig.preset(tcfg.preset)
-    matcher = GlintFlowMatcher(mcfg).to(device)
-    init_info: dict[str, Any] | None = None
-    if tcfg.init_checkpoint:
-        init_info = _load_init_checkpoint(matcher, tcfg.init_checkpoint, device)
-    ema_matcher = copy.deepcopy(matcher).to(device)
-    optimizer: torch.optim.Optimizer | None = None
-    if device.type == "cuda":
-        try:
-            optimizer = torch.optim.AdamW(
-                matcher.parameters(), lr=tcfg.lr, weight_decay=tcfg.weight_decay, fused=True
-            )
-        except (RuntimeError, TypeError):
-            optimizer = None
-    if optimizer is None:
-        try:
-            optimizer = torch.optim.AdamW(
-                matcher.parameters(), lr=tcfg.lr, weight_decay=tcfg.weight_decay, foreach=True
-            )
-        except (RuntimeError, TypeError):
-            optimizer = torch.optim.AdamW(
-                matcher.parameters(), lr=tcfg.lr, weight_decay=tcfg.weight_decay
-            )
-    amp_active = bool(tcfg.use_amp) and (device.type == "cuda")
-    scaler = torch.amp.GradScaler("cuda", enabled=amp_active) if amp_active else None
+    world_size = int(os.environ.get("WORLD_SIZE", "1")) if tcfg.ddp else 1
+    ddp_active = bool(tcfg.ddp) and world_size > 1 and torch.distributed.is_available()
+    rank = 0
+    local_rank = 0
+    owns_pg = False
 
-    total_steps = max(1, tcfg.stage1_steps + tcfg.stage2_steps + tcfg.stage3_steps)
-    scheduler = (
-        torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=total_steps, eta_min=tcfg.lr * 0.05)
-        if tcfg.cosine_lr
-        else None
-    )
-
-    warnings_list: list[str] = []
-    train_frame_slice: list[int] | None = None
-    kpb2_dataset: Kpb2SequenceDataset | None = None
-    img_dataset: RealHdrSelfSupervisedDataset | None = None
-    val_seqs: list[list[dict[str, Any]]] = []
-    img_stats = {"train_hdr": 0, "train_sdr": 0, "val_files": 0}
-
-    if kpb2_paths:
-        kpb2_dataset, kpb2_val_seqs, train_frame_slice, split_warns = _split_kpb2_train_val(
-            kpb2_paths, val_kpb2_paths
-        )
-        warnings_list.extend(split_warns)
-        val_seqs.extend(kpb2_val_seqs)
-
-    if image_paths:
-        cpu_proj = MetricNyquistOrthogonalProjector(
-            radius=mcfg.ewa_radius,
-            prior_tau=mcfg.prior_tau,
-            strang_fix_ewa=mcfg.strang_fix_ewa,
-        )
-        img_dataset, img_val_seqs, img_stats, img_warns = _split_image_train_val(
-            image_paths,
-            val_image_paths,
-            height=tcfg.height,
-            width=tcfg.width,
-            seq_frames=tcfg.seq_frames,
-            projector=cpu_proj,
-            hdr_sampling_weight=hdr_sampling_weight,
-            seed=tcfg.seed,
-            n_val_seqs=4 if device.type == "cuda" else 2,
-        )
-        warnings_list.extend(img_warns)
-        val_seqs.extend(img_val_seqs)
-
-    if not val_seqs:
-        val_seqs = [
-            make_synthetic_sequence(
-                tcfg.seq_frames,
-                tcfg.height,
-                tcfg.width,
-                seed=9000 + i,
-                device=device,
-                projector=matcher.projector,
-                rich_hdr=tcfg.rich_hdr_data,
-            )
-            for i in range(3 if tcfg.rich_hdr_data else 2)
-        ]
-
-    if kpb2_dataset is not None and img_dataset is not None:
-        data_source = "kpb2+real_hdr"
-    elif kpb2_dataset is not None:
-        data_source = "kpb2"
-    elif img_dataset is not None:
-        data_source = "real_hdr"
-    else:
-        data_source = "synthetic"
-
-    # Measure FNO spectral mode coverage at the effective training resolution.
-    if val_seqs and val_seqs[0] and val_seqs[0][0].get("direct_radiance") is not None:
-        eff_h, eff_w = val_seqs[0][0]["direct_radiance"].shape[-2:]
-    else:
-        eff_h, eff_w = int(tcfg.height), int(tcfg.width)
-    active_fno_y = min(mcfg.fno_modes, max(1, (eff_h // 8) // 2 + 1))
-    active_fno_x = min(mcfg.fno_modes, max(1, (eff_w // 8) // 2 + 1))
-    if mcfg.use_fno_bottleneck and (active_fno_y < mcfg.fno_modes or active_fno_x < mcfg.fno_modes):
-        min_side = 16 * max(1, mcfg.fno_modes - 1)
-        warnings_list.append(
-            f"Resolution {eff_h}x{eff_w} activates only ({active_fno_y}, {active_fno_x})/{mcfg.fno_modes} "
-            f"SpectralFnoBlock2d modes at 1/8 scale (use >= {min_side}x{min_side} for full FNO coverage)."
-        )
-
-    data_gen = torch.Generator().manual_seed(int(tcfg.seed) + 101)
-
-    def _pick_use_kpb2() -> bool:
-        if kpb2_dataset is not None and img_dataset is not None:
-            return float(torch.rand((), generator=data_gen).item()) < float(kpb2_mix_ratio)
-        return kpb2_dataset is not None
-
-    def fetch_seq(
-        step: int,
-        *,
-        frame_indices: list[int] | None = None,
-        use_kpb2: bool | None = None,
-    ) -> list[dict[str, Any]]:
-        pick_kpb2 = _pick_use_kpb2() if use_kpb2 is None else use_kpb2
-        if pick_kpb2 and kpb2_dataset is not None and len(kpb2_dataset) > 0:
-            file_idx = int(torch.randint(0, len(kpb2_dataset), (1,), generator=data_gen).item())
-            if train_frame_slice is not None:
-                allowed = train_frame_slice
-                if frame_indices is not None:
-                    return [kpb2_dataset.get_frame(file_idx, allowed[i % len(allowed)]) for i in frame_indices]
-                return [kpb2_dataset.get_frame(file_idx, t) for t in allowed]
-            if frame_indices is not None:
-                n_f = kpb2_dataset.num_frames(file_idx)
-                return [kpb2_dataset.get_frame(file_idx, i % n_f) for i in frame_indices]
-            return kpb2_dataset[file_idx]
-        if img_dataset is not None and len(img_dataset) > 0:
-            return img_dataset.sample_sequence(step, frame_indices=frame_indices, device="cpu")
-        return make_synthetic_sequence(
-            tcfg.seq_frames,
-            tcfg.height,
-            tcfg.width,
-            seed=tcfg.seed + step,
-            device=device,
-            projector=matcher.projector,
-            rich_hdr=tcfg.rich_hdr_data,
-            frame_indices=frame_indices,
-        )
-
-    def fetch_batch(base_step: int) -> dict[str, Any]:
-        bs = max(1, int(tcfg.batch_size))
-        samples = []
-        pick_kpb2 = _pick_use_kpb2()
-        if pick_kpb2 and kpb2_dataset is not None and len(kpb2_dataset) > 0:
-            for _ in range(bs):
-                file_idx = int(torch.randint(0, len(kpb2_dataset), (1,), generator=data_gen).item())
-                t_cands = kpb2_dataset.target_frame_indices(file_idx)
-                if train_frame_slice is not None:
-                    allowed_set = set(train_frame_slice)
-                    t_cands = [t for t in t_cands if t in allowed_set] or list(train_frame_slice)
-                pick = int(torch.randint(0, len(t_cands), (1,), generator=data_gen).item())
-                samples.append(kpb2_dataset.get_frame(file_idx, t_cands[pick]))
-            return collate_frame_batch(samples)
-        for bi in range(bs):
-            f_idx = (base_step + bi) % max(1, int(tcfg.seq_frames))
-            seq = fetch_seq(base_step * bs + bi, frame_indices=[f_idx], use_kpb2=False)
-            samples.append(seq[0])
-        return collate_frame_batch(samples)
-
-    def fetch_seq_batch(base_step: int) -> list[dict[str, Any]]:
-        """Fetch and collate up to `batch_size` compatible sequences for batched Stage-2 rollout."""
-        bs = max(1, int(tcfg.batch_size))
-        pick_kpb2 = _pick_use_kpb2()
-        if bs == 1:
-            return fetch_seq(base_step, use_kpb2=pick_kpb2)
-        seqs = [fetch_seq(base_step * bs + bi, use_kpb2=pick_kpb2) for bi in range(bs)]
-        n_frames = len(seqs[0])
-        ref_hw = seqs[0][0]["direct_radiance"].shape[-2:]
-        if all(
-            len(sq) == n_frames
-            and sq[0]["direct_radiance"].shape[-2:] == ref_hw
-            for sq in seqs
-        ):
-            return [collate_frame_batch([sq[t] for sq in seqs]) for t in range(n_frames)]
-        return seqs[0]
-
-    history: list[dict[str, float]] = []
-    val_history: list[dict[str, float]] = []
-    global_step = 0
-    skipped_nonfinite = 0
-    t_start = time.perf_counter()
-
-    def maybe_log_and_val(stage: int, local_step: int, loss_val: float) -> None:
-        if tcfg.log_every > 0 and (global_step % tcfg.log_every == 0 or global_step == total_steps):
-            lr_now = optimizer.param_groups[0]["lr"]
-            elapsed = time.perf_counter() - t_start
-            print(
-                f"[GLINT {GLINT_MODEL_VERSION} {tcfg.preset} | S{stage} step {local_step + 1} "
-                f"({global_step}/{total_steps})] loss={loss_val:.5f} lr={lr_now:.2e} t={elapsed:.1f}s",
-                flush=True,
-            )
-        if tcfg.val_every > 0 and global_step % tcfg.val_every == 0:
-            vm = evaluate_matcher(ema_matcher, val_seqs, device, nfe_steps=mcfg.nfe_steps)
-            val_history.append({"global_step": float(global_step), **vm})
-            matcher.train()
-
-    # Stage 1: Single-frame sub-Nyquist & micro-texture residual flow matching (batched).
-    matcher.train()
-    for step in range(tcfg.stage1_steps):
-        sample = fetch_batch(step)
-        l_init, target, cond_phys, gates = _prepare_step_inputs(matcher, sample, device)
-        optimizer.zero_grad(set_to_none=True)
-        loss, metrics = matcher.compute_training_loss(
-            l_init,
-            target,
-            cond_phys,
-            gates,
-            sample["mode_id"].to(device),
-            canonical_xyz=(
-                sample["canonical_xyz"].to(device)
-                if sample.get("canonical_xyz") is not None
-                else None
-            ),
-            entity_id=(
-                sample["entity_id"].to(device) if sample.get("entity_id") is not None else None
-            ),
-            paired_refs=sample.get("paired_refs"),
-            use_amp=amp_active,
-        )
-        if math.isfinite(metrics["loss"]):
-            if scaler is not None:
-                scaler.scale(loss).backward()
-            else:
-                loss.backward()
-            if _safe_optimizer_step(
-                matcher.parameters(), optimizer, scheduler, tcfg.grad_clip, scaler=scaler
-            ):
-                _update_ema(ema_matcher, matcher, tcfg.ema_decay, global_step)
-            else:
-                skipped_nonfinite += 1
+    if ddp_active:
+        rank = int(os.environ.get("RANK", "0"))
+        local_rank = int(os.environ.get("LOCAL_RANK", str(rank)))
+        if not torch.distributed.is_initialized():
+            backend = "nccl" if torch.cuda.is_available() else "gloo"
+            torch.distributed.init_process_group(backend=backend)
+            owns_pg = True
+        if torch.cuda.is_available():
+            torch.cuda.set_device(local_rank)
+            device = torch.device(f"cuda:{local_rank}")
         else:
-            skipped_nonfinite += 1
-        global_step += 1
-        history.append({"stage": 1.0, "step": float(global_step), **metrics})
-        maybe_log_and_val(1, step, metrics["loss"])
+            device = torch.device("cpu")
+    else:
+        device = torch.device(tcfg.device)
 
-    # Stage 2: Causal multi-frame rollout with motion-warped 4D memory & cuts (batched).
-    # Because `prev_mem` is detached between frames, backpropagating `step_loss / n_frames`
-    # per frame produces bit-identical gradients while cutting peak VRAM by `seq_frames`x.
-    for step in range(tcfg.stage2_steps):
-        seq = fetch_seq_batch(100_000 + step)
-        optimizer.zero_grad(set_to_none=True)
-        prev_mem = None
-        n_seq = max(1, len(seq))
-        seq_loss_val = 0.0
-        seq_finite = True
-        for sample in seq:
-            cont_list = sample.get("continuities")
-            if cont_list is not None:
-                if all(c in ("cut", "seek") for c in cont_list):
-                    prev_mem = None
-                elif prev_mem is not None and any(c in ("cut", "seek") for c in cont_list):
-                    keep_m = torch.tensor(
-                        [0.0 if c in ("cut", "seek") else 1.0 for c in cont_list],
-                        device=device,
-                        dtype=prev_mem.dtype,
-                    ).view(-1, 1, 1, 1)
-                    prev_mem = prev_mem * keep_m
-            elif sample.get("continuity") in ("cut", "seek"):
-                prev_mem = None
-            l_init, target, cond_phys, gates = _prepare_step_inputs(matcher, sample, device)
-            motion_bwd = sample.get("motion_bwd")
-            disocc = sample.get("disocclusion")
-            if prev_mem is not None:
-                prev_mem = warp_feature_backward(
-                    prev_mem.detach(),
-                    motion_bwd.to(device) if motion_bwd is not None else None,
-                    disocc.to(device) if disocc is not None else None,
+    is_main = rank == 0
+    nb_cuda = device.type == "cuda"
+    grad_accum = max(1, int(tcfg.grad_accum_steps))
+
+    try:
+        # Identical initial weights across ranks before DDP; distinct data RNG per rank below.
+        torch.manual_seed(tcfg.seed)
+        if nb_cuda:
+            torch.cuda.manual_seed(tcfg.seed)
+            torch.cuda.reset_peak_memory_stats(device)
+
+        mcfg = GlintConfig.preset(tcfg.preset)
+        matcher = GlintFlowMatcher(mcfg).to(device)
+        init_info: dict[str, Any] | None = None
+        if tcfg.init_checkpoint:
+            init_info = _load_init_checkpoint(matcher, tcfg.init_checkpoint, device)
+
+        use_channels_last = bool(tcfg.channels_last) and nb_cuda
+        if use_channels_last:
+            matcher.net = matcher.net.to(memory_format=torch.channels_last)
+
+        # Keep EMA on unwrapped, uncompiled weights (channels_last on CUDA for fast eval).
+        ema_matcher = copy.deepcopy(matcher).to(device)
+        if use_channels_last:
+            ema_matcher.net = ema_matcher.net.to(memory_format=torch.channels_last)
+
+        warnings_list: list[str] = []
+        raw_net = matcher.net
+        compiled_active = False
+        if bool(tcfg.use_compile) and nb_cuda and hasattr(torch, "compile"):
+            try:
+                matcher.net = torch.compile(matcher.net, mode="default")
+                matcher._texture_loss_fn = torch.compile(matcher._texture_loss_fn, mode="default")
+                compiled_active = True
+            except Exception as err:
+                warnings_list.append(f"torch.compile unavailable ({err}); falling back to eager CUDA.")
+
+        ddp_net: Any | None = None
+        if ddp_active:
+            from torch.nn.parallel import DistributedDataParallel as DDP
+
+            ddp_kwargs: dict[str, Any] = {
+                "gradient_as_bucket_view": True,
+                "find_unused_parameters": False,
+            }
+            if nb_cuda:
+                ddp_kwargs["device_ids"] = [local_rank]
+                ddp_kwargs["output_device"] = local_rank
+            ddp_net = DDP(matcher.net, **ddp_kwargs)
+            if nb_cuda:
+                try:
+                    from torch.distributed.algorithms.ddp_comm_hooks import default_hooks as comm_hooks
+
+                    ddp_net.register_comm_hook(state=None, hook=comm_hooks.fp16_compress_hook)
+                except Exception:
+                    pass
+            matcher.net = ddp_net
+
+        # Distinct per-rank PyTorch RNG AFTER model init so stochastic noise / time sampling differ per rank!
+        if ddp_active:
+            torch.manual_seed(int(tcfg.seed) + rank * 7919)
+            if nb_cuda:
+                torch.cuda.manual_seed(int(tcfg.seed) + rank * 7919)
+
+        optimizer: torch.optim.Optimizer | None = None
+        if nb_cuda:
+            try:
+                optimizer = torch.optim.AdamW(
+                    raw_net.parameters(), lr=tcfg.lr, weight_decay=tcfg.weight_decay, fused=True
                 )
-            step_loss, metrics, next_mem = matcher.compute_training_loss(
-                l_init,
-                target,
-                cond_phys,
-                gates,
-                sample["mode_id"].to(device),
-                prev_mem=prev_mem,
-                canonical_xyz=(
-                    sample["canonical_xyz"].to(device)
-                    if sample.get("canonical_xyz") is not None
-                    else None
-                ),
-                entity_id=(
-                    sample["entity_id"].to(device) if sample.get("entity_id") is not None else None
-                ),
-                paired_refs=sample.get("paired_refs"),
-                return_next_mem=True,
-                use_amp=amp_active,
-            )
-            step_lv = float(step_loss.detach().item())
-            if not math.isfinite(step_lv):
-                seq_finite = False
-                seq_loss_val = step_lv
-                break
-            scaled_step = step_loss / float(n_seq)
-            if scaler is not None:
-                scaler.scale(scaled_step).backward()
-            else:
-                scaled_step.backward()
-            seq_loss_val += step_lv / float(n_seq)
-            prev_mem = next_mem
-        if seq_finite and math.isfinite(seq_loss_val):
-            if _safe_optimizer_step(
-                matcher.parameters(), optimizer, scheduler, tcfg.grad_clip, scaler=scaler
-            ):
-                _update_ema(ema_matcher, matcher, tcfg.ema_decay, global_step)
-            else:
-                skipped_nonfinite += 1
+            except (RuntimeError, TypeError):
+                optimizer = None
+        if optimizer is None:
+            try:
+                optimizer = torch.optim.AdamW(
+                    raw_net.parameters(), lr=tcfg.lr, weight_decay=tcfg.weight_decay, foreach=True
+                )
+            except (RuntimeError, TypeError):
+                optimizer = torch.optim.AdamW(
+                    raw_net.parameters(), lr=tcfg.lr, weight_decay=tcfg.weight_decay
+                )
+
+        amp_active = bool(tcfg.use_amp) and nb_cuda
+        scaler = torch.amp.GradScaler("cuda", enabled=amp_active) if amp_active else None
+
+        total_steps = max(1, tcfg.stage1_steps + tcfg.stage2_steps + tcfg.stage3_steps)
+        warmup = max(0, min(int(tcfg.warmup_steps), total_steps - 1))
+        if tcfg.cosine_lr or warmup > 0:
+            eta_min_ratio = 0.05
+
+            def _lr_lambda(step_idx: int) -> float:
+                if warmup > 0 and step_idx < warmup:
+                    return float(step_idx + 1) / float(warmup)
+                if not tcfg.cosine_lr:
+                    return 1.0
+                denom = max(1, total_steps - warmup)
+                progress = min(1.0, float(step_idx - warmup) / float(denom))
+                return eta_min_ratio + 0.5 * (1.0 - eta_min_ratio) * (1.0 + math.cos(math.pi * progress))
+
+            scheduler: Any | None = torch.optim.lr_scheduler.LambdaLR(optimizer, lr_lambda=_lr_lambda)
         else:
-            optimizer.zero_grad(set_to_none=True)
-            skipped_nonfinite += 1
-        global_step += 1
-        history.append({"stage": 2.0, "step": float(global_step), "loss": seq_loss_val})
-        maybe_log_and_val(2, step, seq_loss_val)
+            scheduler = None
 
-    # Stage 3: 1-2 NFE ReFlow straight-trajectory distillation from frozen EMA teacher.
-    if tcfg.stage3_steps > 0:
-        teacher = copy.deepcopy(ema_matcher).eval()
-        for step in range(tcfg.stage3_steps):
-            sample = fetch_batch(200_000 + step)
-            l_init, _, cond_phys, gates = _prepare_step_inputs(matcher, sample, device)
-            footage_dev = sample["footage_rgb"].to(device) if sample.get("footage_rgb") is not None else None
-            obs_filtered = bool(sample.get("y_obs_already_filtered", False))
-            optimizer.zero_grad(set_to_none=True)
-            loss, metrics = matcher.compute_reflow_distill_loss(
-                teacher,
-                l_init,
-                cond_phys,
-                gates,
-                sample["mode_id"].to(device),
-                teacher_steps=max(2, mcfg.nfe_steps),
-                canonical_xyz=(
-                    sample["canonical_xyz"].to(device)
-                    if sample.get("canonical_xyz") is not None
-                    else None
-                ),
-                entity_id=(
-                    sample["entity_id"].to(device) if sample.get("entity_id") is not None else None
-                ),
-                paired_refs=sample.get("paired_refs"),
-                y_obs_linear=footage_dev,
-                y_obs_already_filtered=obs_filtered,
-                use_amp=amp_active,
+        train_frame_slice: list[int] | None = None
+        kpb2_dataset: Kpb2SequenceDataset | None = None
+        img_dataset: RealHdrSelfSupervisedDataset | None = None
+        val_seqs: list[list[dict[str, Any]]] = []
+        img_stats = {"train_hdr": 0, "train_sdr": 0, "val_files": 0}
+        cache_bytes = int(max(0.25, float(tcfg.image_cache_gb)) * 1024 * 1024 * 1024)
+        rank_data_seed = int(tcfg.seed) + rank * 100_003
+
+        if kpb2_paths:
+            kpb2_dataset, kpb2_val_seqs, train_frame_slice, split_warns = _split_kpb2_train_val(
+                kpb2_paths, val_kpb2_paths
             )
-            if math.isfinite(metrics["loss"]):
-                if scaler is not None:
-                    scaler.scale(loss).backward()
-                else:
-                    loss.backward()
-                if _safe_optimizer_step(
-                    matcher.parameters(), optimizer, scheduler, tcfg.grad_clip, scaler=scaler
-                ):
-                    _update_ema(ema_matcher, matcher, tcfg.ema_decay, global_step)
-                else:
-                    skipped_nonfinite += 1
-            else:
-                skipped_nonfinite += 1
-            global_step += 1
-            history.append({"stage": 3.0, "step": float(global_step), **metrics})
-            maybe_log_and_val(3, step, metrics["loss"])
+            warnings_list.extend(split_warns)
+            if is_main:
+                val_seqs.extend(kpb2_val_seqs)
 
-    if val_history and val_history[-1].get("global_step") == float(global_step):
-        val_metrics = {k: v for k, v in val_history[-1].items() if k != "global_step"}
-    else:
-        val_metrics = evaluate_matcher(ema_matcher, val_seqs, device, nfe_steps=mcfg.nfe_steps)
-        val_history.append({"global_step": float(global_step), **val_metrics})
-    report: dict[str, Any] = {
-        "version": GLINT_MODEL_VERSION,
-        "preset": tcfg.preset,
-        "params": ema_matcher.net.num_parameters(),
-        "fp16_mb": round(ema_matcher.net.footprint_bytes_fp16() / (1024 * 1024), 3),
-        "init_checkpoint": init_info,
-        "data": {
-            "source": data_source,
-            "kpb2_train_files": len(kpb2_dataset) if kpb2_dataset is not None else 0,
-            "image_train_hdr_files": img_stats["train_hdr"],
-            "image_train_sdr_files": img_stats["train_sdr"],
-            "image_val_files": img_stats["val_files"],
-        },
-        "fno_active_modes": [active_fno_y, active_fno_x],
-        "fno_total_modes": mcfg.fno_modes,
-        "warnings": warnings_list,
-        "val": val_metrics,
-        "steps_run": len(history),
-        "skipped_nonfinite_steps": skipped_nonfinite,
-        "wall_sec": round(time.perf_counter() - t_start, 2),
-        "last_loss": history[-1]["loss"] if history else 0.0,
-        "history": history,
-        "val_history": val_history,
-    }
-    if tcfg.out_kmdl:
-        export_info = export_glint_to_kmdl(
-            ema_matcher.net,
-            mcfg,
-            tcfg.out_kmdl,
-            dtype=tcfg.kmdl_dtype,
-            extra_metadata={"preset": tcfg.preset},
+        if image_paths:
+            cpu_proj = MetricNyquistOrthogonalProjector(
+                radius=mcfg.ewa_radius,
+                prior_tau=mcfg.prior_tau,
+                strang_fix_ewa=mcfg.strang_fix_ewa,
+            )
+            img_dataset, img_val_seqs, img_stats, img_warns = _split_image_train_val(
+                image_paths,
+                val_image_paths,
+                height=tcfg.height,
+                width=tcfg.width,
+                seq_frames=tcfg.seq_frames,
+                projector=cpu_proj,
+                hdr_sampling_weight=hdr_sampling_weight,
+                seed=tcfg.seed,
+                train_seed=rank_data_seed,
+                n_val_seqs=4 if nb_cuda else 2,
+                max_cache_bytes=cache_bytes,
+                build_val=is_main,
+            )
+            warnings_list.extend(img_warns)
+            if is_main:
+                val_seqs.extend(img_val_seqs)
+
+        if is_main and not val_seqs:
+            val_seqs = [
+                make_synthetic_sequence(
+                    tcfg.seq_frames,
+                    tcfg.height,
+                    tcfg.width,
+                    seed=9000 + i,
+                    device=device,
+                    projector=matcher.projector,
+                    rich_hdr=tcfg.rich_hdr_data,
+                )
+                for i in range(3 if tcfg.rich_hdr_data else 2)
+            ]
+
+        if kpb2_dataset is not None and img_dataset is not None:
+            data_source = "kpb2+real_hdr"
+        elif kpb2_dataset is not None:
+            data_source = "kpb2"
+        elif img_dataset is not None:
+            data_source = "real_hdr"
+        else:
+            data_source = "synthetic"
+
+        # Warm up 4 GiB RAM FP16 image cache in parallel BEFORE step 1 on CUDA (zero step-time disk I/O!).
+        cache_warmup_sec = 0.0
+        if img_dataset is not None and len(img_dataset) > 0 and nb_cuda:
+            t_warm0 = time.perf_counter()
+            img_dataset.warmup_cache(max_workers=2 if ddp_active else 4)
+            cache_warmup_sec = time.perf_counter() - t_warm0
+
+        # Measure FNO spectral mode coverage at the effective training resolution.
+        if val_seqs and val_seqs[0] and val_seqs[0][0].get("direct_radiance") is not None:
+            eff_h, eff_w = val_seqs[0][0]["direct_radiance"].shape[-2:]
+        else:
+            eff_h, eff_w = int(tcfg.height), int(tcfg.width)
+        active_fno_y = min(mcfg.fno_modes, max(1, (eff_h // 8) // 2 + 1))
+        active_fno_x = min(mcfg.fno_modes, max(1, (eff_w // 8) // 2 + 1))
+        if mcfg.use_fno_bottleneck and (active_fno_y < mcfg.fno_modes or active_fno_x < mcfg.fno_modes):
+            min_side = 16 * max(1, mcfg.fno_modes - 1)
+            warnings_list.append(
+                f"Resolution {eff_h}x{eff_w} activates only ({active_fno_y}, {active_fno_x})/{mcfg.fno_modes} "
+                f"SpectralFnoBlock2d modes at 1/8 scale (use >= {min_side}x{min_side} for full FNO coverage)."
+            )
+
+        use_gpu_synth = bool(tcfg.gpu_data_synth) and (img_dataset is not None and len(img_dataset) > 0)
+        data_gen = torch.Generator().manual_seed(rank_data_seed + 101)
+        bs = max(1, int(tcfg.batch_size))
+        n_seq_cfg = max(1, int(tcfg.seq_frames))
+
+        def _pick_use_kpb2() -> bool:
+            if kpb2_dataset is not None and img_dataset is not None:
+                return float(torch.rand((), generator=data_gen).item()) < float(kpb2_mix_ratio)
+            return kpb2_dataset is not None
+
+        def _build_single_frame_jobs(n_steps: int, base_offset: int) -> list[dict[str, Any]]:
+            jobs: list[dict[str, Any]] = []
+            for m_idx in range(n_steps * grad_accum):
+                base_step = base_offset + m_idx
+                pick_kpb2 = _pick_use_kpb2()
+                if pick_kpb2 and kpb2_dataset is not None and len(kpb2_dataset) > 0:
+                    picks: list[tuple[int, int]] = []
+                    for _ in range(bs):
+                        file_idx = int(torch.randint(0, len(kpb2_dataset), (1,), generator=data_gen).item())
+                        t_cands = kpb2_dataset.target_frame_indices(file_idx)
+                        if train_frame_slice is not None:
+                            allowed_set = set(train_frame_slice)
+                            t_cands = [t for t in t_cands if t in allowed_set] or list(train_frame_slice)
+                        pick = int(torch.randint(0, len(t_cands), (1,), generator=data_gen).item())
+                        picks.append((file_idx, t_cands[pick]))
+                    jobs.append({"kind": "kpb2_batch", "picks": picks})
+                elif img_dataset is not None and len(img_dataset) > 0:
+                    seq_indices = [base_step * bs + bi for bi in range(bs)]
+                    f_per_item = [[(base_step + bi) % n_seq_cfg] for bi in range(bs)]
+                    jobs.append(
+                        {
+                            "kind": "hdr_raw" if use_gpu_synth else "hdr_cpu",
+                            "seq_indices": seq_indices,
+                            "frame_indices_per_item": f_per_item,
+                        }
+                    )
+                else:
+                    jobs.append({"kind": "synth_batch", "base_step": base_step})
+            return jobs
+
+        def _build_seq_jobs(n_steps: int, base_offset: int) -> list[dict[str, Any]]:
+            jobs: list[dict[str, Any]] = []
+            for m_idx in range(n_steps * grad_accum):
+                base_step = base_offset + m_idx
+                pick_kpb2 = _pick_use_kpb2()
+                if pick_kpb2 and kpb2_dataset is not None and len(kpb2_dataset) > 0:
+                    f_idxs = [
+                        int(torch.randint(0, len(kpb2_dataset), (1,), generator=data_gen).item())
+                        for _ in range(bs)
+                    ]
+                    jobs.append({"kind": "kpb2_seq", "file_indices": f_idxs})
+                elif img_dataset is not None and len(img_dataset) > 0:
+                    seq_indices = [base_step * bs + bi for bi in range(bs)]
+                    jobs.append(
+                        {
+                            "kind": "hdr_seq_raw" if use_gpu_synth else "hdr_seq_cpu",
+                            "seq_indices": seq_indices,
+                        }
+                    )
+                else:
+                    jobs.append({"kind": "synth_seq", "base_step": base_step})
+            return jobs
+
+        def _cpu_worker(job: dict[str, Any]) -> tuple[str, Any]:
+            kind = job["kind"]
+            if kind == "hdr_raw":
+                assert img_dataset is not None
+                raw = img_dataset.prepare_raw_batch_cpu(
+                    job["seq_indices"],
+                    frame_indices_per_item=job["frame_indices_per_item"],
+                    pin_memory=nb_cuda,
+                )
+                return "hdr_raw_single", raw
+            if kind == "hdr_seq_raw":
+                assert img_dataset is not None
+                raw = img_dataset.prepare_raw_batch_cpu(
+                    job["seq_indices"],
+                    frame_indices_per_item=None,
+                    pin_memory=nb_cuda,
+                )
+                return "hdr_raw_seq", raw
+            if kind == "kpb2_batch":
+                assert kpb2_dataset is not None
+                samples = [kpb2_dataset.get_frame(fi, ti) for fi, ti in job["picks"]]
+                batch = collate_frame_batch(samples)
+                return "ready_single", _pin_recursive(batch) if nb_cuda else batch
+            if kind == "hdr_cpu":
+                assert img_dataset is not None
+                samples = [
+                    img_dataset.sample_sequence(si, frame_indices=fi, device="cpu")[0]
+                    for si, fi in zip(job["seq_indices"], job["frame_indices_per_item"])
+                ]
+                batch = collate_frame_batch(samples)
+                return "ready_single", _pin_recursive(batch) if nb_cuda else batch
+            if kind == "kpb2_seq":
+                assert kpb2_dataset is not None
+                seqs = []
+                for fi in job["file_indices"]:
+                    if train_frame_slice is not None:
+                        seqs.append([kpb2_dataset.get_frame(fi, t) for t in train_frame_slice])
+                    else:
+                        seqs.append(kpb2_dataset[fi])
+                if len(seqs) == 1:
+                    out_seq = seqs[0]
+                else:
+                    nf0 = len(seqs[0])
+                    hw0 = seqs[0][0]["direct_radiance"].shape[-2:]
+                    if all(len(sq) == nf0 and sq[0]["direct_radiance"].shape[-2:] == hw0 for sq in seqs):
+                        out_seq = [collate_frame_batch([sq[t] for sq in seqs]) for t in range(nf0)]
+                    else:
+                        out_seq = seqs[0]
+                return "ready_seq", _pin_recursive(out_seq) if nb_cuda else out_seq
+            if kind == "hdr_seq_cpu":
+                assert img_dataset is not None
+                seqs = [img_dataset.sample_sequence(si, device="cpu") for si in job["seq_indices"]]
+                if len(seqs) == 1:
+                    out_seq = seqs[0]
+                else:
+                    out_seq = [collate_frame_batch([sq[t] for sq in seqs]) for t in range(len(seqs[0]))]
+                return "ready_seq", _pin_recursive(out_seq) if nb_cuda else out_seq
+            # Synthetic fallback runs on main thread so CUDA projector calls stay on main thread.
+            return "synth_main", job
+
+        def _finalize_payload(kind: str, payload: Any) -> Any:
+            if kind == "hdr_raw_single":
+                assert img_dataset is not None
+                return img_dataset.synthesize_batch_on_device(
+                    payload, device=device, projector=matcher.projector, allow_sync=not nb_cuda
+                )[0]
+            if kind == "hdr_raw_seq":
+                assert img_dataset is not None
+                return img_dataset.synthesize_batch_on_device(
+                    payload, device=device, projector=matcher.projector, allow_sync=not nb_cuda
+                )
+            if kind in ("ready_single", "ready_seq"):
+                return payload
+            # Synthetic fallback on main thread.
+            job = payload
+            base_step = int(job["base_step"])
+            if job["kind"] == "synth_batch":
+                samples = []
+                for bi in range(bs):
+                    f_idx = (base_step + bi) % n_seq_cfg
+                    seq_one = make_synthetic_sequence(
+                        tcfg.seq_frames,
+                        tcfg.height,
+                        tcfg.width,
+                        seed=rank_data_seed + base_step * bs + bi,
+                        device=device,
+                        projector=matcher.projector,
+                        rich_hdr=tcfg.rich_hdr_data,
+                        frame_indices=[f_idx],
+                    )
+                    samples.append(seq_one[0])
+                return collate_frame_batch(samples)
+            seqs = [
+                make_synthetic_sequence(
+                    tcfg.seq_frames,
+                    tcfg.height,
+                    tcfg.width,
+                    seed=rank_data_seed + base_step * bs + bi,
+                    device=device,
+                    projector=matcher.projector,
+                    rich_hdr=tcfg.rich_hdr_data,
+                )
+                for bi in range(bs)
+            ]
+            if len(seqs) == 1:
+                return seqs[0]
+            return [collate_frame_batch([sq[t] for sq in seqs]) for t in range(len(seqs[0]))]
+
+        val_cache: dict[str, Any] = {}
+        history: list[dict[str, float]] = []
+        val_history: list[dict[str, float]] = []
+        global_step = 0
+        skipped_nonfinite = 0
+        t_start = time.perf_counter()
+        total_data_sec = 0.0
+        total_gpu_sec = 0.0
+        total_samples_seen = 0
+        win_data_sec = 0.0
+        win_gpu_sec = 0.0
+        win_steps = 0
+        win_samples = 0
+        defer_sync = nb_cuda
+        prefetch_workers = 1 if ddp_active else 2
+
+        def _unpack_metrics(m_vec: torch.Tensor | None, m_host: dict[str, float] | None) -> dict[str, float]:
+            if m_host is not None:
+                return m_host
+            assert m_vec is not None
+            lv, vv, gv, wv = m_vec.tolist()
+            return {"loss": float(lv), "vel_loss": float(vv), "grad_loss": float(gv), "wavelet_loss": float(wv)}
+
+        def maybe_log_and_val(stage: int, local_step: int, loss_val: float) -> None:
+            nonlocal win_data_sec, win_gpu_sec, win_steps, win_samples
+            if not is_main:
+                return
+            if tcfg.log_every > 0 and (global_step % tcfg.log_every == 0 or global_step == total_steps):
+                lr_now = optimizer.param_groups[0]["lr"]
+                elapsed = time.perf_counter() - t_start
+                w_steps = max(1, win_steps)
+                w_tot = max(1e-6, win_data_sec + win_gpu_sec)
+                step_ms = 1000.0 * w_tot / w_steps
+                data_ms = 1000.0 * win_data_sec / w_steps
+                gpu_ms = 1000.0 * win_gpu_sec / w_steps
+                ips = (win_samples * world_size) / w_tot
+                vram_s = (
+                    f" | vram={torch.cuda.max_memory_allocated(device) / (1024**3):.2f}GB"
+                    if nb_cuda
+                    else ""
+                )
+                print(
+                    f"[GLINT {GLINT_MODEL_VERSION} {tcfg.preset} | S{stage} step {local_step + 1} "
+                    f"({global_step}/{total_steps})] loss={loss_val:.5f} lr={lr_now:.2e} | "
+                    f"{ips:.1f} img/s | step={step_ms:.1f}ms (data={data_ms:.1f}ms gpu={gpu_ms:.1f}ms)"
+                    f"{vram_s} | t={elapsed:.1f}s",
+                    flush=True,
+                )
+                win_data_sec = 0.0
+                win_gpu_sec = 0.0
+                win_steps = 0
+                win_samples = 0
+            if tcfg.val_every > 0 and global_step % tcfg.val_every == 0:
+                vm = evaluate_matcher(
+                    ema_matcher,
+                    val_seqs,
+                    device,
+                    nfe_steps=mcfg.nfe_steps,
+                    use_amp=amp_active,
+                    prepared_cache=val_cache,
+                )
+                val_history.append({"global_step": float(global_step), **vm})
+                matcher.train()
+
+        # Stage 1: Single-frame sub-Nyquist & micro-texture residual flow matching (batched + async prefetch).
+        matcher.train()
+        if tcfg.stage1_steps > 0:
+            s1_jobs = _build_single_frame_jobs(tcfg.stage1_steps, base_offset=0)
+            s1_prefetcher = _AsyncStagePrefetcher(
+                s1_jobs,
+                _cpu_worker,
+                _finalize_payload,
+                device=device,
+                prefetch_batches=tcfg.prefetch_batches,
+                max_workers=prefetch_workers,
+            )
+            try:
+                for step in range(tcfg.stage1_steps):
+                    optimizer.zero_grad(set_to_none=True)
+                    metrics_accum: torch.Tensor | None = None
+                    metrics_host: dict[str, float] | None = None
+                    step_finite_host = True
+                    step_samples = 0
+
+                    for acc_i in range(grad_accum):
+                        is_last_acc = acc_i == (grad_accum - 1)
+                        t_d0 = time.perf_counter()
+                        sample = s1_prefetcher.next()
+                        dt_d = time.perf_counter() - t_d0
+                        total_data_sec += dt_d
+                        win_data_sec += dt_d
+
+                        t_g0 = time.perf_counter()
+                        l_init, target, cond_phys, gates = _prepare_step_inputs(
+                            matcher, sample, device, non_blocking=nb_cuda, allow_sync=not nb_cuda
+                        )
+                        step_samples += int(l_init.shape[0])
+                        mode_dev = sample["mode_id"].to(device, non_blocking=nb_cuda)
+                        canon_dev = (
+                            sample["canonical_xyz"].to(device, non_blocking=nb_cuda)
+                            if sample.get("canonical_xyz") is not None
+                            else None
+                        )
+                        ent_dev = (
+                            sample["entity_id"].to(device, non_blocking=nb_cuda)
+                            if sample.get("entity_id") is not None
+                            else None
+                        )
+                        refs_dev = _transfer_paired_refs(
+                            sample.get("paired_refs"), device, non_blocking=nb_cuda
+                        )
+
+                        sync_ctx = (
+                            ddp_net.no_sync()
+                            if (ddp_net is not None and not is_last_acc)
+                            else contextlib.nullcontext()
+                        )
+                        with sync_ctx:
+                            loss, metrics = matcher.compute_training_loss(
+                                l_init,
+                                target,
+                                cond_phys,
+                                gates,
+                                mode_dev,
+                                canonical_xyz=canon_dev,
+                                entity_id=ent_dev,
+                                paired_refs=refs_dev,
+                                use_amp=amp_active,
+                                defer_metrics_sync=defer_sync,
+                                allow_sync=not nb_cuda,
+                            )
+                            scaled_loss = loss / float(grad_accum) if grad_accum > 1 else loss
+                            if defer_sync or ddp_active:
+                                if scaler is not None:
+                                    scaler.scale(scaled_loss).backward()
+                                else:
+                                    scaled_loss.backward()
+                                if defer_sync:
+                                    mv = metrics["_tensor"] / float(grad_accum)
+                                    metrics_accum = mv if metrics_accum is None else (metrics_accum + mv)
+                                else:
+                                    if metrics_host is None:
+                                        metrics_host = {k: v / float(grad_accum) for k, v in metrics.items()}
+                                    else:
+                                        for k, v in metrics.items():
+                                            metrics_host[k] += v / float(grad_accum)
+                            else:
+                                if math.isfinite(metrics["loss"]):
+                                    if scaler is not None:
+                                        scaler.scale(scaled_loss).backward()
+                                    else:
+                                        scaled_loss.backward()
+                                else:
+                                    step_finite_host = False
+                                if metrics_host is None:
+                                    metrics_host = {k: v / float(grad_accum) for k, v in metrics.items()}
+                                else:
+                                    for k, v in metrics.items():
+                                        metrics_host[k] += v / float(grad_accum)
+                        dt_g = time.perf_counter() - t_g0
+                        total_gpu_sec += dt_g
+                        win_gpu_sec += dt_g
+
+                    t_opt0 = time.perf_counter()
+                    if defer_sync or ddp_active or step_finite_host:
+                        if _safe_optimizer_step(
+                            raw_net.parameters(), optimizer, scheduler, tcfg.grad_clip, scaler=scaler
+                        ):
+                            _update_ema(ema_matcher.net, raw_net, tcfg.ema_decay, global_step)
+                        else:
+                            skipped_nonfinite += 1
+                    else:
+                        optimizer.zero_grad(set_to_none=True)
+                        skipped_nonfinite += 1
+                    dt_opt = time.perf_counter() - t_opt0
+                    total_gpu_sec += dt_opt
+                    win_gpu_sec += dt_opt
+
+                    global_step += 1
+                    total_samples_seen += step_samples
+                    win_samples += step_samples
+                    win_steps += 1
+                    step_metrics = _unpack_metrics(metrics_accum, metrics_host)
+                    history.append({"stage": 1.0, "step": float(global_step), **step_metrics})
+                    maybe_log_and_val(1, step, step_metrics["loss"])
+            finally:
+                s1_prefetcher.close()
+
+        # Stage 2: Causal multi-frame rollout with motion-warped 4D memory & cuts (batched + gate cache).
+        # Because `prev_mem` is detached between frames, backpropagating `step_loss / (n_frames * grad_accum)`
+        # per frame produces bit-identical gradients while cutting peak VRAM by `seq_frames`x and
+        # syncing DDP gradients ONCE on the final frame of the final accumulation microstep.
+        if tcfg.stage2_steps > 0:
+            s2_jobs = _build_seq_jobs(tcfg.stage2_steps, base_offset=100_000)
+            s2_prefetcher = _AsyncStagePrefetcher(
+                s2_jobs,
+                _cpu_worker,
+                _finalize_payload,
+                device=device,
+                prefetch_batches=tcfg.prefetch_batches,
+                max_workers=prefetch_workers,
+            )
+            try:
+                for step in range(tcfg.stage2_steps):
+                    optimizer.zero_grad(set_to_none=True)
+                    seq_loss_t: torch.Tensor | None = None
+                    seq_loss_host = 0.0
+                    seq_finite = True
+                    step_samples = 0
+
+                    for acc_i in range(grad_accum):
+                        is_last_acc = acc_i == (grad_accum - 1)
+                        t_d0 = time.perf_counter()
+                        seq = s2_prefetcher.next()
+                        dt_d = time.perf_counter() - t_d0
+                        total_data_sec += dt_d
+                        win_data_sec += dt_d
+
+                        t_g0 = time.perf_counter()
+                        prev_mem = None
+                        n_seq = max(1, len(seq))
+                        denom = float(n_seq * grad_accum)
+                        last_prec = None
+                        last_aniso = None
+                        last_gates = None
+
+                        for f_i, sample in enumerate(seq):
+                            is_last_frame = f_i == (n_seq - 1)
+                            cont_list = sample.get("continuities")
+                            if cont_list is not None:
+                                if all(c in ("cut", "seek") for c in cont_list):
+                                    prev_mem = None
+                                elif prev_mem is not None and any(c in ("cut", "seek") for c in cont_list):
+                                    keep_m = torch.tensor(
+                                        [0.0 if c in ("cut", "seek") else 1.0 for c in cont_list],
+                                        device=device,
+                                        dtype=prev_mem.dtype,
+                                    ).view(-1, 1, 1, 1)
+                                    prev_mem = prev_mem * keep_m
+                            elif sample.get("continuity") in ("cut", "seek"):
+                                prev_mem = None
+
+                            prec_t = sample.get("precision")
+                            aniso_t = sample.get("anisotropy")
+                            cached_g = (
+                                last_gates
+                                if (last_gates is not None and prec_t is last_prec and aniso_t is last_aniso)
+                                else None
+                            )
+                            l_init, target, cond_phys, gates = _prepare_step_inputs(
+                                matcher,
+                                sample,
+                                device,
+                                cached_gates=cached_g,
+                                non_blocking=nb_cuda,
+                                allow_sync=not nb_cuda,
+                            )
+                            last_prec, last_aniso, last_gates = prec_t, aniso_t, gates
+                            step_samples += int(l_init.shape[0])
+
+                            motion_bwd = sample.get("motion_bwd")
+                            disocc = sample.get("disocclusion")
+                            if prev_mem is not None:
+                                prev_mem = warp_feature_backward(
+                                    prev_mem.detach(),
+                                    (
+                                        motion_bwd
+                                        if (motion_bwd is None or motion_bwd.device == device)
+                                        else motion_bwd.to(device, non_blocking=nb_cuda)
+                                    ),
+                                    (
+                                        disocc
+                                        if (disocc is None or disocc.device == device)
+                                        else disocc.to(device, non_blocking=nb_cuda)
+                                    ),
+                                )
+
+                            mode_dev = sample["mode_id"].to(device, non_blocking=nb_cuda)
+                            canon_dev = (
+                                sample["canonical_xyz"].to(device, non_blocking=nb_cuda)
+                                if sample.get("canonical_xyz") is not None
+                                else None
+                            )
+                            ent_dev = (
+                                sample["entity_id"].to(device, non_blocking=nb_cuda)
+                                if sample.get("entity_id") is not None
+                                else None
+                            )
+                            refs_dev = _transfer_paired_refs(
+                                sample.get("paired_refs"), device, non_blocking=nb_cuda
+                            )
+
+                            sync_ctx = (
+                                ddp_net.no_sync()
+                                if (ddp_net is not None and not (is_last_acc and is_last_frame))
+                                else contextlib.nullcontext()
+                            )
+                            with sync_ctx:
+                                step_loss, _, next_mem = matcher.compute_training_loss(
+                                    l_init,
+                                    target,
+                                    cond_phys,
+                                    gates,
+                                    mode_dev,
+                                    prev_mem=prev_mem,
+                                    canonical_xyz=canon_dev,
+                                    entity_id=ent_dev,
+                                    paired_refs=refs_dev,
+                                    return_next_mem=True,
+                                    use_amp=amp_active,
+                                    defer_metrics_sync=True,
+                                    allow_sync=not nb_cuda,
+                                )
+                                scaled_step = step_loss / denom
+                                if defer_sync or ddp_active:
+                                    if scaler is not None:
+                                        scaler.scale(scaled_step).backward()
+                                    else:
+                                        scaled_step.backward()
+                                    sl_d = step_loss.detach() / denom
+                                    seq_loss_t = sl_d if seq_loss_t is None else (seq_loss_t + sl_d)
+                                else:
+                                    step_lv = float(step_loss.detach().item())
+                                    if not math.isfinite(step_lv):
+                                        seq_finite = False
+                                        seq_loss_host = step_lv
+                                        break
+                                    if scaler is not None:
+                                        scaler.scale(scaled_step).backward()
+                                    else:
+                                        scaled_step.backward()
+                                    seq_loss_host += step_lv / denom
+                            prev_mem = next_mem
+                        dt_g = time.perf_counter() - t_g0
+                        total_gpu_sec += dt_g
+                        win_gpu_sec += dt_g
+                        if not seq_finite:
+                            break
+
+                    t_opt0 = time.perf_counter()
+                    if defer_sync or ddp_active or (seq_finite and math.isfinite(seq_loss_host)):
+                        if _safe_optimizer_step(
+                            raw_net.parameters(), optimizer, scheduler, tcfg.grad_clip, scaler=scaler
+                        ):
+                            _update_ema(ema_matcher.net, raw_net, tcfg.ema_decay, global_step)
+                        else:
+                            skipped_nonfinite += 1
+                    else:
+                        optimizer.zero_grad(set_to_none=True)
+                        skipped_nonfinite += 1
+                    dt_opt = time.perf_counter() - t_opt0
+                    total_gpu_sec += dt_opt
+                    win_gpu_sec += dt_opt
+
+                    seq_loss_val = float(seq_loss_t.item()) if seq_loss_t is not None else seq_loss_host
+                    global_step += 1
+                    total_samples_seen += step_samples
+                    win_samples += step_samples
+                    win_steps += 1
+                    history.append({"stage": 2.0, "step": float(global_step), "loss": seq_loss_val})
+                    maybe_log_and_val(2, step, seq_loss_val)
+            finally:
+                s2_prefetcher.close()
+
+        # Stage 3: 1-2 NFE ReFlow straight-trajectory distillation from frozen EMA teacher.
+        if tcfg.stage3_steps > 0:
+            teacher = copy.deepcopy(ema_matcher).eval()
+            if compiled_active and tcfg.stage3_steps >= 40 and hasattr(torch, "compile"):
+                try:
+                    teacher.net = torch.compile(teacher.net, mode="default")
+                except Exception:
+                    pass
+            s3_jobs = _build_single_frame_jobs(tcfg.stage3_steps, base_offset=200_000)
+            s3_prefetcher = _AsyncStagePrefetcher(
+                s3_jobs,
+                _cpu_worker,
+                _finalize_payload,
+                device=device,
+                prefetch_batches=tcfg.prefetch_batches,
+                max_workers=prefetch_workers,
+            )
+            try:
+                for step in range(tcfg.stage3_steps):
+                    optimizer.zero_grad(set_to_none=True)
+                    metrics_accum = None
+                    metrics_host = None
+                    step_finite_host = True
+                    step_samples = 0
+
+                    for acc_i in range(grad_accum):
+                        is_last_acc = acc_i == (grad_accum - 1)
+                        t_d0 = time.perf_counter()
+                        sample = s3_prefetcher.next()
+                        dt_d = time.perf_counter() - t_d0
+                        total_data_sec += dt_d
+                        win_data_sec += dt_d
+
+                        t_g0 = time.perf_counter()
+                        l_init, _, cond_phys, gates = _prepare_step_inputs(
+                            matcher, sample, device, non_blocking=nb_cuda, allow_sync=not nb_cuda
+                        )
+                        step_samples += int(l_init.shape[0])
+                        foot_raw = sample.get("footage_rgb")
+                        footage_dev = (
+                            None
+                            if foot_raw is None
+                            else (
+                                foot_raw
+                                if foot_raw.device == device
+                                else foot_raw.to(device, non_blocking=nb_cuda)
+                            )
+                        )
+                        obs_filtered = bool(sample.get("y_obs_already_filtered", False))
+                        mode_dev = sample["mode_id"].to(device, non_blocking=nb_cuda)
+                        canon_dev = (
+                            sample["canonical_xyz"].to(device, non_blocking=nb_cuda)
+                            if sample.get("canonical_xyz") is not None
+                            else None
+                        )
+                        ent_dev = (
+                            sample["entity_id"].to(device, non_blocking=nb_cuda)
+                            if sample.get("entity_id") is not None
+                            else None
+                        )
+                        refs_dev = _transfer_paired_refs(
+                            sample.get("paired_refs"), device, non_blocking=nb_cuda
+                        )
+
+                        sync_ctx = (
+                            ddp_net.no_sync()
+                            if (ddp_net is not None and not is_last_acc)
+                            else contextlib.nullcontext()
+                        )
+                        with sync_ctx:
+                            loss, metrics = matcher.compute_reflow_distill_loss(
+                                teacher,
+                                l_init,
+                                cond_phys,
+                                gates,
+                                mode_dev,
+                                teacher_steps=max(2, mcfg.nfe_steps),
+                                canonical_xyz=canon_dev,
+                                entity_id=ent_dev,
+                                paired_refs=refs_dev,
+                                y_obs_linear=footage_dev,
+                                y_obs_already_filtered=obs_filtered,
+                                use_amp=amp_active,
+                                defer_metrics_sync=defer_sync,
+                                allow_sync=not nb_cuda,
+                            )
+                            scaled_loss = loss / float(grad_accum) if grad_accum > 1 else loss
+                            if defer_sync or ddp_active:
+                                if scaler is not None:
+                                    scaler.scale(scaled_loss).backward()
+                                else:
+                                    scaled_loss.backward()
+                                if defer_sync:
+                                    mv = metrics["_tensor"] / float(grad_accum)
+                                    metrics_accum = mv if metrics_accum is None else (metrics_accum + mv)
+                                else:
+                                    if metrics_host is None:
+                                        metrics_host = {k: v / float(grad_accum) for k, v in metrics.items()}
+                                    else:
+                                        for k, v in metrics.items():
+                                            metrics_host[k] += v / float(grad_accum)
+                            else:
+                                if math.isfinite(metrics["loss"]):
+                                    if scaler is not None:
+                                        scaler.scale(scaled_loss).backward()
+                                    else:
+                                        scaled_loss.backward()
+                                else:
+                                    step_finite_host = False
+                                if metrics_host is None:
+                                    metrics_host = {k: v / float(grad_accum) for k, v in metrics.items()}
+                                else:
+                                    for k, v in metrics.items():
+                                        metrics_host[k] += v / float(grad_accum)
+                        dt_g = time.perf_counter() - t_g0
+                        total_gpu_sec += dt_g
+                        win_gpu_sec += dt_g
+
+                    t_opt0 = time.perf_counter()
+                    if defer_sync or ddp_active or step_finite_host:
+                        if _safe_optimizer_step(
+                            raw_net.parameters(), optimizer, scheduler, tcfg.grad_clip, scaler=scaler
+                        ):
+                            _update_ema(ema_matcher.net, raw_net, tcfg.ema_decay, global_step)
+                        else:
+                            skipped_nonfinite += 1
+                    else:
+                        optimizer.zero_grad(set_to_none=True)
+                        skipped_nonfinite += 1
+                    dt_opt = time.perf_counter() - t_opt0
+                    total_gpu_sec += dt_opt
+                    win_gpu_sec += dt_opt
+
+                    global_step += 1
+                    total_samples_seen += step_samples
+                    win_samples += step_samples
+                    win_steps += 1
+                    step_metrics = _unpack_metrics(metrics_accum, metrics_host)
+                    history.append({"stage": 3.0, "step": float(global_step), **step_metrics})
+                    maybe_log_and_val(3, step, step_metrics["loss"])
+            finally:
+                s3_prefetcher.close()
+
+        if ddp_active:
+            torch.distributed.barrier()
+
+        val_metrics: dict[str, float] = {}
+        if is_main:
+            if val_history and val_history[-1].get("global_step") == float(global_step):
+                val_metrics = {k: v for k, v in val_history[-1].items() if k != "global_step"}
+            else:
+                val_metrics = evaluate_matcher(
+                    ema_matcher,
+                    val_seqs,
+                    device,
+                    nfe_steps=mcfg.nfe_steps,
+                    use_amp=amp_active,
+                    prepared_cache=val_cache,
+                )
+                val_history.append({"global_step": float(global_step), **val_metrics})
+
+        wall_sec = time.perf_counter() - t_start
+        steps_run = len(history)
+        denom_steps = max(1, steps_run)
+        total_step_sec = max(1e-6, total_data_sec + total_gpu_sec)
+        peak_vram_mb = (
+            float(torch.cuda.max_memory_allocated(device)) / (1024.0 * 1024.0) if nb_cuda else 0.0
         )
-        report["kmdl"] = {
-            "path": export_info["path"],
-            "sha256": export_info["sha256"],
-            "bytes": export_info["bytes"],
+        raw_ema_net = _unwrap_module(ema_matcher.net)
+        report: dict[str, Any] = {
+            "version": GLINT_MODEL_VERSION,
+            "preset": tcfg.preset,
+            "params": raw_ema_net.num_parameters(),
+            "fp16_mb": round(raw_ema_net.footprint_bytes_fp16() / (1024 * 1024), 3),
+            "init_checkpoint": init_info,
+            "data": {
+                "source": data_source,
+                "kpb2_train_files": len(kpb2_dataset) if kpb2_dataset is not None else 0,
+                "image_train_hdr_files": img_stats["train_hdr"],
+                "image_train_sdr_files": img_stats["train_sdr"],
+                "image_val_files": img_stats["val_files"],
+            },
+            "perf": {
+                "world_size": world_size,
+                "batch_size_per_gpu": bs,
+                "grad_accum_steps": grad_accum,
+                "effective_batch_size": bs * grad_accum * world_size,
+                "channels_last": use_channels_last,
+                "compiled": compiled_active,
+                "triton_ewa": bool(triton_available() and getattr(matcher.projector, "use_triton_ewa", False) and nb_cuda),
+                "gpu_data_synth": bool(use_gpu_synth),
+                "prefetch_batches": int(tcfg.prefetch_batches),
+                "image_cache_gb": float(tcfg.image_cache_gb),
+                "avg_step_ms": round(1000.0 * total_step_sec / denom_steps, 2),
+                "avg_data_ms": round(1000.0 * total_data_sec / denom_steps, 2),
+                "avg_gpu_ms": round(1000.0 * total_gpu_sec / denom_steps, 2),
+                "samples_per_sec": round((total_samples_seen * world_size) / total_step_sec, 2),
+                "peak_vram_mb": round(peak_vram_mb, 1),
+                "cache_warmup_sec": round(cache_warmup_sec, 2),
+            },
+            "fno_active_modes": [active_fno_y, active_fno_x],
+            "fno_total_modes": mcfg.fno_modes,
+            "warnings": warnings_list,
+            "val": val_metrics,
+            "steps_run": steps_run,
+            "skipped_nonfinite_steps": skipped_nonfinite,
+            "wall_sec": round(wall_sec, 2),
+            "last_loss": history[-1]["loss"] if history else 0.0,
+            "history": history,
+            "val_history": val_history,
         }
-    return ema_matcher, report
+        if is_main and tcfg.out_kmdl:
+            export_info = export_glint_to_kmdl(
+                raw_ema_net,
+                mcfg,
+                tcfg.out_kmdl,
+                dtype=tcfg.kmdl_dtype,
+                extra_metadata={"preset": tcfg.preset},
+            )
+            report["kmdl"] = {
+                "path": export_info["path"],
+                "sha256": export_info["sha256"],
+                "bytes": export_info["bytes"],
+            }
+        return ema_matcher, report
+    finally:
+        if owns_pg and torch.distributed.is_initialized():
+            torch.distributed.destroy_process_group()

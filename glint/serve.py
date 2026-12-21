@@ -814,16 +814,31 @@ def cli_main(argv: list[str] | None = None) -> int:
     tr.add_argument("--stage2", type=int, default=20)
     tr.add_argument("--stage3", type=int, default=20)
     tr.add_argument("--batch-size", type=int, default=1)
+    tr.add_argument("--grad-accum", type=int, default=1, help="Gradient accumulation microsteps per optimizer step")
+    tr.add_argument("--seq-frames", type=int, default=4, help="Frames per Stage-2 rollout sequence")
     tr.add_argument("--height", type=int, default=32)
     tr.add_argument("--width", type=int, default=32)
     tr.add_argument("--lr", type=float, default=3e-4)
+    tr.add_argument("--warmup-steps", type=int, default=0, help="Linear LR warmup optimizer steps")
+    tr.add_argument("--seed", type=int, default=42)
     tr.add_argument("--image-dir", action="append", default=None, help="HDR/EXR/PNG/JPG image folder or file (repeatable)")
     tr.add_argument("--kpb2-dir", action="append", default=None, help=".kpb2 bundle folder or file (repeatable)")
     tr.add_argument("--kpb2-mix", type=float, default=0.5, help="Fraction of batches drawn from .kpb2 when co-training with --image-dir")
     tr.add_argument("--hdr-weight", type=float, default=3.0, help="Relative sampling weight for true linear HDR over SDR")
     tr.add_argument("--init-checkpoint", default=None, help="Optional pretrained .kmdl or .pt checkpoint to fine-tune from")
     tr.add_argument("--rich-hdr", action="store_true", help="Use rich sunlit HDR procedural generator if no data attached")
+    tr.add_argument("--compile", action="store_true", help="Enable torch.compile on U-Net + wavelet loss (CUDA)")
+    tr.add_argument("--no-channels-last", action="store_true", help="Disable NHWC channels_last Tensor Core layout on CUDA")
+    tr.add_argument("--no-gpu-data-synth", action="store_true", help="Disable batched GPU physics data synthesis")
+    tr.add_argument("--no-amp", action="store_true", help="Disable FP16 AMP autocast on CUDA")
+    tr.add_argument("--prefetch-batches", type=int, default=2, help="Async CPU+CUDA stream prefetch depth")
+    tr.add_argument("--image-cache-gb", type=float, default=4.0, help="In-RAM FP16 image cache size in GiB")
+    tr.add_argument("--log-every", type=int, default=0, help="Print training telemetry every N optimizer steps")
+    tr.add_argument("--val-every", type=int, default=0, help="Run cached batched validation every N optimizer steps")
+    tr.add_argument("--ddp", action="store_true", help="Enable multi-GPU NCCL DDP (launch via torchrun)")
     tr.add_argument("--out", default="glint_nano.kmdl")
+    tr.add_argument("--out-pt", default=None, help="Optional FP32 EMA PyTorch checkpoint output path (.pt)")
+    tr.add_argument("--report-json", default=None, help="Optional JSON training report output path")
     tr.add_argument("--device", default="cpu")
 
     bm = sub.add_parser("benchmark", help="Run GLINT mathematical invariant & projector benchmarks")
@@ -871,7 +886,12 @@ def cli_main(argv: list[str] | None = None) -> int:
             httpd.server_close()
         return 0
     if args.cmd == "train":
-        from glint.train import TrainConfig, train_glint
+        from glint.train import TrainConfig, configure_kaggle_runtime, train_glint
+
+        world_sz = int(os.environ.get("WORLD_SIZE", "1")) if args.ddp else 1
+        rank = int(os.environ.get("RANK", "0")) if args.ddp else 0
+        if args.ddp or str(args.device).startswith("cuda"):
+            configure_kaggle_runtime(num_workers=max(1, world_sz))
 
         kpb2_files: list[Path] | None = None
         if args.kpb2_dir:
@@ -884,17 +904,30 @@ def cli_main(argv: list[str] | None = None) -> int:
                     found_kpb2.extend(sorted(p.rglob("*.kpb2")))
             kpb2_files = sorted(set(found_kpb2)) or None
 
-        _, report = train_glint(
+        ema_matcher, report = train_glint(
             TrainConfig(
                 preset=args.preset,
                 stage1_steps=args.stage1,
                 stage2_steps=args.stage2,
                 stage3_steps=args.stage3,
                 batch_size=args.batch_size,
+                grad_accum_steps=args.grad_accum,
+                seq_frames=args.seq_frames,
                 height=args.height,
                 width=args.width,
                 lr=args.lr,
+                warmup_steps=args.warmup_steps,
+                seed=args.seed,
                 rich_hdr_data=bool(args.rich_hdr),
+                use_amp=not bool(args.no_amp),
+                channels_last=not bool(args.no_channels_last),
+                use_compile=bool(args.compile),
+                gpu_data_synth=not bool(args.no_gpu_data_synth),
+                prefetch_batches=args.prefetch_batches,
+                image_cache_gb=args.image_cache_gb,
+                log_every=args.log_every,
+                val_every=args.val_every,
+                ddp=bool(args.ddp),
                 device=args.device,
                 out_kmdl=args.out,
                 init_checkpoint=args.init_checkpoint,
@@ -904,7 +937,28 @@ def cli_main(argv: list[str] | None = None) -> int:
             hdr_sampling_weight=args.hdr_weight,
             kpb2_mix_ratio=args.kpb2_mix,
         )
-        print(json.dumps(report, indent=2))
+        if rank == 0:
+            if args.out_pt:
+                pt_path = Path(args.out_pt)
+                pt_path.parent.mkdir(parents=True, exist_ok=True)
+                torch.save(
+                    {
+                        "preset": args.preset,
+                        "version": report["version"],
+                        "config": ema_matcher.cfg.to_dict(),
+                        "state_dict": {
+                            k: v.detach().cpu().contiguous()
+                            for k, v in ema_matcher.net.state_dict().items()
+                        },
+                    },
+                    pt_path,
+                )
+            if args.report_json:
+                rep_path = Path(args.report_json)
+                rep_path.parent.mkdir(parents=True, exist_ok=True)
+                rep_path.write_text(json.dumps(report), encoding="utf-8")
+            if not args.report_json:
+                print(json.dumps(report, indent=2))
         return 0
     if args.cmd == "benchmark":
         from glint.benchmarks import run_all_benchmarks
@@ -947,3 +1001,7 @@ def cli_main(argv: list[str] | None = None) -> int:
         print(json.dumps({k: v for k, v in summary.items() if k not in ("hdr_files", "sdr_files")}, indent=2))
         return 0
     return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(cli_main())
