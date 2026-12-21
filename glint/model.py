@@ -169,6 +169,29 @@ class MetricAdaResBlock(nn.Module):
         return x + self.conv2(F.silu(h))
 
 
+_compiler_disable = (
+    getattr(getattr(torch, "compiler", None), "disable", None)
+    or getattr(getattr(torch, "_dynamo", None), "disable", None)
+    or (lambda fn: fn)
+)
+
+
+def apply_channels_last_4d(module: nn.Module) -> nn.Module:
+    """Convert only 4D `nn.Conv2d` submodules to `channels_last` (NHWC) memory format.
+
+    PyTorch's `nn.Module.to(memory_format=torch.channels_last)` attempts to apply 4D
+    `channels_last` to 5D tensors as well, raising
+    `RuntimeError: required rank 4 tensor to use channels_last format` on 5D spectral
+    weights (`SpectralFnoBlock2d.w_x` / `w_y`). Converting `nn.Conv2d` submodules
+    preserves 5D FNO parameters in contiguous format while enabling NHWC Tensor Cores
+    across all 2D convolutions.
+    """
+    for sub in module.modules():
+        if isinstance(sub, nn.Conv2d):
+            sub.to(memory_format=torch.channels_last)
+    return module
+
+
 class SpectralFnoBlock2d(nn.Module):
     """Resolution-agnostic Factorized Group-AFNO global mixing block (Tran et al. ICLR 2023).
 
@@ -199,41 +222,57 @@ class SpectralFnoBlock2d(nn.Module):
         b, g, cg, s, m = x_ft.shape
         gm = g * m
         bs = b * s
-        # Rearrange to [G*M, B*S, Cg] and [G*M, Cg, Cg] for direct batched matmul.
-        xr = x_ft.real.permute(1, 4, 0, 3, 2).reshape(gm, bs, cg)
-        xi = x_ft.imag.permute(1, 4, 0, 3, 2).reshape(gm, bs, cg)
-        wr = w_ri[..., 0].permute(0, 3, 1, 2).reshape(gm, cg, cg)
-        wi = w_ri[..., 1].permute(0, 3, 1, 2).reshape(gm, cg, cg)
-        out_r = torch.bmm(xr, wr) - torch.bmm(xi, wi)
-        out_i = torch.bmm(xr, wi) + torch.bmm(xi, wr)
-        out_r = out_r.view(g, m, b, s, cg).permute(2, 0, 4, 3, 1)
-        out_i = out_i.view(g, m, b, s, cg).permute(2, 0, 4, 3, 1)
-        return torch.complex(out_r, out_i)
+        # Force FP32 inside autocast so `torch.bmm` never downcasts to FP16 -> ComplexHalf.
+        with torch.amp.autocast(device_type=x_ft.device.type, enabled=False):
+            # Rearrange to [G*M, B*S, Cg] and [G*M, Cg, Cg] for direct batched matmul.
+            xr = x_ft.real.float().permute(1, 4, 0, 3, 2).reshape(gm, bs, cg)
+            xi = x_ft.imag.float().permute(1, 4, 0, 3, 2).reshape(gm, bs, cg)
+            wr = w_ri[..., 0].float().permute(0, 3, 1, 2).reshape(gm, cg, cg)
+            wi = w_ri[..., 1].float().permute(0, 3, 1, 2).reshape(gm, cg, cg)
+            out_r = torch.bmm(xr, wr) - torch.bmm(xi, wi)
+            out_i = torch.bmm(xr, wi) + torch.bmm(xi, wr)
+            out_r = out_r.view(g, m, b, s, cg).permute(2, 0, 4, 3, 1).contiguous()
+            out_i = out_i.view(g, m, b, s, cg).permute(2, 0, 4, 3, 1).contiguous()
+            return torch.complex(out_r, out_i)
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        b, c, h, w = x.shape
+    @_compiler_disable
+    def _spectral_mix(self, x_norm: torch.Tensor) -> torch.Tensor:
+        b, c, h, w = x_norm.shape
         g = self.groups
         cg = c // g
+        with torch.amp.autocast(device_type=x_norm.device.type, enabled=False):
+            # `.reshape` safely handles `channels_last` (NHWC) feature maps without stride errors.
+            xg = x_norm.float().reshape(b, g, cg, h, w)
+
+            # 1D spectral mixing along width (X)
+            fx = torch.fft.rfft(xg, dim=-1, norm="ortho")
+            mx = min(self.modes, fx.shape[-1])
+            mixed_x = self._cmul_1d(fx[..., :mx], self.w_x[:, :, :, :mx])
+            if mx < fx.shape[-1]:
+                pad_x = mixed_x.new_zeros((*fx.shape[:-1], fx.shape[-1] - mx))
+                out_fx = torch.cat([mixed_x, pad_x], dim=-1)
+            else:
+                out_fx = mixed_x
+            spec_x = torch.fft.irfft(out_fx, n=w, dim=-1, norm="ortho")
+
+            # 1D spectral mixing along height (Y)
+            fy = torch.fft.rfft(xg.transpose(-2, -1), dim=-1, norm="ortho")
+            my = min(self.modes, fy.shape[-1])
+            mixed_y = self._cmul_1d(fy[..., :my], self.w_y[:, :, :, :my])
+            if my < fy.shape[-1]:
+                pad_y = mixed_y.new_zeros((*fy.shape[:-1], fy.shape[-1] - my))
+                out_fy = torch.cat([mixed_y, pad_y], dim=-1)
+            else:
+                out_fy = mixed_y
+            spec_y = torch.fft.irfft(out_fy, n=h, dim=-1, norm="ortho").transpose(-2, -1)
+
+            return (spec_x + spec_y).reshape(b, c, h, w)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
         x_norm = self.norm(x)
-        # `.reshape` safely handles `channels_last` (NHWC) feature maps without stride errors.
-        xg = x_norm.float().reshape(b, g, cg, h, w)
-
-        # 1D spectral mixing along width (X)
-        fx = torch.fft.rfft(xg, dim=-1, norm="ortho")
-        mx = min(self.modes, fx.shape[-1])
-        out_fx = torch.zeros_like(fx)
-        out_fx[..., :mx] = self._cmul_1d(fx[..., :mx], self.w_x[:, :, :, :mx].float())
-        spec_x = torch.fft.irfft(out_fx, n=w, dim=-1, norm="ortho")
-
-        # 1D spectral mixing along height (Y)
-        fy = torch.fft.rfft(xg.transpose(-2, -1), dim=-1, norm="ortho")
-        my = min(self.modes, fy.shape[-1])
-        out_fy = torch.zeros_like(fy)
-        out_fy[..., :my] = self._cmul_1d(fy[..., :my], self.w_y[:, :, :, :my].float())
-        spec_y = torch.fft.irfft(out_fy, n=h, dim=-1, norm="ortho").transpose(-2, -1)
-
-        spec = (spec_x + spec_y).reshape(b, c, h, w).to(dtype=x.dtype)
-        return x + F.silu(spec + self.bypass(x_norm))
+        bypass_out = self.bypass(x_norm)
+        spec = self._spectral_mix(x_norm).to(dtype=bypass_out.dtype)
+        return x + F.silu(spec + bypass_out)
 
 
 def pack_conditioning_tensors(
