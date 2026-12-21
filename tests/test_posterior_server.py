@@ -1,0 +1,188 @@
+"""End-to-end Posterior v2 (`/v2`) HTTP wire protocol tests for GLINT 0001."""
+
+from __future__ import annotations
+
+import json
+import threading
+import urllib.request
+from pathlib import Path
+
+import numpy as np
+
+from glint import kpb2
+from glint.serve import (
+    FRAMES_CONTENT_TYPE,
+    KPB2_CONTENT_TYPE,
+    VERSION_HEADER,
+    GlintPosteriorAdapter,
+    make_http_server,
+)
+from glint.spec import GLINT_POSTERIOR_PROTOCOL_VERSION, GlintConfig
+
+
+def _req(
+    base_url: str,
+    method: str,
+    path: str,
+    *,
+    body: bytes | None = None,
+    content_type: str | None = None,
+    key: str = "test-key",
+) -> tuple[int, bytes, dict[str, str]]:
+    headers = {
+        "Authorization": f"Bearer {key}",
+        VERSION_HEADER: str(GLINT_POSTERIOR_PROTOCOL_VERSION),
+    }
+    if content_type:
+        headers["Content-Type"] = content_type
+    req = urllib.request.Request(f"{base_url}{path}", data=body, headers=headers, method=method)
+    with urllib.request.urlopen(req, timeout=10) as resp:
+        return resp.status, resp.read(), dict(resp.headers.items())
+
+
+def _stream_c(continuity: str, paired_refs: list[dict] | None = None) -> dict:
+    return {
+        "camera": {
+            "pose": {"position_m": [0.0, 0.0, 0.0], "rotation_xyzw": [0.0, 0.0, 0.0, 1.0]},
+            "intrinsics": {"fx": 16.0, "fy": 16.0, "cx": 8.0, "cy": 8.0},
+        },
+        "clock": {
+            "time_flicks": 0,
+            "dt_flicks": 29_400_000,
+            "speed_ratio": 1.0,
+            "shot_id": "s1",
+            "continuity": continuity,
+        },
+        "lighting": {"lights": []},
+        "entities": [{"inst_id": 1}],
+        "paired_refs": paired_refs or [],
+        "policy": {
+            "mode": "forward",
+            "preserve_observed_min_precision": 5.0,
+            "use_metric_nyquist_gating": True,
+            "glint_nfe": 2,
+        },
+    }
+
+
+def test_posterior_v2_http_session_slabs_paired_refs_and_batch(tmp_path: Path) -> None:
+    adapter = GlintPosteriorAdapter(cfg=GlintConfig.nano(), device="cpu")
+    httpd = make_http_server(tmp_path / "srv", "127.0.0.1:0", adapter, api_key="test-key")
+    host, port = httpd.server_address[:2]
+    base_url = f"http://{host}:{port}"
+    th = threading.Thread(target=httpd.serve_forever, daemon=True)
+    th.start()
+    try:
+        # 1. GET /v2/capabilities
+        st, body, _ = _req(base_url, "GET", "/v2/capabilities")
+        assert st == 200
+        caps = json.loads(body)
+        assert caps["posterior"] == 2
+        assert caps["models"][0]["name"] == "glint"
+
+        # 2. PUT /v2/slabs/{sha256} for paired_ref (ref_rgb + ref_canonical_xyz + ref_mask)
+        w, h = 16, 16
+        ref_rgb = np.full((1, h, w, 3), 0.75, dtype=np.float16)
+        ref_xyz = np.zeros((1, h, w, 3), dtype=np.float32)
+        ref_mask = np.full((1, h, w, 1), 255, dtype=np.uint8)
+        raw_rgb = kpb2.pack_array("f16", ref_rgb)
+        raw_xyz = kpb2.pack_array("f32", ref_xyz)
+        raw_mask = kpb2.pack_array("u8", ref_mask)
+        sha_rgb = kpb2.sha256_hex(raw_rgb)
+        sha_xyz = kpb2.sha256_hex(raw_xyz)
+        sha_mask = kpb2.sha256_hex(raw_mask)
+        for sha, raw in ((sha_rgb, raw_rgb), (sha_xyz, raw_xyz), (sha_mask, raw_mask)):
+            st, _, _ = _req(base_url, "PUT", f"/v2/slabs/{sha}", body=raw, content_type="application/octet-stream")
+            assert st == 201
+            st, _, _ = _req(base_url, "HEAD", f"/v2/slabs/{sha}")
+            assert st == 200
+
+        pref = {
+            "entity_id": 1,
+            "size": [w, h],
+            "ref_rgb": sha_rgb,
+            "ref_canonical_xyz": sha_xyz,
+            "ref_mask": sha_mask,
+        }
+
+        # 3. POST /v2/sessions
+        st, body, _ = _req(
+            base_url,
+            "POST",
+            "/v2/sessions",
+            body=json.dumps({"model": "glint", "size": [w, h], "chunk_frames": 4, "paired_refs": [pref]}).encode(),
+            content_type="application/json",
+        )
+        assert st == 201
+        sid = json.loads(body)["session_id"]
+
+        # 4. Stream 2 frames (frame 0 cut, frame 1 continuous) with hard-locked left half!
+        direct = np.full((1, h, w, 3), 0.2, dtype=np.float16)
+        footage = np.full((1, h, w, 3), 0.9, dtype=np.float16)
+        precision = np.zeros((1, h, w, 1), dtype=np.float32)
+        precision[:, :, : w // 2, :] = 10.0  # hard observed left half
+        aniso = np.zeros((1, h, w, 3), dtype=np.float16)
+        aniso[:, :, :, 0] = 1.0
+        aniso[:, :, :, 2] = 1.0
+        canon = np.zeros((1, h, w, 3), dtype=np.float32)
+        ent = np.ones((1, h, w, 1), dtype=np.uint32)
+
+        def make_frame(seq_id: int, cont: str) -> bytes:
+            return kpb2.encode(
+                "request",
+                {"stream_c": _stream_c(cont, [pref])},
+                [
+                    {"name": "direct_radiance", "dtype": "f16", "shape": [1, h, w, 3], "data": direct},
+                    {"name": "footage_rgb", "dtype": "f16", "shape": [1, h, w, 3], "data": footage},
+                    {"name": "precision", "dtype": "f32", "shape": [1, h, w, 1], "data": precision},
+                    {"name": "anisotropy", "dtype": "f16", "shape": [1, h, w, 3], "data": aniso},
+                    {"name": "canonical_xyz", "dtype": "f32", "shape": [1, h, w, 3], "data": canon},
+                    {"name": "entity_id", "dtype": "u32", "shape": [1, h, w, 1], "data": ent},
+                ],
+                seq_id=seq_id,
+                continuity=cont,
+            )
+
+        req_body = make_frame(0, "cut") + make_frame(1, "continuous")
+        st, resp_body, _ = _req(
+            base_url,
+            "POST",
+            f"/v2/sessions/{sid}/stream",
+            body=req_body,
+            content_type=FRAMES_CONTENT_TYPE,
+        )
+        assert st == 200
+        responses = kpb2.split(resp_body, expected_kind="response")
+        assert len(responses) == 2
+        for idx, resp in enumerate(responses):
+            assert resp.seq_id == idx
+            assert resp.manifest["observed_consistency_rms"] == 0.0
+            assert resp.manifest["extra"]["glint"]["paired_refs_used"] == 1
+            out_rgb = resp.array("hdr_linear_rgb")
+            # Bit-exact observed lock on left half!
+            assert np.array_equal(out_rgb[:, :, : w // 2, :].view(np.uint16), footage[:, :, : w // 2, :].view(np.uint16))
+
+        # 5. DELETE /v2/sessions/{id}
+        st, body, _ = _req(base_url, "DELETE", f"/v2/sessions/{sid}")
+        assert st == 200
+        assert json.loads(body)["frames"] == 2
+
+        # 6. POST /v2/posterior batch `.kpb2` file
+        batch_file = kpb2.encode(
+            "file",
+            {"frames": 2, "size": [w, h], "stream_c": [_stream_c("cut"), _stream_c("continuous")]},
+            [
+                {"name": "direct_radiance", "dtype": "f16", "shape": [2, h, w, 3], "data": np.repeat(direct, 2, axis=0)},
+                {"name": "footage_rgb", "dtype": "f16", "shape": [2, h, w, 3], "data": np.repeat(footage, 2, axis=0)},
+                {"name": "precision", "dtype": "f32", "shape": [2, h, w, 1], "data": np.repeat(precision, 2, axis=0)},
+            ],
+        )
+        st, out_file_bytes, _ = _req(
+            base_url, "POST", "/v2/posterior?model=glint", body=batch_file, content_type=KPB2_CONTENT_TYPE
+        )
+        assert st == 200
+        out_c = kpb2.parse(out_file_bytes, expected_kind="file")
+        assert out_c.array("hdr_linear_rgb").shape == (2, h, w, 3)
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
