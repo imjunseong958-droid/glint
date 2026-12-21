@@ -1156,8 +1156,8 @@ def apply_homography_grids_batched(
 ) -> torch.Tensor:
     """Apply precomputed batched supersampled homography capture & reprojection on `[B, 3, H, W]`."""
     b, c, h, w = target_rgb.shape
-    # Chunk tap dimension when B * n_taps is large so peak VRAM stays tiny while launching 1-4 kernels.
-    tap_chunk = max(1, min(n_taps, max(1, 64 // max(1, b))))
+    # Chunk tap dimension when B * n_taps is large so peak VRAM stays tiny (~100 MB) while launching 1-4 kernels.
+    tap_chunk = max(1, min(n_taps, max(1, 128 // max(1, b))))
     anchor_acc = torch.zeros_like(target_rgb)
     for t0 in range(0, n_taps, tap_chunk):
         t1 = min(n_taps, t0 + tap_chunk)
