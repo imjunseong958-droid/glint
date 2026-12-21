@@ -38,6 +38,9 @@ pytest -v
 # Run quantitative mathematical, sunlit HDR passband, & GN retraction benchmarks
 glint benchmark --size 48
 
+# Fetch CC0 Linear HDRIs + PBR albedo textures via keyless public APIs (Poly Haven, ambientCG, etc.)
+glint fetch-data --out-dir ./hdris --sources polyhaven_hdris,ambientcg_hdris,polyhaven_textures
+
 # Stage 1 pretrain on real HDR/EXR/PNG/JPG folders (zero manual labels)
 glint train --preset base --image-dir ./hdris --height 256 --width 256 --batch-size 4 --stage1 400 --stage2 120 --stage3 120 --device cuda --out glint_base.kmdl
 
@@ -48,4 +51,7 @@ glint train --preset base --init-checkpoint glint_base.kmdl --kpb2-dir ./kerf_kp
 glint serve --data /tmp/glint-data --listen 127.0.0.1:8191 --preset base --kmdl glint_base.kmdl
 ```
 
-For dual-GPU cloud training, upload [`notebooks/glint_kaggle_suite.ipynb`](notebooks/glint_kaggle_suite.ipynb) to Kaggle with **Accelerator: GPU T4 x2**, **Internet: ON**, and a read-only GitHub PAT stored in Kaggle Secrets as `GITHUB_TOKEN` (trains `GLINT 0002 Base` on `cuda:0` and `GLINT 0002 Nano` on `cuda:1` in parallel at `256×256`, auto-discovers attached Linear HDR `.hdr`/`.exr`/`.pfm`/`.npy` datasets, SDR `.png`/`.jpg` datasets, `.kpb2` bundles, and optional Phase-1 `glint_{tier}.{pt,kmdl}` checkpoints for fine-tuning under `/kaggle/input`, runs held-out HDR benchmarks, and exports verified FP16 `.kmdl` capsules).
+For dual-GPU cloud training, upload [`notebooks/glint_kaggle_suite.ipynb`](notebooks/glint_kaggle_suite.ipynb) to Kaggle with **Accelerator: GPU T4 x2**, **Internet: ON**, and a read-only GitHub PAT stored in Kaggle Secrets as `GITHUB_TOKEN`. No manual Kaggle **Add Input** dataset selection is required: when no external dataset is attached under `/kaggle/input`, Cell 1 automatically fetches CC0 linear HDRIs and photoscanned PBR albedo textures via keyless public APIs (**Powered by [Poly Haven](https://polyhaven.com)**, **[ambientCG](https://ambientcg.com)**, and optional Hugging Face `leodriesch/open-hdri-1k` / Openverse CC0) into `/tmp/glint_open_data`, trains `GLINT 0002 Base` on `cuda:0` and `GLINT 0002 Nano` on `cuda:1` in parallel at `256×256`, runs held-out HDR benchmarks, and exports verified FP16 `.kmdl` capsules. Any `.kpb2` bundles, local HDR/SDR folders, or Phase-1 `glint_{tier}.{pt,kmdl}` fine-tuning checkpoints attached under `/kaggle/input` are still auto-discovered automatically.
+
+> **Open Asset Credits**: Live API pretraining data uses CC0 1.0 assets powered by [Poly Haven](https://polyhaven.com) (free and CC0 thanks to donations: https://polyhaven.com/support-us) and [ambientCG](https://ambientcg.com).
+

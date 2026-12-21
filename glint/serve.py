@@ -834,6 +834,27 @@ def cli_main(argv: list[str] | None = None) -> int:
     exp.add_argument("--dtype", default="f16", choices=["f16", "f32"])
     exp.add_argument("--out", required=True)
 
+    fd = sub.add_parser(
+        "fetch-data",
+        help="Download CC0 HDRIs and PBR albedo textures via keyless public APIs (Poly Haven, ambientCG, HF open-hdri-1k, Openverse)",
+    )
+    fd.add_argument("--out-dir", default="./open_hdr_data", help="Destination cache directory")
+    fd.add_argument(
+        "--sources",
+        default="polyhaven_hdris,ambientcg_hdris,polyhaven_textures",
+        help="Comma-separated sources: polyhaven_hdris,polyhaven_textures,ambientcg_hdris,ambientcg_materials,hf_open_hdri,openverse_cc0",
+    )
+    fd.add_argument(
+        "--counts",
+        default=None,
+        help="Optional per-source limits as source=N,source2=M (e.g. polyhaven_hdris=48,ambientcg_hdris=16)",
+    )
+    fd.add_argument("--hdri-res", default="2k", choices=["1k", "2k", "4k"], help="Preferred HDRI resolution")
+    fd.add_argument("--tex-res", default="1k", choices=["1k", "2k", "4k"], help="Preferred PBR texture resolution")
+    fd.add_argument("--hdri-format", default="hdr", choices=["hdr", "exr"], help="Preferred HDRI file format")
+    fd.add_argument("--workers", type=int, default=8, help="Concurrent download workers")
+    fd.add_argument("--seed", type=int, default=42, help="Deterministic stratified sampling seed")
+
     args = parser.parse_args(argv)
     if args.cmd == "serve":
         adapter = GlintPosteriorAdapter(
@@ -895,5 +916,34 @@ def cli_main(argv: list[str] | None = None) -> int:
         matcher = GlintFlowMatcher(cfg)
         info = export_glint_to_kmdl(matcher.net, cfg, args.out, dtype=args.dtype)
         print(json.dumps({"path": info["path"], "sha256": info["sha256"], "bytes": info["bytes"]}, indent=2))
+        return 0
+    if args.cmd == "fetch-data":
+        from glint.open_datasets import OpenFetchConfig, fetch_open_training_data
+
+        sources = tuple(s.strip() for s in str(args.sources).split(",") if s.strip())
+        counts: dict[str, int] = {}
+        if args.counts:
+            for pair in str(args.counts).split(","):
+                pair = pair.strip()
+                if not pair:
+                    continue
+                if "=" not in pair:
+                    raise SystemExit(f"Invalid --counts entry {pair!r}; expected source=N")
+                k, v = pair.split("=", 1)
+                counts[k.strip()] = int(v.strip())
+        summary = fetch_open_training_data(
+            OpenFetchConfig(
+                cache_dir=args.out_dir,
+                sources=sources,
+                counts=counts or None,
+                hdri_resolution=args.hdri_res,
+                texture_resolution=args.tex_res,
+                hdri_format=args.hdri_format,
+                max_workers=args.workers,
+                seed=args.seed,
+                verbose=True,
+            )
+        )
+        print(json.dumps({k: v for k, v in summary.items() if k not in ("hdr_files", "sdr_files")}, indent=2))
         return 0
     return 1
