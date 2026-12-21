@@ -24,6 +24,8 @@ import re
 from pathlib import Path
 from typing import Any
 
+os.environ.setdefault("OPENCV_IO_ENABLE_OPENEXR", "1")
+
 import numpy as np
 import torch
 import torch.nn.functional as F

@@ -10,4 +10,5 @@ build/
 *.pth
 *.kmdl
 *.kpb2
+.cache/
 .DS_Store

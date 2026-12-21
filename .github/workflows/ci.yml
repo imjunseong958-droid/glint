@@ -22,13 +22,16 @@ jobs:
           python-version: "3.13"
       - name: Install numpy only (no PyTorch)
         run: python -m pip install --upgrade pip && pip install numpy
-      - name: Verify zero-torch glint.spec and glint.kpb2
+      - name: Verify zero-torch glint.spec, glint.kpb2, and glint.open_datasets
         run: |
           PYTHONPATH=. python -c "
           import sys
           import numpy as np
           from glint import GLINT_MODEL_VERSION, GlintConfig, kpb2
+          from glint.open_datasets import OPEN_SOURCE_CATALOG, OpenFetchConfig
           assert 'torch' not in sys.modules
+          assert 'polyhaven_hdris' in OPEN_SOURCE_CATALOG
+          assert OpenFetchConfig().hdri_format == 'hdr'
           for name in ('nano', 'base', 'pro'):
               cfg = GlintConfig.preset(name)
               assert GlintConfig.from_dict(cfg.to_dict()) == cfg
@@ -36,7 +39,7 @@ jobs:
           blob = kpb2.encode('request', {'stream_c': {}}, [{'name': 'direct_radiance', 'dtype': 'f16', 'shape': [1, 4, 4, 3], 'data': arr}])
           c = kpb2.parse(blob, expected_kind='request')
           assert c.array('direct_radiance').shape == (1, 4, 4, 3)
-          print(f'Zero-torch GLINT {GLINT_MODEL_VERSION} spec + kpb2 verified!')
+          print(f'Zero-torch GLINT {GLINT_MODEL_VERSION} spec + kpb2 + open_datasets verified!')
           "
 
   invariants:
@@ -68,4 +71,4 @@ jobs:
         env:
           OMP_NUM_THREADS: "2"
           MKL_NUM_THREADS: "2"
-        run: pytest -v --tb=short tests/test_glint_invariants.py tests/test_posterior_server.py
+        run: pytest -v --tb=short tests/test_glint_invariants.py tests/test_posterior_server.py tests/test_open_datasets.py
