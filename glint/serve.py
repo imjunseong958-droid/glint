@@ -237,7 +237,8 @@ class GlintPosteriorAdapter:
         precision_t = self._decode_tensor(tensors, "precision", height, width, 1)
         anisotropy_t = self._decode_tensor(tensors, "anisotropy", height, width, 3)
         motion_bwd_t = self._decode_tensor(tensors, "motion_bwd", height, width, 2)
-        disocc_t = self._decode_tensor(tensors, "disocclusion", height, width, 1)
+        # Of what is remembered, which a cut leaves nothing of: 0 there, as in training.
+        disocc_t = None if flushed else self._decode_tensor(tensors, "disocclusion", height, width, 1)
         canon_t = self._decode_tensor(tensors, "canonical_xyz", height, width, 3)
         entity_t = self._decode_tensor(tensors, "entity_id", height, width, 1, dtype=torch.long)
 

@@ -595,6 +595,14 @@ class Kpb2SequenceDataset(Dataset):
         if info["aniso_weighted"]:
             anisotropy_t = normalize_anisotropy_by_precision(anisotropy_t, precision_t)
 
+        continuity = str((sc.get("clock") or {}).get("continuity", "continuous"))
+        disocclusion = frame_tensor("disocclusion")
+        if disocclusion is not None and continuity in ("cut", "seek"):
+            # Kerf says all of such a frame is newly uncovered. The memory is dropped whole there
+            # by `continuity`, and the net is told 0, as every other source of frames has it: else
+            # files of one frame would teach it that everything is always new.
+            disocclusion = torch.zeros_like(disocclusion)
+
         return {
             "direct_radiance": frame_tensor("direct_radiance"),
             "indirect_diffuse": frame_tensor("indirect_diffuse"),
@@ -610,13 +618,13 @@ class Kpb2SequenceDataset(Dataset):
             "precision": precision_t,
             "anisotropy": anisotropy_t,
             "motion_bwd": frame_tensor("motion_bwd"),
-            "disocclusion": frame_tensor("disocclusion"),
+            "disocclusion": disocclusion,
             "canonical_xyz": frame_tensor("canonical_xyz"),
             "entity_id": frame_tensor("entity_id", dtype=torch.long),
             "_max_entity_id": info["max_entity_id"],
             "paired_refs": paired_refs,
             "mode_id": torch.tensor([MODE_TO_ID.get(mode, 0)], dtype=torch.long),
-            "continuity": str((sc.get("clock") or {}).get("continuity", "continuous")),
+            "continuity": continuity,
             "preserve_threshold": policy.get("preserve_observed_min_precision"),
             "y_obs_already_filtered": bool(policy.get("y_obs_already_filtered", False)),
             "role": role,

@@ -665,7 +665,10 @@ class MetricNyquistOrthogonalProjector(nn.Module):
             else torch.zeros_like(lam_min, dtype=torch.bool)
         )
         if preserve_threshold is not None and precision is not None:
-            hard_obs = prec >= float(preserve_threshold)
+            # Kerf's threshold is an f64, the least of them above 0 to keep every observed pixel:
+            # one that rounds to 0 here must not keep those of precision 0, where nothing was seen.
+            least = float(preserve_threshold)
+            hard_obs = prec >= (max(least, torch.finfo(prec.dtype).tiny) if least > 0.0 else least)
             hard_lock = hard_obs & (~sub_nyquist)
         else:
             hard_obs = torch.zeros_like(prec, dtype=torch.bool)

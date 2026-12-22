@@ -383,3 +383,94 @@ def test_served_frames_get_the_input_the_net_is_trained_on(monkeypatch, mode) ->
         assert there.any() and off.mean().item() < 0.01
         # Tensors travel as f16, so they agree to its rounding.
         assert (seen[-1] - trained).abs().max().item() < 5e-3
+
+
+def test_a_frame_of_kerf_moves_the_memory_and_a_cut_is_not_all_uncovered(monkeypatch, tmp_path) -> None:
+    """Kerf's `motion_bwd` and `disocclusion`: NaN and 1 at a first frame, and then real."""
+    import glint.serve as serve
+    from glint.data import Kpb2SequenceDataset
+    from glint.model import warp_feature_backward
+
+    w, h = 16, 8
+    ramp = np.broadcast_to(np.linspace(0.2, 0.9, w, dtype=np.float32)[None, :, None], (h, w, 3))
+    direct = np.stack([ramp, np.roll(ramp, 2, axis=1)]).astype(np.float16)
+    motion = np.full((2, h, w, 2), np.nan, dtype=np.float16)
+    motion[1] = (-2.0, 0.0)
+    uncovered = np.ones((2, h, w, 1), dtype=np.float16)
+    uncovered[1] = 0.0
+    uncovered[1, :, :2] = 1.0
+    arrays = {"direct_radiance": direct, "motion_bwd": motion, "disocclusion": uncovered}
+    path = tmp_path / "moving.kpb2"
+    path.write_bytes(
+        kpb2.encode(
+            "file",
+            {"frames": 2, "size": [w, h], "stream_c": [_stream_c("seek"), _stream_c("continuous")]},
+            [
+                {"name": name, "dtype": "f16", "shape": list(array.shape), "data": array}
+                for name, array in arrays.items()
+            ],
+        )
+    )
+    first, then = Kpb2SequenceDataset([path])[0]
+    assert float(first["disocclusion"].abs().max()) == 0.0
+    assert torch.equal(then["disocclusion"][0, 0, :, :2], torch.ones(h, 2))
+    moved = warp_feature_backward(first["direct_radiance"], then["motion_bwd"], then["disocclusion"])
+    assert torch.allclose(moved[..., 2:], then["direct_radiance"][..., 2:], atol=1e-3)
+    assert float(moved[..., :2].abs().max()) == 0.0
+
+    # The server tells the net what the file reader does, and moves its memory as far.
+    told: list[torch.Tensor | None] = []
+    warps: list[tuple[torch.Tensor, torch.Tensor]] = []
+    pack, warp = serve.pack_conditioning_tensors, serve.warp_feature_backward
+    monkeypatch.setattr(
+        serve,
+        "pack_conditioning_tensors",
+        lambda *args, **kwargs: (told.append(kwargs["disocclusion"]), pack(*args, **kwargs))[1],
+    )
+    monkeypatch.setattr(
+        serve,
+        "warp_feature_backward",
+        lambda mem, by, new: (warps.append((by, new)), warp(mem, by, new))[1],
+    )
+    adapter = GlintPosteriorAdapter(cfg=GlintConfig.nano(), device="cpu")
+    state = adapter.new_state()
+    for t, continuity in enumerate(("seek", "continuous")):
+        frame = {
+            name: (
+                {"name": name, "dtype": "f16", "shape": [1, *array.shape[1:]]},
+                kpb2.pack_array("f16", array[t : t + 1]),
+            )
+            for name, array in arrays.items()
+        }
+        adapter.step(state, _stream_c(continuity), continuity, (w, h), frame)
+    assert told[0] is None and torch.equal(told[1], then["disocclusion"])
+    assert len(warps) == 1 and torch.equal(warps[0][0], then["motion_bwd"])
+
+
+@pytest.mark.parametrize("least", [2.2250738585072014e-308, 0.5])
+def test_only_what_was_filmed_is_kept_at_the_least_precision_kerf_can_ask(least: float) -> None:
+    """Kerf's `EVERY_OBSERVED_PIXEL` is the least f64 above 0, which an f32 rounds to 0."""
+    w, h = 16, 8
+    drawn = np.full((1, h, w, 3), 0.2, dtype=np.float16)
+    footage = np.full((1, h, w, 3), 0.9, dtype=np.float16)
+    precision = np.zeros((1, h, w, 1), dtype=np.float32)  # 0 where a mesh is over the footage.
+    precision[:, :, : w // 2] = 1.0
+    tensors = {
+        name: (
+            {"name": name, "dtype": dtype, "shape": list(array.shape)},
+            kpb2.pack_array(dtype, array),
+        )
+        for name, dtype, array in (
+            ("direct_radiance", "f16", drawn),
+            ("footage_rgb", "f16", footage),
+            ("precision", "f32", precision),
+        )
+    }
+    stream_c = {"policy": {"mode": "forward", "preserve_observed_min_precision": least}}
+    adapter = GlintPosteriorAdapter(cfg=GlintConfig.nano(), device="cpu")
+    made, _, said = adapter.step(adapter.new_state(), stream_c, "cut", (w, h), tensors)
+    assert said["glint"]["preserved_pixels"] == h * w // 2
+    rgb = np.frombuffer(made[0]["data"], "<f2").reshape(1, h, w, 3)
+    assert np.array_equal(rgb[:, :, : w // 2], footage[:, :, : w // 2])
+    # What the engine drew there is still there.
+    assert np.abs(rgb[:, :, w // 2 + 2 :].astype(np.float32) - 0.2).max() < 0.1
