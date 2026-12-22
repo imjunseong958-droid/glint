@@ -89,7 +89,9 @@ class GlintPosteriorAdapter:
         *,
         kmdl_path: str | Path | None = None,
         device: str | torch.device | None = None,
+        amp: bool = False,
     ) -> None:
+        self.amp = bool(amp)  # The net in half precision, on CUDA.
         dev_str = str(device) if device is not None else ("cuda" if torch.cuda.is_available() else "cpu")
         self.device = torch.device(dev_str)
         self.checkpoint_loaded = False
@@ -344,6 +346,7 @@ class GlintPosteriorAdapter:
             noise_scale=noise_scale,
             raw_noise_pair=warped_noise,
             return_raw_noise=True,
+            use_amp=self.amp,
         )
 
         if continuity not in ("drag_preview", "edit_delta"):
@@ -821,6 +824,7 @@ def cli_main(argv: list[str] | None = None) -> int:
     srv.add_argument("--preset", default="research", help=f"The size of an untrained model: {sizes}")
     srv.add_argument("--kmdl", default=None, help="Optional trained .kmdl capsule path")
     srv.add_argument("--device", default=None, help="cpu or cuda")
+    srv.add_argument("--amp", action="store_true", help="The net in half precision, on CUDA")
     srv.add_argument("--key", default=None, help="Optional Bearer API key")
 
     tr = sub.add_parser("train", help="Run 3-stage GLINT curriculum training")
@@ -851,7 +855,7 @@ def cli_main(argv: list[str] | None = None) -> int:
     tr.add_argument("--prefetch-batches", type=int, default=2, help="Async CPU+CUDA stream prefetch depth")
     tr.add_argument("--image-cache-gb", type=float, default=4.0, help="In-RAM FP16 image cache size in GiB")
     tr.add_argument("--log-every", type=int, default=0, help="Print training telemetry every N optimizer steps")
-    tr.add_argument("--val-every", type=int, default=0, help="Run cached batched validation every N optimizer steps")
+    tr.add_argument("--val-every", type=int, default=0, help="Score the net every N optimizer steps, and write its errors beside --out as .curve.jsonl")
     tr.add_argument("--ddp", action="store_true", help="Enable multi-GPU NCCL DDP (launch via torchrun)")
     tr.add_argument("--out", default="glint_research.kmdl")
     tr.add_argument("--out-pt", default=None, help="Optional FP32 EMA PyTorch checkpoint output path (.pt)")
@@ -860,6 +864,26 @@ def cli_main(argv: list[str] | None = None) -> int:
 
     bm = sub.add_parser("benchmark", help="Run GLINT mathematical invariant & projector benchmarks")
     bm.add_argument("--size", type=int, default=64)
+
+    be = sub.add_parser(
+        "bench", help="Score trained models by the measures papers report, time them, and draw it as a page"
+    )
+    be.add_argument("--kmdl", action="append", required=True, help="A trained model (repeatable)")
+    be.add_argument(
+        "--held-dir", action="append", default=[], help=".kpb2 files to score on, called by the folder (repeatable)"
+    )
+    be.add_argument(
+        "--traced-dir",
+        action="append",
+        default=[],
+        help="The same scenes with targets of a few paths, to score beside the models, by the folder's name",
+    )
+    be.add_argument(
+        "--resolutions", default="720p,1080p,1440p,4K", help="Comma-separated, also <W>x<H>; empty for no timing"
+    )
+    be.add_argument("--seconds", type=float, default=2.0, help="How long each is timed for at the least")
+    be.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
+    be.add_argument("--out", default="./bench", help="The folder of report.html and bench.json")
 
     exp = sub.add_parser("export", help="Export a fresh preset .kmdl v2 capsule")
     exp.add_argument("--preset", default="research", help=f"Its size: {sizes}")
@@ -940,9 +964,31 @@ def cli_main(argv: list[str] | None = None) -> int:
         for row in said["sizes"]:
             print(json.dumps(row), flush=True)
         return 0
+    if args.cmd == "bench":
+        from glint.bench import bench
+        from glint.report import page
+
+        said, looks = bench(
+            args.kmdl,
+            {Path(folder).name: sorted(Path(folder).rglob("*.kpb2")) for folder in args.held_dir},
+            traced={
+                Path(folder).name.replace("_", " "): {p.name: p for p in Path(folder).rglob("*.kpb2")}
+                for folder in args.traced_dir
+            },
+            resolutions=[name for name in args.resolutions.split(",") if name],
+            device=args.device,
+            seconds=args.seconds,
+            told=lambda row: print(json.dumps(row), flush=True),
+        )
+        out = Path(args.out)
+        out.mkdir(parents=True, exist_ok=True)
+        (out / "bench.json").write_text(json.dumps(said, indent=2), encoding="utf-8")
+        (out / "report.html").write_text(page(said, looks), encoding="utf-8")
+        print(f"{out / 'report.html'}", flush=True)
+        return 0
     if args.cmd == "serve":
         adapter = GlintPosteriorAdapter(
-            cfg=GlintConfig.preset(args.preset), kmdl_path=args.kmdl, device=args.device
+            cfg=GlintConfig.preset(args.preset), kmdl_path=args.kmdl, device=args.device, amp=args.amp
         )
         httpd = make_http_server(args.data, args.listen, adapter, api_key=args.key)
         host, port = httpd.server_address[:2]
