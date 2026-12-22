@@ -49,32 +49,42 @@ glint benchmark --size 48
 # your own can go beside them
 glint make-rooms --out-dir ./rooms --count 400 --frames 8
 
-# The data to train on: what a live Kerf session sends the model, and a path-traced target beside it
-kerf posterior dataset rooms/* --each 8 --scale 0.5 --target across=2,paths=64 -o kerf_kpb2
+# The data to train on: what a live Kerf session sends the model, and a path-traced target beside
+# it. An hour on four CPU cores. The Kerf that makes it is to be the one the model will serve:
+# files from before industrial-kerf#880 have no motion_bwd, and are to be made again
+kerf posterior dataset rooms/* --each 8 --scale 0.5 --target across=2,paths=4 -o kerf_kpb2
 
-# Pictures to mix in for texture: CC0 linear HDRIs + PBR albedo textures via keyless public APIs
+# Pictures, for texture and footage: CC0 linear HDRIs + PBR albedo textures via keyless public APIs
 glint fetch-data --out-dir ./hdris --sources polyhaven_hdris,ambientcg_hdris,polyhaven_textures
 
-# Train on both, 7 batches of 10 from Kerf
-glint train --preset scaled --kpb2-dir ./kerf_kpb2 --image-dir ./hdris --kpb2-mix 0.7 --height 256 --width 256 --batch-size 4 --stage1 400 --stage2 120 --stage3 120 --device cuda --out glint_scaled.kmdl
-
-# Go on from a checkpoint (.kmdl/.pt) with more Kerf files
-glint train --preset scaled --init-checkpoint glint_scaled.kmdl --kpb2-dir ./kerf_kpb2 --image-dir ./hdris --kpb2-mix 0.7 --lr 1e-4 --height 256 --width 256 --batch-size 4 --device cuda --out glint_scaled_ft.kmdl
+# Pictures first, then Kerf's files from there; the steps are for a trial, more are better
+glint train --preset research --image-dir ./hdris --height 256 --width 256 --batch-size 16 --stage1 400 --stage2 120 --stage3 120 --device cuda --out glint_pictures.kmdl --out-pt glint_pictures.pt
+glint train --init-checkpoint glint_pictures.pt --kpb2-dir ./kerf_kpb2 --batch-size 16 --stage1 800 --stage2 240 --stage3 240 --device cuda --out glint_research.kmdl
 
 # Serve Posterior v2 (/v2) for Industrial Kerf (`protocol: "posterior-v2"`)
-glint serve --data /tmp/glint-data --listen 127.0.0.1:8191 --preset scaled --kmdl glint_scaled.kmdl
+glint serve --data /tmp/glint-data --listen 127.0.0.1:8191 --kmdl glint_research.kmdl
 ```
 
-**What to train on.** Pictures teach texture, not light. A picture is its own target and its own light, cut out of a panorama, so the net never sees a scene's reflected light, normals, depth or materials. Mean error against a path-traced target, as a share of its light, on 10 Kerf rooms no net was trained on (the research model, 400 stage-1 steps, 128×72, CPU, two seeds):
+Once the research model says the data is right, `--preset scaled` trains the large one the same way.
 
-| Trained on | Error |
-|---|---|
-| Nothing: the engine's own picture | 3.65% |
-| 24 HDRIs | 5.29%, 4.87% |
-| 40 Kerf rooms | 3.21%, 3.29% |
-| Both, 7 batches of 10 from Kerf | 3.22%, 3.11% |
+**What to train on.** Kerf's files teach light. Pictures teach texture and footage, not light: a picture is its own target and its own light, cut out of a panorama, so the net never sees a scene's reflected light, normals, depth or materials. Mean error against a path-traced target, as a share of its light, on Kerf scenes no net was trained on (the research model, 800 stage-1 steps in all, one frame a scene, 128×72, CPU; two numbers are two seeds):
 
-This is a short run of a small net on plain rooms without footage: it says which data to use, not how good a trained model is.
+| Trained on | 24 rooms | 40 with every light | 10 under a sky |
+|---|---|---|---|
+| Nothing: the engine's own picture | 4.52% | 4.26% | 2.94% |
+| 440 Kerf scenes | 3.46%, 3.50% | 3.22%, 3.25% | 3.06%, 3.08% |
+| 160 Kerf scenes | 3.52% | 3.32% | 2.98% |
+| 40 Kerf scenes | 3.86% | 3.53% | 3.11% |
+| Pictures for half the steps, then 440 Kerf scenes | 3.60%, 3.63% | 3.38%, 3.41% | 3.05%, 3.12% |
+| Pictures for half the steps, then 40 Kerf scenes | 3.78%, 3.70% | 3.57%, 3.44% | 3.36%, 3.10% |
+| Both at once, 7 batches of 10 from Kerf's 440 | 3.84%, 3.88% | 3.53%, 3.59% | 3.12%, 3.21% |
+
+- **Pictures first, not both at once.** Mixed in, they spoil the light most. Before Kerf's files they cost little, and nothing where there are few of those. For light alone, leave them out.
+- **`paths=4` is enough.** Targets four times as clean (`paths=16`) taught 160 rooms no better: 3.52% and 3.58%, against 3.53% and 3.55%.
+- **Every light has to be there.** Trained on rooms without smoke or skin, a net is worse than the engine where those are: 4.46% and 4.52% of the light there, against the engine's 4.13%. With them it is 3.70% and 4.11%.
+- **Size does not show in so short a run.** 0.4, 0.9 and 3.5 million parameters came within 0.1% of each other.
+
+What this does not say: under a sky no net here beat the engine yet. Nothing here measured texture, footage, or how steady a sequence is, and so not what pictures are worth there.
 
 For dual-GPU cloud training, upload [`notebooks/glint_kaggle_suite.ipynb`](notebooks/glint_kaggle_suite.ipynb) to Kaggle with **Accelerator: GPU T4 x2**, **Internet: ON**, and a read-only GitHub PAT stored in Kaggle Secrets as `GITHUB_TOKEN`. Attach a dataset of Kerf's `.kpb2` files with **Add Input**: it is what teaches the net light. When nothing is attached under `/kaggle/input`, the notebook still runs, on pictures alone: Cell 1 fetches CC0 linear HDRIs and photoscanned PBR albedo textures via keyless public APIs (**Powered by [Poly Haven](https://polyhaven.com)**, **[ambientCG](https://ambientcg.com)**, and optional Hugging Face `leodriesch/open-hdri-1k` / Openverse CC0) into `/tmp/glint_open_data`, trains the research model on both GPUs at `256×256` (`TRAIN_SIZES` adds the scaled one), runs held-out HDR benchmarks, and exports verified FP16 `.kmdl` capsules. Any `.kpb2` bundles, local HDR/SDR folders, or Phase-1 `glint_{size}.{pt,kmdl}` fine-tuning checkpoints attached under `/kaggle/input` are still auto-discovered automatically.
 
