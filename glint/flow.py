@@ -606,6 +606,10 @@ class GlintFlowMatcher(nn.Module):
             else:
                 x = x + dt * v0
 
+        walled, open_sky = self.cfg.trust
+        if (walled, open_sky) != (1.0, 1.0):
+            share = gates.get("open")
+            x = x0 + (x - x0) * (walled if share is None else walled + (open_sky - walled) * share)
         if self.projects_once:
             x = x0 + self._but_nothing(
                 self.projector.project_velocity(x - x0, gates, u_state=x0, solve_ctx=shared_ctx), gates

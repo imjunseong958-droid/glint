@@ -32,7 +32,7 @@ from typing import Any, Callable
 
 import torch
 
-from glint.baseline import compute_metric_nyquist_base, nothing_drawn, observed_with_light
+from glint.baseline import compute_metric_nyquist_base, nothing_drawn, observed_with_light, open_share
 from glint.canonical_ref import PairedRefTensor
 from glint.data import (
     Kpb2SequenceDataset,
@@ -469,7 +469,7 @@ def _prepare_step_inputs(
         and tuple(pre_gates["m_obs"].shape[-2:]) == (h, w)
         and pre_gates["m_obs"].shape[0] == direct.shape[0]
     ):
-        gates = pre_gates
+        gates = dict(pre_gates)  # What is added below is of this frame alone.
     else:
         gates = matcher.projector.build_gates(
             opt("precision"),
@@ -498,6 +498,7 @@ def _prepare_step_inputs(
         y_obs_already_filtered=bool(sample.get("y_obs_already_filtered", False)),
         compute_telemetry=False,
     )
+    gates["open"] = open_share(opt("depth"))
     gates["nothing"] = nothing_drawn(
         l_init,
         opt("depth"),
@@ -710,6 +711,53 @@ def _prepare_val_cache(
     return {"batched": False, "seqs": prepared_seqs}
 
 
+def _add_to_normal(
+    normal: torch.Tensor,
+    change: torch.Tensor,
+    wanted: torch.Tensor,
+    active: torch.Tensor,
+    share: torch.Tensor | None,
+) -> None:
+    """Add each frame's part of the least squares of `wanted ~ (a (1 - s) + b s) change`."""
+    over = (1, 2, 3)
+    weight = active.to(torch.float64) / (active.sum(dim=over, keepdim=True).clamp(min=1) * change.shape[1])
+    size = (change.double().square() * weight).sum(dim=over)
+    along = (change.double() * wanted.double() * weight).sum(dim=over)
+    s = torch.zeros_like(size) if share is None else share.double().flatten().expand_as(size)
+    basis = torch.stack([1.0 - s, s])
+    normal[:, :2] += ((basis * size) @ basis.T).to(normal.device)
+    normal[:, 2] += (basis @ along).to(normal.device)
+
+
+def trust_in(normal: torch.Tensor) -> tuple[float, float]:
+    """How much of the net's change to serve, `GlintConfig.trust`: the least squares, each in [0, 1].
+
+    `(0, 0)` is the engine's own picture and `(1, 1)` the net's as it is. Both are among what is
+    chosen from, so on the scenes this is solved on the square of the log light that is off is no
+    more than of either. The square is convex: its least in the box is where its slope is none,
+    or on an edge.
+    """
+    h, r = normal[:, :2].cpu(), normal[:, 2].cpu()
+
+    def cost(at: torch.Tensor) -> float:
+        return float(at @ h @ at - 2.0 * at @ r)
+
+    # A little of the net's own trust, so that a kind of frame nobody scored keeps it.
+    ridge = 1e-6 * max(float(h.trace()), 1e-30)
+    h = h + ridge * torch.eye(2, dtype=h.dtype)
+    r = r + ridge
+    tried = [torch.linalg.solve(h, r)]
+    for held in (0, 1):
+        other = 1 - held
+        for value in (0.0, 1.0):
+            at = torch.zeros(2, dtype=h.dtype)
+            at[held] = value
+            at[other] = ((r[other] - h[other, held] * value) / h[other, other]).clamp(0.0, 1.0)
+            tried.append(at)
+    best = min((at for at in tried if bool(((at >= 0.0) & (at <= 1.0)).all())), key=cost)
+    return float(best[0]), float(best[1])
+
+
 @torch.no_grad()
 def evaluate_matcher(
     matcher: GlintFlowMatcher,
@@ -722,11 +770,14 @@ def evaluate_matcher(
     prepared_cache: dict[str, Any] | None = None,
     seen: Callable[[torch.Tensor, torch.Tensor, torch.Tensor], None] | None = None,
     shared: bool = False,
+    normal: torch.Tensor | None = None,
 ) -> dict[str, float]:
     """Evaluate `matcher` on a fixed validation suite against `L_init` baseline.
 
     When `shared`, each process of the group is given its part of the suite, all call this at the
     same time, and each is told the score of the whole.
+
+    To `normal`, `[2, 3]` in FP64, are added the normal equations `trust_in` solves.
 
     `seen` is handed each frame's engine picture, model's picture and target, `[B,3,H,W]`.
 
@@ -814,6 +865,8 @@ def evaluate_matcher(
             u_init = LogRadianceCodec.encode(l_init)
             u_pred = LogRadianceCodec.encode(pred)
             active = (gates["m_obs"] + gates["w_hi_free"]) > 0.05
+            if normal is not None:
+                _add_to_normal(normal, u_pred - u_init, u_tgt - u_init, active, gates.get("open"))
             hard_lock = gates["hard_lock"]
             if bool(hard_lock.any()):
                 obs_diff = (pred - l_init).abs()[hard_lock.expand_as(pred)].max().item()
@@ -907,6 +960,8 @@ def evaluate_matcher(
                 u_init = LogRadianceCodec.encode(l_init)
                 u_pred = LogRadianceCodec.encode(pred)
                 active = (gates["m_obs"] + gates["w_hi_free"]) > 0.05
+                if normal is not None:
+                    _add_to_normal(normal, u_pred - u_init, u_tgt - u_init, active, gates.get("open"))
                 if bool(active.any()):
                     active3 = active.expand_as(u_tgt)
                     mse_init += float(((u_init - u_tgt)[active3] ** 2).mean().item())
@@ -941,6 +996,10 @@ def evaluate_matcher(
         )
         most = torch.tensor(max_obs_err, device=device, dtype=torch.float64)
         torch.distributed.all_reduce(sums)
+        if normal is not None:
+            whole = normal.to(device)
+            torch.distributed.all_reduce(whole)
+            normal.copy_(whole)
         torch.distributed.all_reduce(most, op=torch.distributed.ReduceOp.MAX)
         mse_init, mse_pred, rel_hdr_ewa_err, off_init, off_pred, light, count = sums.tolist()
         max_obs_err = float(most.item())
@@ -1259,7 +1318,8 @@ def train_glint(
             torch.cuda.reset_peak_memory_stats(device)
 
         if tcfg.preset is None and tcfg.init_checkpoint:
-            mcfg = _checkpoint_config(tcfg.init_checkpoint)
+            # How far it was trusted is found again, once it is trained further.
+            mcfg = replace(_checkpoint_config(tcfg.init_checkpoint), trust=(1.0, 1.0))
         else:
             mcfg = GlintConfig.preset(tcfg.preset or "research")
         tcfg = replace(tcfg, preset=tcfg.preset or f"{mcfg.base_dim}x{mcfg.depth}")
@@ -1792,7 +1852,11 @@ def train_glint(
                     for k, v in _unwrap_module(ema_matcher.net).state_dict().items()
                 }
 
-        def _score(seqs: list[list[dict[str, Any]]], cache: dict[str, Any]) -> dict[str, float]:
+        def _score(
+            seqs: list[list[dict[str, Any]]],
+            cache: dict[str, Any],
+            normal: torch.Tensor | None = None,
+        ) -> dict[str, float]:
             return evaluate_matcher(
                 ema_matcher,
                 seqs,
@@ -1801,6 +1865,7 @@ def train_glint(
                 use_amp=amp_active,
                 prepared_cache=cache,
                 shared=ddp_active,
+                normal=normal,
             )
 
         def _curve_point(began: float, held: dict[str, float]) -> None:
@@ -2462,6 +2527,19 @@ def train_glint(
             final_val_metrics = dict(val_metrics)
             val_metrics = dict(best_val_metrics)
 
+        # How far to trust the net where it was not trained: kept only if what is served is nearer.
+        normal = torch.zeros((2, 3), dtype=torch.float64)
+        _score(val_seqs, val_cache, normal)
+        trust = trust_in(normal)
+        if min(trust) < 0.99:
+            as_made, mcfg = mcfg, replace(mcfg, trust=trust)
+            ema_matcher.cfg = mcfg
+            trusted = _score(val_seqs, val_cache)
+            if trusted["val_model_err_pct"] < val_metrics["val_model_err_pct"]:
+                val_metrics = trusted
+            else:
+                ema_matcher.cfg = mcfg = as_made
+
         data_ms_by_gpu = _data_ms_by_gpu()
         wall_sec = time.perf_counter() - t_start
         steps_run = len(history)
@@ -2476,6 +2554,7 @@ def train_glint(
             "params": raw_ema_net.num_parameters(),
             "fp16_mb": round(raw_ema_net.footprint_bytes_fp16() / (1024 * 1024), 3),
             "init_checkpoint": init_info,
+            "trust": list(mcfg.trust),
             "data": {
                 "source": data_source,
                 "kpb2_train_files": len(kpb2_dataset) if kpb2_dataset is not None else 0,

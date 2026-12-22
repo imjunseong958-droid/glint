@@ -2746,3 +2746,71 @@ def test_the_loss_is_least_at_the_mean_of_noisy_light() -> None:
     small = torch.tensor([-0.01, 0.01])
     assert torch.allclose(_off_the_mean(small), small**2, rtol=0.01)
     assert torch.isfinite(_off_the_mean(torch.tensor([-20.0, 20.0]))).all()
+
+
+def test_a_net_is_trusted_as_far_as_it_was_right_and_no_further() -> None:
+    from glint.train import _add_to_normal, trust_in
+
+    torch.manual_seed(11)
+    normal = torch.zeros((2, 3), dtype=torch.float64)
+    wanted = torch.randn(4, 3, 8, 8)
+    share = torch.tensor([0.0, 0.1, 0.5, 0.7]).view(4, 1, 1, 1)
+    # Half right between walls, and wrong altogether under a sky.
+    right = 0.5 * (1.0 - share) - 0.6 * share
+    change = right * wanted + 0.3 * torch.randn_like(wanted)
+    active = torch.ones((4, 1, 8, 8), dtype=torch.bool)
+    _add_to_normal(normal, change, wanted, active, share)
+    walled, open_sky = trust_in(normal)
+
+    def off(a: float, b: float) -> float:
+        return float((wanted - (a + (b - a) * share) * change).square().mean())
+
+    grid = [i / 50 for i in range(51)]
+    least = min(off(a, b) for a in grid for b in grid)
+    assert off(walled, open_sky) <= least + 1e-6
+    assert off(walled, open_sky) < min(off(0.0, 0.0), off(1.0, 1.0))
+    assert open_sky == 0.0 < walled
+    # What nobody scored keeps the net as it is.
+    seen_walls = torch.zeros((2, 3), dtype=torch.float64)
+    _add_to_normal(seen_walls, wanted, 0.5 * wanted, active, None)
+    assert trust_in(seen_walls) == pytest.approx((0.5, 1.0), abs=1e-3)
+    assert trust_in(torch.zeros((2, 3), dtype=torch.float64)) == pytest.approx((1.0, 1.0))
+
+
+def test_a_net_that_is_not_trusted_serves_the_engines_picture(tmp_path) -> None:
+    from dataclasses import replace
+
+    matcher = GlintFlowMatcher(GlintConfig.sized(8))
+    frame, l_init, _, cond, gates = _stretched_batch(matcher)
+    torch.nn.init.normal_(matcher.net.out_proj.weight, std=0.05)
+    asked = (l_init, cond, gates, frame["mode_id"])
+    noise = torch.zeros_like(l_init)
+    whole, _ = matcher.sample_ode(*asked, init_noise=noise)
+    matcher.cfg = replace(matcher.cfg, trust=(1.0, 0.0))
+    gates["open"] = torch.ones((1, 1, 1, 1))
+    none, _ = matcher.sample_ode(*asked, init_noise=noise)
+    assert torch.allclose(none, l_init, atol=1e-5, rtol=1e-5) and not torch.allclose(whole, l_init, atol=1e-3)
+    gates["open"] = torch.zeros((1, 1, 1, 1))
+    assert torch.equal(matcher.sample_ode(*asked, init_noise=noise)[0], whole)
+    export_glint_to_kmdl(matcher.net, matcher.cfg, tmp_path / "trusted.kmdl")
+    assert load_glint_from_kmdl(tmp_path / "trusted.kmdl")[0] == matcher.cfg
+
+
+def test_each_scored_frame_has_its_own_empty_places() -> None:
+    from glint.train import _prepare_step_inputs
+
+    matcher = GlintFlowMatcher(GlintConfig.sized(8))
+    light = torch.zeros(1, 3, 8, 8)
+
+    def frame(filled: int) -> dict:
+        depth = torch.full((1, 1, 8, 8), float("inf"))
+        depth[..., :filled] = 2.0
+        return {
+            "direct_radiance": light, "target_rgb": light, "depth": depth,
+            "mode_id": torch.zeros(1, dtype=torch.long),
+        }
+
+    first = _prepare_step_inputs(matcher, frame(2), torch.device("cpu"))[3]
+    second = _prepare_step_inputs(matcher, frame(6), torch.device("cpu"), cached_gates=first)[3]
+    assert int(first["nothing"].sum()) == 48 and int(second["nothing"].sum()) == 16
+    assert float(first["open"]) == 0.75 and float(second["open"]) == 0.25

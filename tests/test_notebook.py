@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 import json
 import os
 from pathlib import Path
@@ -70,7 +71,8 @@ def test_the_notebook_trains_checks_and_benches_the_research_model(tmp_path: Pat
     _run(tmp_path, "setup", "data", "train", "check", "bench")
 
     cfg, _, manifest = load_glint_from_kmdl(tmp_path / "out" / "glint_research.kmdl")
-    assert cfg == GlintConfig.research() and manifest["family"] == "glint"
+    # But for how far it is trusted, which is found on the held scenes.
+    assert replace(cfg, trust=(1.0, 1.0)) == GlintConfig.research() and manifest["family"] == "glint"
     said = json.loads((tmp_path / "out" / "bench" / "bench.json").read_text())
     assert [size["model"] for size in said["sizes"]] == ["Research"]
     assert [point["step"] for point in said["curves"]["Research"]] == [0, 4, 8]

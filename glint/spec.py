@@ -110,6 +110,9 @@ class GlintConfig:
     project_once: bool = False
     # Seek the mean of the light, not of its logarithm. False in files from before.
     mean_light_loss: bool = False
+    # How much of the net's change is served: where the frame is all surfaces, and where it is all
+    # open sky. Between the two it is between them (`glint.train.trust_in`).
+    trust: tuple[float, float] = (1.0, 1.0)
     wavelet_loss_weight: float = 0.04  # Exposure-adaptive multi-scale Haar detail + local energy loss weight
     sampler_method: str = "heun"
     use_canonical_refs: bool = True
@@ -172,4 +175,7 @@ class GlintConfig:
     def from_dict(cls, raw: dict[str, Any]) -> "GlintConfig":
         known = cls().__dict__.keys()
         filtered = {k: v for k, v in raw.items() if k in known}
+        if "trust" in filtered:
+            walled, open_sky = filtered["trust"]
+            filtered["trust"] = (float(walled), float(open_sky))
         return cls(**filtered)

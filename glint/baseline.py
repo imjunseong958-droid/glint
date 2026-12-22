@@ -93,6 +93,13 @@ def nothing_drawn(
     return nothing if isinstance(mode, str) else nothing & keeps
 
 
+def open_share(depth: torch.Tensor | None) -> torch.Tensor | None:
+    """The share of each frame where no surface is seen, `[B,1,1,1]`; None where nobody said."""
+    if depth is None:
+        return None
+    return (~torch.isfinite(depth) | (depth <= 0.0)).float().mean(dim=(1, 2, 3), keepdim=True)
+
+
 def compute_metric_nyquist_base(
     direct_radiance: torch.Tensor,
     *,
