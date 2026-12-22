@@ -2565,3 +2565,39 @@ def test_samples_without_a_light_pass_do_not_take_it_from_the_rest_of_the_batch(
     batch = collate_frame_batch([unlit, lit])
     assert torch.equal(batch["indirect_specular"][1:], lit["indirect_specular"])
     assert batch["indirect_specular"][:1].abs().max().item() == 0.0
+
+
+def test_pictures_are_not_dropped_when_a_decoder_is_first_imported_in_threads(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`cv2` leaves `sys.modules` while it loads; a thread that asked then lost its picture for good."""
+    from concurrent.futures import ThreadPoolExecutor
+    import importlib
+
+    import numpy as np
+
+    from glint.data import RealHdrSelfSupervisedDataset, _has_module, write_radiance_hdr
+
+    def asked_as_the_loader_does(module: str) -> bool:
+        return _has_module(module) and importlib.import_module(module) is not None
+
+    name = "glint_test_slow_decoder"
+    (tmp_path / f"{name}.py").write_text(
+        "import sys, time, types\n"
+        "itself = sys.modules[__name__]\n"
+        "sys.modules[__name__] = types.ModuleType(__name__)\n"
+        "time.sleep(0.3)\n"
+        "sys.modules[__name__] = itself\n"
+    )
+    monkeypatch.syspath_prepend(str(tmp_path))
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        assert list(pool.map(asked_as_the_loader_does, [name] * 16)) == [True] * 16
+    assert not _has_module("glint_test_no_such_decoder")
+
+    # What is warmed is what can be decoded, not how many times something was answered.
+    good = tmp_path / "good.hdr"
+    write_radiance_hdr(good, np.full((32, 32, 3), 0.5, dtype=np.float32))
+    broken = tmp_path / "broken.hdr"
+    broken.write_bytes(b"#?RADIANCE\nnot a picture\n")
+    ds = RealHdrSelfSupervisedDataset([good, broken], height=16, width=16)
+    assert ds.warmup_cache(max_workers=2) == 1

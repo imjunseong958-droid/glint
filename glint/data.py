@@ -18,6 +18,7 @@ Supports three complementary zero-manual-label training data sources:
 from __future__ import annotations
 
 from collections import OrderedDict
+import importlib
 import math
 import os
 import re
@@ -648,10 +649,22 @@ _XYZ_TO_LINEAR_SRGB = np.array(
 )
 
 
-def _has_module(name: str) -> bool:
-    import importlib.util
+_MODULE_LOCK = threading.Lock()
 
-    return importlib.util.find_spec(name) is not None
+
+def _has_module(name: str) -> bool:
+    """Whether `name` can be imported. It is imported here, by one thread at a time.
+
+    While `cv2` loads it takes itself out of `sys.modules` and puts itself back, and another
+    thread that asks for it then gets a `ValueError`. `warmup_cache` decodes in threads, and
+    would take the picture for a broken one and leave it out of the training.
+    """
+    with _MODULE_LOCK:
+        try:
+            importlib.import_module(name)
+        except ImportError:
+            return False
+        return True
 
 
 def _can_decode_extension(ext: str) -> bool:
@@ -1383,19 +1396,18 @@ class RealHdrSelfSupervisedDataset(Dataset):
         return ten_f16.float(), is_hdr
 
     def warmup_cache(self, max_workers: int = 4) -> int:
-        """Pre-decode images into RAM cache concurrently before GPU training starts."""
+        """Pre-decode images into RAM cache concurrently, and return how many can be decoded."""
         from concurrent.futures import ThreadPoolExecutor
 
-        loaded = 0
         with ThreadPoolExecutor(max_workers=max(1, int(max_workers))) as pool:
             futs = [pool.submit(self._load_cached_f16, i) for i in range(len(self.paths))]
             for fut in futs:
                 try:
                     fut.result()
-                    loaded += 1
                 except Exception:
                     pass
-        return loaded
+        # An index whose picture is broken is answered with another's, so answers are not counted.
+        return len(self.paths) - len(self._bad_indices)
 
     def _pick_image_index(self, gen: torch.Generator, seq_index: int) -> int:
         if self.deterministic:
