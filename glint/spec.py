@@ -106,6 +106,10 @@ class GlintConfig:
     init_noise_sigma: float = 0.06  # Stochastic null-space initial noise std in H(x_0)^{-1}
     residual_x1_param: bool = True  # Predict clean residual in Range(Pi) -> exact zero-init homotopy + multimodal sampling
     logit_normal_time: bool = True  # Logit-Normal(0, 1) + t=0 endpoint training time sampling
+    # Train on the correction itself and project once, on what is served. False in files from before.
+    project_once: bool = False
+    # Seek the mean of the light, not of its logarithm. False in files from before.
+    mean_light_loss: bool = False
     wavelet_loss_weight: float = 0.04  # Exposure-adaptive multi-scale Haar detail + local energy loss weight
     sampler_method: str = "heun"
     use_canonical_refs: bool = True
@@ -131,6 +135,8 @@ class GlintConfig:
             max_ref_tokens=64,
             nfe_steps=2,
             proj_cg_iters=8,
+            project_once=True,
+            mean_light_loss=True,
         )
 
     @classmethod

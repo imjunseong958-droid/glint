@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from typing import Any
 
 import torch
@@ -95,6 +96,23 @@ def _compute_texture_losses(
     return grad_loss, wavelet_loss
 
 
+# Past this much brighter than made, in log light, a target pulls no harder: a firefly is not to
+# outweigh a batch. Light more than e^2 times what is made is so learned as less than its mean.
+_MOST_PULL = 2.0
+
+
+def _off_the_mean(d: torch.Tensor) -> torch.Tensor:
+    """`2 (e^d - d - 1)` of the log light `d` a target has over what was made; `d^2` where small.
+
+    It is the Itakura-Saito divergence of `1 + L`, and so a Bregman one: of all losses those alone
+    are least at the mean of what is aimed at (Banerjee et al. 2005). A path-traced target is right
+    in its mean, `E[T]`, and `d^2` is least at the mean of `log(1 + T)`, which is darker by Jensen's
+    inequality, about `Var(T) / (2 (1 + T)^2)` in log light; `|d|` is least at the median.
+    """
+    held = torch.clamp(d, max=_MOST_PULL)
+    return 2.0 * (torch.expm1(held) - held + math.expm1(_MOST_PULL) * (d - held))
+
+
 def _unwrap_module(mod: nn.Module) -> nn.Module:
     """Unwrap DDP (`.module`) and `torch.compile` (`._orig_mod`) wrappers cleanly."""
     while True:
@@ -126,6 +144,16 @@ class GlintFlowMatcher(nn.Module):
         )
         # Replaceable hook so `train.py` can optionally `torch.compile` the multi-scale Haar loss.
         self._texture_loss_fn = _compute_texture_losses
+
+    @property
+    def projects_once(self) -> bool:
+        """Whether the net is trained on `x1 - x0` as it is, and only what is served is projected.
+
+        `Pi` is linear and, held at `x0`, a function of what the net is given. So
+        `Pi E[x1 - x0 | given] = E[Pi (x1 - x0) | given]`: the best net projected afterwards is the
+        best net of those trained through the projection, and no training step has to solve for it.
+        """
+        return self.cfg.project_once and self.cfg.residual_x1_param and self.cfg.frozen_tangent_bridge
 
     def _sample_time(self, batch_size: int, device: torch.device, dtype: torch.dtype) -> torch.Tensor:
         if self.cfg.logit_normal_time:
@@ -190,7 +218,7 @@ class GlintFlowMatcher(nn.Module):
             if solve_ctx is not None
             else (
                 self.projector.prepare_solve_context(gates, u_state=x0)
-                if self.cfg.frozen_tangent_bridge
+                if self.cfg.frozen_tangent_bridge and not self.projects_once
                 else None
             )
         )
@@ -202,7 +230,9 @@ class GlintFlowMatcher(nn.Module):
                 noise = init_noise.to(device=x0.device, dtype=x0.dtype)
                 z0 = x0 + sigma0 * self._but_nothing(noise, gates)
             elif sigma0 > 0.0:
-                if self.cfg.frozen_tangent_bridge:
+                if self.projects_once:
+                    eps0 = self.projector.shape_noise(torch.randn_like(x0), gates, u_state=x0)
+                elif self.cfg.frozen_tangent_bridge:
                     # Fuse `eps0` sampling + `target_v = Pi(x1 - x0)` into ONE 6-channel Dual Woodbury PCG solve!
                     with torch.no_grad():
                         eps0, target_v = self.projector.sample_bridge_noise_and_project(
@@ -280,20 +310,25 @@ class GlintFlowMatcher(nn.Module):
         raw_v = raw_v.to(dtype=x0.dtype, memory_format=torch.contiguous_format)
         next_mem = next_mem.to(dtype=x0.dtype, memory_format=torch.contiguous_format)
 
-        u_proj = x0 if self.cfg.frozen_tangent_bridge else x_t
-        proj_ctx = (
-            shared_ctx
-            if shared_ctx is not None
-            else self.projector.prepare_solve_context(gates, u_state=u_proj)
-        )
-        pred_v = self._but_nothing(
-            self.projector.project_velocity(raw_v, gates, u_state=u_proj, solve_ctx=proj_ctx), gates
-        )
-        if target_v is None:
-            with torch.no_grad():
-                target_v = self.projector.project_velocity(
-                    x1 - x0, gates, u_state=u_proj, solve_ctx=proj_ctx
-                )
+        if self.projects_once:
+            pred_v = self._but_nothing(raw_v * gates["unlocked_f"], gates)
+            target_v = (x1 - x0) * gates["unlocked_f"]
+        else:
+            u_proj = x0 if self.cfg.frozen_tangent_bridge else x_t
+            proj_ctx = (
+                shared_ctx
+                if shared_ctx is not None
+                else self.projector.prepare_solve_context(gates, u_state=u_proj)
+            )
+            pred_v = self._but_nothing(
+                self.projector.project_velocity(raw_v, gates, u_state=u_proj, solve_ctx=proj_ctx),
+                gates,
+            )
+            if target_v is None:
+                with torch.no_grad():
+                    target_v = self.projector.project_velocity(
+                        x1 - x0, gates, u_state=u_proj, solve_ctx=proj_ctx
+                    )
 
         target_v = self._but_nothing(target_v, gates)
 
@@ -302,9 +337,14 @@ class GlintFlowMatcher(nn.Module):
         c_ch = max(1, int(pred_v.shape[1]))
         w_den = active_w.sum().clamp(min=1e-6) * c_ch
         diff_v = pred_v - target_v
-        vel_mse = (diff_v * diff_v * active_w).sum() / w_den
-        vel_charb = (torch.sqrt(diff_v * diff_v + 1e-6) * active_w).sum() / w_den
-        vel_loss = vel_mse + 0.25 * vel_charb
+        if self.cfg.mean_light_loss:
+            off = (_off_the_mean(-diff_v) * active_w).sum() / w_den
+            # As strong when little is off, by one number for the batch, which moves no pixel's best.
+            vel_loss = off + 0.25 * off / torch.sqrt(off.detach() + 1e-6)
+        else:
+            vel_mse = (diff_v * diff_v * active_w).sum() / w_den
+            vel_charb = (torch.sqrt(diff_v * diff_v + 1e-6) * active_w).sum() / w_den
+            vel_loss = vel_mse + 0.25 * vel_charb
 
         # Reconstructed clean endpoint x1_hat = x0 + pred_delta with t-weighted texture fidelity.
         x1_hat = x0 + pred_v
@@ -387,14 +427,17 @@ class GlintFlowMatcher(nn.Module):
             )
             coupled_noise = None
             if self.cfg.residual_x1_param and self.cfg.init_noise_sigma > 0.0:
-                coupled_noise = self.projector.sample_bridge_noise(
-                    x0.shape,
-                    gates,
-                    u_state=x0,
-                    device=x0.device,
-                    dtype=x0.dtype,
-                    solve_ctx=shared_ctx,
-                )
+                if teacher.projects_once:
+                    coupled_noise = self.projector.shape_noise(torch.randn_like(x0), gates, u_state=x0)
+                else:
+                    coupled_noise = self.projector.sample_bridge_noise(
+                        x0.shape,
+                        gates,
+                        u_state=x0,
+                        device=x0.device,
+                        dtype=x0.dtype,
+                        solve_ctx=shared_ctx,
+                    )
             teacher_rgb, _ = teacher.sample_ode(
                 l_init_rgb,
                 cond_phys,
@@ -498,6 +541,7 @@ class GlintFlowMatcher(nn.Module):
                     eta2=eta2_in,
                     generator=generator,
                     return_raw_noise=True,
+                    solve=not self.projects_once,
                 )
             x = x0 + sigma0 * self._but_nothing(eps0, gates)
         else:
@@ -519,11 +563,14 @@ class GlintFlowMatcher(nn.Module):
                 )
             raw_out = raw_out.to(dtype=x.dtype, memory_format=torch.contiguous_format)
             mem_cur = mem_cur.to(dtype=x.dtype, memory_format=torch.contiguous_format)
-            u_p = x0 if self.cfg.frozen_tangent_bridge else x_cur
-            proj_out = self._but_nothing(
-                self.projector.project_velocity(raw_out, gates, u_state=u_p, solve_ctx=shared_ctx),
-                gates,
-            )
+            if self.projects_once:
+                change = raw_out * gates["unlocked_f"]
+            else:
+                u_p = x0 if self.cfg.frozen_tangent_bridge else x_cur
+                change = self.projector.project_velocity(
+                    raw_out, gates, u_state=u_p, solve_ctx=shared_ctx
+                )
+            proj_out = self._but_nothing(change, gates)
             if self.cfg.residual_x1_param:
                 x1_hat = x0 + proj_out
                 vel = (x1_hat - x_cur) / max(1.0 - t_scalar, 1e-5)
@@ -558,6 +605,11 @@ class GlintFlowMatcher(nn.Module):
                 mem_out = mem_m
             else:
                 x = x + dt * v0
+
+        if self.projects_once:
+            x = x0 + self._but_nothing(
+                self.projector.project_velocity(x - x0, gates, u_state=x0, solve_ctx=shared_ctx), gates
+            )
 
         n_retract = self.cfg.gn_retract_steps if retract_steps is None else int(retract_steps)
         if y_obs_linear is not None and n_retract > 0:

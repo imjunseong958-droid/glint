@@ -2664,3 +2664,85 @@ def test_two_processes_share_the_scoring_and_score_as_one_does(tmp_path) -> None
     # The engine's own picture has no chance in it, so that its score says the parts make the whole.
     assert two[0]["held_engine_pct"] == pytest.approx(one[0]["held_engine_pct"], abs=1e-3)
     assert len(said["perf"]["data_ms_by_gpu"]) == 2
+
+
+def _stretched_batch(matcher: GlintFlowMatcher) -> tuple:
+    from glint.data import make_synthetic_sequence
+    from glint.train import _prepare_step_inputs
+
+    frame = make_synthetic_sequence(1, 24, 24, seed=7, projector=matcher.projector, rich_hdr=True)[0]
+    made = _prepare_step_inputs(matcher, frame, torch.device("cpu"))
+    assert bool(made[3]["sub_nyquist"].any()) and bool(made[3]["hard_lock"].any())
+    return frame, *made
+
+
+def test_training_solves_nothing_and_what_is_served_is_projected_once(monkeypatch) -> None:
+    torch.manual_seed(3)
+    matcher = GlintFlowMatcher(GlintConfig.sized(8))
+    frame, l_init, target, cond, gates = _stretched_batch(matcher)
+    torch.nn.init.normal_(matcher.net.out_proj.weight, std=0.05)
+    solves = []
+    solve = MetricNyquistOrthogonalProjector._solve_s_inv
+
+    def counted(self, *args, **kwargs):
+        solves.append(1)
+        return solve(self, *args, **kwargs)
+
+    monkeypatch.setattr(MetricNyquistOrthogonalProjector, "_solve_s_inv", counted)
+    loss, _ = matcher.compute_training_loss(l_init, target, cond, gates, frame["mode_id"])
+    loss.backward()
+    assert not solves and matcher.net.out_proj.weight.grad.abs().sum() > 0
+
+    x0 = LogRadianceCodec.encode(l_init)
+    noise = torch.zeros_like(x0)
+    made, _ = matcher.sample_ode(l_init, cond, gates, frame["mode_id"], steps=1, init_noise=noise)
+    assert len(solves) == 1
+    # At one step it is the net's own correction, projected as a net trained through it has it.
+    with torch.no_grad():
+        raw, _ = matcher.net(x0, torch.zeros(1), cond, frame["mode_id"])
+        kept = x0 + matcher._but_nothing(matcher.projector.project_velocity(raw, gates, u_state=x0), gates)
+    free = ~gates["hard_lock"].expand_as(made)
+    assert torch.allclose(made[free], LogRadianceCodec.decode(kept).clamp(min=0.0)[free], atol=1e-5, rtol=1e-4)
+    assert torch.equal(made[~free], l_init[~free])
+    # One solve however many steps, and one file from before is served as it was trained.
+    solves.clear()
+    matcher.sample_ode(l_init, cond, gates, frame["mode_id"], steps=4)
+    assert len(solves) == 1
+    before = {k: v for k, v in matcher.cfg.to_dict().items() if k not in ("project_once", "mean_light_loss")}
+    assert not GlintFlowMatcher(GlintConfig.from_dict(before)).projects_once
+
+
+def test_noise_without_a_solve_is_the_exact_one_where_no_pixel_is_stretched() -> None:
+    torch.manual_seed(5)
+    proj = MetricNyquistOrthogonalProjector()
+    prec = torch.full((1, 1, 32, 32), 3.0)
+    gates = proj.build_gates(prec, None, (32, 32), 1, torch.device("cpu"), torch.float32)
+    u0 = torch.full((1, 3, 32, 32), 0.7)
+    ones = torch.ones_like(u0)
+    variance = proj.project_velocity(ones, gates, u_state=u0)
+    assert torch.allclose(proj.shape_noise(ones, gates, u_state=u0) ** 2, variance, rtol=1e-5)
+    # Where they are, what the footage says is let alone and what it does not say is all there.
+    aniso = torch.tensor([0.05, 0.0, 0.05]).view(1, 3, 1, 1).expand(1, 3, 32, 32)
+    gates = proj.build_gates(
+        prec, aniso, (32, 32), 1, torch.device("cpu"), torch.float32, preserve_threshold=1.0
+    )
+    yy, xx = torch.meshgrid(torch.arange(32), torch.arange(32), indexing="ij")
+    fine = (((yy + xx) % 2).float() * 2.0 - 1.0).expand_as(u0)
+    inner = (..., slice(4, -4), slice(4, -4))
+    assert proj.shape_noise(ones, gates, u_state=u0)[inner].abs().max() < 0.05
+    assert proj.shape_noise(fine, gates, u_state=u0)[inner].abs().min() > 0.95
+
+
+def test_the_loss_is_least_at_the_mean_of_noisy_light() -> None:
+    from glint.flow import _off_the_mean
+
+    light = torch.tensor([0.2, 0.2, 0.2, 2.6])  # What paths found: mostly little, and at times much.
+    aimed = LogRadianceCodec.encode(light)
+    made = torch.linspace(0.0, 1.5, 15001)
+    off = aimed[None] - made[:, None]
+    best = made[_off_the_mean(off).mean(1).argmin()]
+    assert LogRadianceCodec.decode(best) == pytest.approx(float(light.mean()), abs=1e-3)
+    assert LogRadianceCodec.decode(made[(off**2).mean(1).argmin()]) < 0.8 * light.mean()
+    small = torch.tensor([-0.01, 0.01])
+    assert torch.allclose(_off_the_mean(small), small**2, rtol=0.01)
+    assert torch.isfinite(_off_the_mean(torch.tensor([-20.0, 20.0]))).all()
