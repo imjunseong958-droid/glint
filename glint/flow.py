@@ -74,8 +74,8 @@ def _compute_texture_losses(
         for bh, bt in ((lh_h, lh_t), (hl_h, hl_t), (hh_h, hh_t)):
             l1_band = ((bh - bt).abs() * w_sub).sum() / w_den
             if min(bh.shape[-2], bh.shape[-1]) >= 3:
-                ms_h = F.avg_pool2d(bh * bh, kernel_size=3, stride=1, padding=1)
-                ms_t = F.avg_pool2d(bt * bt, kernel_size=3, stride=1, padding=1)
+                ms_h = F.avg_pool2d(bh * bh, kernel_size=3, stride=1, padding=1, count_include_pad=False)
+                ms_t = F.avg_pool2d(bt * bt, kernel_size=3, stride=1, padding=1, count_include_pad=False)
             else:
                 ms_h = (bh * bh).mean(dim=(-2, -1), keepdim=True)
                 ms_t = (bt * bt).mean(dim=(-2, -1), keepdim=True)
@@ -129,10 +129,13 @@ class GlintFlowMatcher(nn.Module):
 
     def _sample_time(self, batch_size: int, device: torch.device, dtype: torch.dtype) -> torch.Tensor:
         if self.cfg.logit_normal_time:
-            t = torch.sigmoid(torch.randn((batch_size,), device=device, dtype=dtype))
-        else:
-            t = torch.rand((batch_size,), device=device, dtype=dtype)
-        return t.clamp(1e-3, 1.0 - 1e-3)
+            t_ln = torch.sigmoid(torch.randn((batch_size,), device=device, dtype=dtype)).clamp(1e-3, 1.0 - 1e-3)
+            u = torch.rand((batch_size,), device=device, dtype=dtype)
+            t_unif = torch.rand((batch_size,), device=device, dtype=dtype).clamp(0.0, 1.0 - 1e-3)
+            # 15% exact t=0 (matches 2-step Heun step-0 evaluation at z0 = x0 + sigma0*eps0),
+            # 15% uniform tail coverage, 70% Logit-Normal(0, 1) mid-t focus.
+            return torch.where(u < 0.15, torch.zeros_like(t_ln), torch.where(u < 0.30, t_unif, t_ln))
+        return torch.rand((batch_size,), device=device, dtype=dtype).clamp(1e-3, 1.0 - 1e-3)
 
     def compute_training_loss(
         self,
@@ -143,6 +146,10 @@ class GlintFlowMatcher(nn.Module):
         mode_id: torch.Tensor,
         *,
         prev_mem: torch.Tensor | None = None,
+        prev_u0: torch.Tensor | None = None,
+        prev_motion_bwd: torch.Tensor | None = None,
+        prev_disocc: torch.Tensor | None = None,
+        prev_keep_mask: torch.Tensor | None = None,
         canonical_xyz: torch.Tensor | None = None,
         entity_id: torch.Tensor | None = None,
         paired_refs: list[PairedRefTensor] | None = None,
@@ -150,6 +157,7 @@ class GlintFlowMatcher(nn.Module):
         init_noise_sigma: float | None = None,
         init_noise: torch.Tensor | None = None,
         return_next_mem: bool = False,
+        return_u0: bool = False,
         use_amp: bool = False,
         solve_ctx: dict[str, Any] | None = None,
         defer_metrics_sync: bool = False,
@@ -240,17 +248,28 @@ class GlintFlowMatcher(nn.Module):
                 x_t = x_bar
 
         amp_enabled = bool(use_amp) and (x0.device.type == "cuda")
+        net_out: Any
         with torch.amp.autocast("cuda", dtype=torch.float16, enabled=amp_enabled):
-            raw_v, next_mem = self.net(
+            net_out = self.net(
                 x_t,
                 t,
                 cond_phys,
                 mode_id,
                 prev_mem=prev_mem,
+                prev_u0=prev_u0,
+                prev_motion_bwd=prev_motion_bwd,
+                prev_disocc=prev_disocc,
+                prev_keep_mask=prev_keep_mask,
                 canonical_xyz=canonical_xyz,
                 entity_id=entity_id,
                 paired_refs=paired_refs,
+                return_u0=return_u0,
             )
+        if return_u0:
+            raw_v, next_mem, next_u0 = net_out
+        else:
+            raw_v, next_mem = net_out
+            next_u0 = None
         raw_v = raw_v.to(dtype=x0.dtype, memory_format=torch.contiguous_format)
         next_mem = next_mem.to(dtype=x0.dtype, memory_format=torch.contiguous_format)
 
@@ -267,9 +286,14 @@ class GlintFlowMatcher(nn.Module):
                     x1 - x0, gates, u_state=u_proj, solve_ctx=proj_ctx
                 )
 
-        # Active spatial weighting emphasizes unobserved + sub-Nyquist pixels where flow works.
+        # Active-weighted normalized L2 + Charbonnier keeps velocity fidelity dominant across all error scales.
         active_w = torch.clamp(gates["m_obs"] + gates["w_hi_free"], min=0.05, max=1.0)
-        vel_loss = ((pred_v - target_v) ** 2 * active_w).mean()
+        c_ch = max(1, int(pred_v.shape[1]))
+        w_den = active_w.sum().clamp(min=1e-6) * c_ch
+        diff_v = pred_v - target_v
+        vel_mse = (diff_v * diff_v * active_w).sum() / w_den
+        vel_charb = (torch.sqrt(diff_v * diff_v + 1e-6) * active_w).sum() / w_den
+        vel_loss = vel_mse + 0.25 * vel_charb
 
         # Reconstructed clean endpoint x1_hat = x0 + pred_delta with t-weighted texture fidelity.
         x1_hat = x0 + pred_v
@@ -280,10 +304,10 @@ class GlintFlowMatcher(nn.Module):
         grad_loss, wavelet_loss = self._texture_loss_fn(x1_hat, x1, active_w, t_tex_w)
 
         wav_w = max(0.0, float(self.cfg.wavelet_loss_weight))
-        total = vel_loss + 0.15 * grad_loss + wav_w * wavelet_loss
+        total = vel_loss + 0.05 * grad_loss + wav_w * wavelet_loss
 
-        # Under DDP with `find_unused_parameters=False`, ensure `mem_head` (whose output is detached
-        # between frames) and `ref_fusion` (on ref-dropout batches) participate with exact 0.0 grad.
+        # Under DDP with `find_unused_parameters=False`, ensure `mem_head` (on frame-0 / single-frame
+        # batches) and `ref_fusion` (on ref-dropout batches) participate with exact 0.0 grad.
         if self.training and torch.distributed.is_available() and torch.distributed.is_initialized():
             ddp_zero = next_mem.sum() * 0.0
             raw_net = _unwrap_module(self.net)
@@ -306,6 +330,9 @@ class GlintFlowMatcher(nn.Module):
                 "grad_loss": float(grad_v),
                 "wavelet_loss": float(wav_v),
             }
+        if return_u0:
+            assert next_u0 is not None
+            return total, metrics, next_u0
         if return_next_mem:
             return total, metrics, next_mem
         return total, metrics

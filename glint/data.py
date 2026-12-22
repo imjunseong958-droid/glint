@@ -1392,8 +1392,44 @@ class RealHdrSelfSupervisedDataset(Dataset):
 
         x0_max = max(1, iw - sub_w + 1)
         y0_max = max(1, ih - sub_h + 1)
-        x0 = int(torch.randint(0, x0_max, (1,), generator=gen).item())
-        y0 = int(torch.randint(0, y0_max, (1,), generator=gen).item())
+        # On 2:1 equirectangular panoramas, avoid polar zenith/nadir distortion bands (top/bottom 12%).
+        y_lo = 0
+        y_hi_excl = y0_max
+        if iw >= int(1.8 * ih) and ih > sub_h:
+            pole_pad = int(0.12 * ih)
+            cand_hi = ih - pole_pad - sub_h + 1
+            if cand_hi > pole_pad:
+                y_lo = pole_pad
+                y_hi_excl = cand_hi
+
+        def _draw_xy() -> tuple[int, int]:
+            rx = int(torch.randint(0, x0_max, (1,), generator=gen).item())
+            ry = int(torch.randint(y_lo, y_hi_excl, (1,), generator=gen).item())
+            return ry, rx
+
+        if not self.deterministic and (x0_max > 1 or (y_hi_excl - y_lo) > 1):
+            # 80%: pick richest-detail crop out of 3 candidates; 20%: keep uniform crop for flat-sky calibration.
+            pick_detail = float(torch.rand((), generator=gen).item()) < 0.80
+            if pick_detail:
+                best_y, best_x = _draw_xy()
+                best_score = -1.0
+                for c_i in range(3):
+                    cy, cx = (best_y, best_x) if c_i == 0 else _draw_xy()
+                    patch = img_src[:, cy : cy + sub_h : 4, cx : cx + sub_w : 4].float()
+                    lum = torch.log1p(torch.clamp(patch.mean(dim=0), min=0.0))
+                    score = 0.0
+                    if lum.shape[-1] > 1:
+                        score += float((lum[:, 1:] - lum[:, :-1]).abs().mean().item())
+                    if lum.shape[-2] > 1:
+                        score += float((lum[1:, :] - lum[:-1, :]).abs().mean().item())
+                    if score > best_score:
+                        best_score = score
+                        best_y, best_x = cy, cx
+                y0, x0 = best_y, best_x
+            else:
+                y0, x0 = _draw_xy()
+        else:
+            y0, x0 = _draw_xy()
         sub = img_src[:, y0 : y0 + sub_h, x0 : x0 + sub_w].contiguous()
         return sub, max_pan, pad_m
 

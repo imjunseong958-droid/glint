@@ -36,6 +36,7 @@ def compute_metric_nyquist_base(
     harmonize_delta_on_observed: bool = False,
     prev_rgb: torch.Tensor | None = None,
     speed_ratio: float = 1.0,
+    y_obs_already_filtered: bool = False,
     compute_telemetry: bool = True,
 ) -> tuple[torch.Tensor, torch.Tensor, dict[str, Any]]:
     """Compute vectorized `(l_init_rgb [B,3,H,W], confidence [B,1,H,W], telemetry)`."""
@@ -88,7 +89,11 @@ def compute_metric_nyquist_base(
         k_eff = cover * k_gain
 
         if gates["has_sub_nyquist"]:
-            y_low = projector.apply_ewa(footage, gates["ewa_weights"], gates["gather_indices"])
+            y_low = (
+                footage
+                if y_obs_already_filtered
+                else projector.apply_ewa(footage, gates["ewa_weights"], gates["gather_indices"])
+            )
             c_low = projector.apply_ewa(candidate, gates["ewa_weights"], gates["gather_indices"])
             w_hi = torch.clamp(torch.sqrt(torch.clamp(lam_min, min=0.0)), max=1.0)
             k_hi = k_eff * w_hi

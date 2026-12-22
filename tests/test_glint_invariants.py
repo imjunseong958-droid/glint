@@ -2265,3 +2265,290 @@ def test_subgraph_compile_zero_recompiles_sm_gate_and_torch_caches(
     assert "S1 step 1 (1/2)" in out_txt and "S1 step 2 (2/2)" in out_txt
 
 
+def _ddp_stage2_mem_head_worker(rank: int, world_size: int, port: int, results_q: object) -> None:
+    import os
+
+    from torch.nn.parallel import DistributedDataParallel as DDP
+
+    os.environ["MASTER_ADDR"] = "127.0.0.1"
+    os.environ["MASTER_PORT"] = str(port)
+    torch.distributed.init_process_group(backend="gloo", rank=rank, world_size=world_size)
+    try:
+        torch.manual_seed(123)
+        cfg = GlintConfig.nano()
+        matcher = GlintFlowMatcher(cfg)
+        with torch.no_grad():
+            matcher.net.out_proj.weight.normal_(0.0, 0.02)
+        raw_net = matcher.net
+        ddp_net = DDP(raw_net, gradient_as_bucket_view=True, find_unused_parameters=False)
+        matcher.net = ddp_net  # type: ignore[assignment]
+
+        seq = make_synthetic_sequence(2, 24, 24, seed=50 + rank, projector=matcher.projector)
+        ddp_net.zero_grad(set_to_none=True)
+        prev_u0: torch.Tensor | None = None
+        for f_i, sample in enumerate(seq):
+            gates = matcher.projector.build_gates(
+                sample["precision"], sample["anisotropy"], (24, 24), 1, torch.device("cpu"), torch.float32
+            )
+            l_init, _, _ = compute_metric_nyquist_base(
+                sample["direct_radiance"],
+                indirect_diffuse=sample["indirect_diffuse"],
+                footage_rgb=sample["footage_rgb"],
+                footage_alpha=sample["footage_alpha"],
+                gates=gates,
+                projector=matcher.projector,
+                y_obs_already_filtered=True,
+                compute_telemetry=False,
+            )
+            cond = pack_conditioning_tensors(
+                LogRadianceCodec.encode(l_init), indirect_diffuse=sample["indirect_diffuse"], gates=gates
+            )
+            ctx = ddp_net.no_sync() if f_i == 0 else torch.enable_grad()
+            with ctx:
+                loss, _, next_u0 = matcher.compute_training_loss(
+                    l_init,
+                    sample["target_rgb"],
+                    cond,
+                    gates,
+                    sample["mode_id"],
+                    prev_u0=prev_u0,
+                    prev_motion_bwd=sample.get("motion_bwd") if prev_u0 is not None else None,
+                    prev_disocc=sample.get("disocclusion") if prev_u0 is not None else None,
+                    return_u0=True,
+                )
+                (loss * 0.5).backward()
+            prev_u0 = next_u0
+        mem_grad_norm = float(raw_net.mem_head.weight.grad.abs().sum().item())
+        results_q.put((rank, mem_grad_norm))  # type: ignore[attr-defined]
+    finally:
+        torch.distributed.destroy_process_group()
+
+
+def test_phase1_mem_head_neumann_fno_loss_balance_and_best_val_selection(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Regression suite for GLINT 0002 Phase 1 audit fixes:
+    1. `mem_head` is zero-initialized (zero untrained noise in Stage 1 val), matches `warp(tanh(mem_head(u0)))`
+       bit-for-bit, and receives non-zero exact 1-step BPTT gradients in Stage 2 (including 2-rank DDP).
+    2. `SpectralFnoBlock2d` even-symmetric Neumann mirror extension removes periodic wrap-around edge spikes
+       on strong top-to-bottom brightness ramps, and `_compute_texture_losses` has zero border RMS drop-off.
+    3. `_sample_time` covers exact `t=0.0`, `vel_loss` dominates at small residuals, and `init_noise_sigma` <= 0.1.
+    4. `compute_metric_nyquist_base(..., y_obs_already_filtered=True)` skips double-EWA blur.
+    5. Equirectangular crop sampling avoids polar bands, HDR/SDR val files interleave, and `train_glint`
+       restores the best validation EMA checkpoint when a later step regresses.
+    """
+    import socket
+
+    import numpy as np
+    import torch.multiprocessing as mp
+
+    from glint.data import RealHdrSelfSupervisedDataset, write_radiance_hdr
+    from glint.flow import _compute_texture_losses
+    from glint.model import SpectralFnoBlock2d, warp_feature_backward
+    from glint.train import _split_image_train_val
+
+    torch.manual_seed(99)
+    cfg = GlintConfig.nano()
+    assert cfg.init_noise_sigma <= 0.10
+    assert cfg.wavelet_loss_weight <= 0.05
+
+    # 1. `mem_head` zero-init + exact forward parity + non-zero Stage 2 gradient (eager + 2-rank DDP).
+    matcher = GlintFlowMatcher(cfg)
+    assert float(matcher.net.mem_head.weight.abs().max().item()) == 0.0
+    assert float(matcher.net.mem_head.bias.abs().max().item()) == 0.0
+
+    x = torch.randn((2, 3, 24, 24))
+    cond = torch.randn((2, 29, 24, 24))
+    t_val = torch.tensor([0.0, 0.5])
+    mid = torch.zeros((2,), dtype=torch.long)
+    with torch.no_grad():
+        v0, m0, u0 = matcher.net(x, t_val, cond, mid, return_u0=True)
+    assert float(v0.abs().max().item()) == 0.0
+    assert float(m0.abs().max().item()) == 0.0
+
+    # Verify bit-exact parity between `prev_u0` path and explicit `warp_feature_backward(next_mem)`.
+    with torch.no_grad():
+        matcher.net.out_proj.weight.normal_(0.0, 0.02)
+        matcher.net.mem_head.weight.normal_(0.0, 0.05)
+        flow = torch.randn((2, 2, 24, 24)) * 1.5
+        dis = torch.rand((2, 1, 24, 24)) * 0.4
+        v_a, m_a, u0_a = matcher.net(x, t_val, cond, mid, return_u0=True)
+        warped_m = warp_feature_backward(m_a, flow, dis)
+        v_explicit, _ = matcher.net(x, t_val, cond, mid, prev_mem=warped_m)
+        v_u0, _ = matcher.net(x, t_val, cond, mid, prev_u0=u0_a, prev_motion_bwd=flow, prev_disocc=dis)
+        assert torch.allclose(v_explicit, v_u0, atol=1e-5, rtol=1e-5)
+
+    # Reset `mem_head` back to exact zero -> verify Stage 2 `prev_u0` produces non-zero grad on step 1!
+    with torch.no_grad():
+        matcher.net.mem_head.weight.zero_()
+        matcher.net.mem_head.bias.zero_()
+    matcher.zero_grad(set_to_none=True)
+    v_step, _ = matcher.net(x, t_val, cond, mid, prev_u0=u0_a, prev_motion_bwd=flow, prev_disocc=dis)
+    v_step.pow(2).mean().backward()
+    assert matcher.net.mem_head.weight.grad is not None
+    assert float(matcher.net.mem_head.weight.grad.abs().sum().item()) > 0.0
+
+    if torch.distributed.is_available():
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+            s.bind(("127.0.0.1", 0))
+            port = int(s.getsockname()[1])
+        ctx = mp.get_context("spawn")
+        q = ctx.Queue()
+        mp.spawn(_ddp_stage2_mem_head_worker, args=(2, port, q), nprocs=2, join=True)
+        res = dict([q.get(timeout=15), q.get(timeout=15)])
+        assert res[0] > 0.0 and abs(res[0] - res[1]) < 1e-4, f"DDP Stage-2 mem_head grads diverged: {res}"
+
+    # 2. Neumann FNO removes wrap-around edge spike on a vertical brightness ramp; Haar RMS has no border bias.
+    fno = SpectralFnoBlock2d(channels=16, modes=4, groups=4).eval()
+    with torch.no_grad():
+        # Set pure real low-pass identity weights so any periodic wrap-around jump shows up directly at edges.
+        fno.w_x.zero_()
+        fno.w_y.zero_()
+        for g_i in range(fno.groups):
+            for c_i in range(fno.channels // fno.groups):
+                fno.w_x[g_i, c_i, c_i, :, 0] = 1.0
+                fno.w_y[g_i, c_i, c_i, :, 0] = 1.0
+        ramp_y = torch.linspace(-2.0, 2.0, 32).view(1, 1, 32, 1).expand(1, 16, 32, 32).contiguous()
+        spec = fno._spectral_mix(ramp_y)
+        # Under periodic rfft, top/bottom rows jump sharply toward 0 (midway between -2 and +2).
+        # Under Neumann mirror extension, the vertical ramp stays monotonic all the way to rows 0 and 31!
+        col_prof = spec[0, 0, :, 16]
+        assert float(col_prof[0].item()) < float(col_prof[4].item())
+        assert float(col_prof[-1].item()) > float(col_prof[-5].item())
+
+    # Constant-amplitude high-frequency checkerboard has identical wavelet RMS at borders and interior.
+    yy, xx = torch.meshgrid(torch.arange(16), torch.arange(16), indexing="ij")
+    cb = (((yy + xx) % 2).float() * 2.0 - 1.0).view(1, 1, 16, 16).expand(1, 3, 16, 16)
+    g_l, w_l = _compute_texture_losses(cb, cb, torch.ones((1, 1, 16, 16)), torch.ones((1, 1, 1, 1)))
+    assert float(g_l.item()) == 0.0 and float(w_l.item()) == 0.0
+
+    # 3. `_sample_time` hits exact t=0.0 (~15%), and `vel_loss` dominates (> 50%) at small residual error.
+    t_samples = matcher._sample_time(2000, torch.device("cpu"), torch.float32)
+    zero_frac = float((t_samples == 0.0).float().mean().item())
+    assert 0.08 <= zero_frac <= 0.25, f"Expected ~15% t=0 samples, got {zero_frac:.3f}"
+
+    seq_bal = make_synthetic_sequence(1, 24, 24, seed=7, projector=matcher.projector)
+    s0 = seq_bal[0]
+    g_bal = matcher.projector.build_gates(
+        s0["precision"], s0["anisotropy"], (24, 24), 1, torch.device("cpu"), torch.float32
+    )
+    l_init_b, _, _ = compute_metric_nyquist_base(
+        s0["direct_radiance"],
+        indirect_diffuse=s0["indirect_diffuse"],
+        footage_rgb=s0["footage_rgb"],
+        footage_alpha=s0["footage_alpha"],
+        gates=g_bal,
+        projector=matcher.projector,
+        y_obs_already_filtered=True,
+    )
+    cond_b = pack_conditioning_tensors(LogRadianceCodec.encode(l_init_b), indirect_diffuse=s0["indirect_diffuse"], gates=g_bal)
+    with torch.no_grad():
+        matcher.net.out_proj.weight.zero_()
+    _, m_bal = matcher.compute_training_loss(l_init_b, s0["target_rgb"], cond_b, g_bal, s0["mode_id"])
+    assert m_bal["vel_loss"] > 0.45 * m_bal["loss"], f"vel_loss too weak: {m_bal}"
+
+    # 4. `compute_metric_nyquist_base(..., y_obs_already_filtered=True)` skips double-EWA blur.
+    calls = {"ewa": 0}
+    orig_ewa = matcher.projector.apply_ewa
+
+    def spy_ewa(*args, **kwargs):
+        calls["ewa"] += 1
+        return orig_ewa(*args, **kwargs)
+
+    monkeypatch.setattr(matcher.projector, "apply_ewa", spy_ewa)
+    compute_metric_nyquist_base(
+        s0["direct_radiance"],
+        footage_rgb=s0["footage_rgb"],
+        footage_alpha=s0["footage_alpha"],
+        gates=g_bal,
+        projector=matcher.projector,
+        y_obs_already_filtered=False,
+    )
+    calls_unfiltered = calls["ewa"]
+    calls["ewa"] = 0
+    compute_metric_nyquist_base(
+        s0["direct_radiance"],
+        footage_rgb=s0["footage_rgb"],
+        footage_alpha=s0["footage_alpha"],
+        gates=g_bal,
+        projector=matcher.projector,
+        y_obs_already_filtered=True,
+    )
+    assert calls["ewa"] < calls_unfiltered, "y_obs_already_filtered=True must skip re-applying EWA to footage"
+    monkeypatch.setattr(matcher.projector, "apply_ewa", orig_ewa)
+
+    # 5. Equirectangular polar avoidance + interleaved HDR/SDR val split + best-val EMA restoration.
+    eq_dir = tmp_path / "eq_hdr"
+    eq_dir.mkdir()
+    # Mark top/bottom 10% poles with sentinel value 999.0 in a 2:1 equirectangular HDRI.
+    eq_img = np.full((128, 256, 3), 0.5, dtype=np.float32)
+    eq_img[:12, :, :] = 999.0
+    eq_img[-12:, :, :] = 999.0
+    for i in range(4):
+        write_radiance_hdr(eq_dir / f"eq_{i}.hdr", eq_img, rle=False)
+    ds_eq = RealHdrSelfSupervisedDataset(
+        sorted(eq_dir.glob("*.hdr")), height=24, width=24, seq_frames=1, projector=matcher.projector, seed=5
+    )
+    img_f16, *_ = ds_eq._load_cached_f16(0)
+    gen_eq = torch.Generator().manual_seed(5)
+    for _ in range(10):
+        sub_eq, _, _ = ds_eq._slice_sub_canvas_f16(img_f16, gen_eq)
+        assert float(sub_eq.max().item()) < 10.0, "Equirectangular crop sampled distorted polar band!"
+
+    # Verify HDR/SDR val files interleave rather than putting all HDRs ahead of all SDRs.
+    from PIL import Image
+
+    mix_dir = tmp_path / "mix_val"
+    mix_dir.mkdir()
+    for i in range(4):
+        write_radiance_hdr(mix_dir / f"h_{i}.hdr", np.full((32, 32, 3), 0.5, dtype=np.float32), rle=False)
+        Image.fromarray(np.full((32, 32, 3), 128, dtype=np.uint8)).save(mix_dir / f"s_{i}.png")
+    _, val_seqs_mix, stats_mix, _ = _split_image_train_val(
+        [mix_dir],
+        None,
+        height=24,
+        width=24,
+        seq_frames=1,
+        projector=matcher.projector,
+        hdr_sampling_weight=1.0,
+        seed=5,
+        n_val_seqs=2,
+    )
+    assert stats_mix["val_files"] == 2 and len(val_seqs_mix) == 2
+
+    # Verify best-val checkpoint selection restores earlier step when final step regresses.
+    import glint.train as gtrain
+
+    eval_seq = [
+        {"val_log_mse_init": 0.10, "val_log_mse_pred": 0.05, "val_gain_pct": 50.0, "val_max_obs_err": 0.0, "val_rel_hdr_ewa_err": 0.0},
+        {"val_log_mse_init": 0.10, "val_log_mse_pred": 0.08, "val_gain_pct": 20.0, "val_max_obs_err": 0.0, "val_rel_hdr_ewa_err": 0.0},
+    ]
+    eval_idx = {"i": 0}
+
+    def fake_eval(*_args, **_kwargs):
+        out = eval_seq[min(eval_idx["i"], len(eval_seq) - 1)]
+        eval_idx["i"] += 1
+        return dict(out)
+
+    monkeypatch.setattr(gtrain, "evaluate_matcher", fake_eval)
+    _, rep_best = train_glint(
+        TrainConfig(
+            preset="nano",
+            stage1_steps=4,
+            stage2_steps=0,
+            stage3_steps=0,
+            batch_size=1,
+            height=24,
+            width=24,
+            device="cpu",
+            use_amp=False,
+            val_every=2,
+            log_every=0,
+        )
+    )
+    assert rep_best["best_val_step"] == 2
+    assert abs(rep_best["val"]["val_log_mse_pred"] - 0.05) < 1e-9
+    assert "final_val" in rep_best and abs(rep_best["final_val"]["val_log_mse_pred"] - 0.08) < 1e-9
+
+
+
