@@ -456,10 +456,16 @@ class Kpb2SequenceDataset(Dataset):
     tracks per-frame `role` (`target` vs `anchor`).
     """
 
-    def __init__(self, paths: list[str | Path], *, max_cached_files: int = 32) -> None:
+    def __init__(
+        self, paths: list[str | Path], *, max_cached_files: int = 32, max_cache_bytes: int = 0
+    ) -> None:
+        """Keeps the last `max_cached_files` in memory, and more while they fit in `max_cache_bytes`."""
         self.paths = [Path(p) for p in paths]
         self.max_cached_files = max(1, int(max_cached_files))
+        self.max_cache_bytes = max(0, int(max_cache_bytes))
         self._cache: OrderedDict[int, dict[str, Any]] = OrderedDict()
+        self._cache_bytes = 0
+        self._frames: dict[int, tuple[int, list[int]]] = {}
         self._verified: set[int] = set()
         self._lock = threading.Lock()
 
@@ -536,14 +542,6 @@ class Kpb2SequenceDataset(Dataset):
                 refs_t.append(cached_ref)
             frame_paired_refs.append(refs_t)
 
-        target_indices = [
-            t
-            for t in range(n_frames)
-            if str((stream_cs[t].get("extra") or {}).get("role", "target")).lower() != "anchor"
-        ]
-        if not target_indices:
-            target_indices = list(range(n_frames))
-
         entry = {
             "manifest": manifest,
             "n_frames": n_frames,
@@ -554,20 +552,40 @@ class Kpb2SequenceDataset(Dataset):
             "loaded_arrays": loaded_arrays,
             "frame_paired_refs": frame_paired_refs,
             "max_entity_id": max_entity_id,
-            "target_indices": target_indices,
+            "bytes": len(raw),
         }
         with self._lock:
             self._verified.add(idx)
+            if idx not in self._cache:
+                self._cache_bytes += entry["bytes"]
             self._cache[idx] = entry
-            while len(self._cache) > self.max_cached_files:
-                self._cache.popitem(last=False)
+            while len(self._cache) > self.max_cached_files and self._cache_bytes > self.max_cache_bytes:
+                self._cache_bytes -= self._cache.popitem(last=False)[1]["bytes"]
         return entry
 
+    def _frames_of(self, idx: int) -> tuple[int, list[int]]:
+        """How many frames a file has and which are targets, from its manifest and read once.
+
+        A run draws tens of thousands of frames before its first step, too many to read the tensors
+        for each.
+        """
+        known = self._frames.get(idx)
+        if known is None:
+            manifest = kpb2.read_manifest(self.paths[idx])
+            n_frames, said = int(manifest["frames"]), manifest["stream_c"]
+            targets = [
+                t
+                for t in range(n_frames)
+                if str((said[t].get("extra") or {}).get("role", "target")).lower() != "anchor"
+            ]
+            known = self._frames[idx] = (n_frames, targets or list(range(n_frames)))
+        return known
+
     def num_frames(self, idx: int) -> int:
-        return int(self._load_file(idx)["n_frames"])
+        return self._frames_of(idx)[0]
 
     def target_frame_indices(self, idx: int) -> list[int]:
-        return list(self._load_file(idx)["target_indices"])
+        return list(self._frames_of(idx)[1])
 
     def get_frame(self, idx: int, t: int) -> dict[str, Any]:
         info = self._load_file(idx)

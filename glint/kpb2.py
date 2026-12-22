@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+from pathlib import Path
 import struct
 from typing import Any
 
@@ -385,6 +386,27 @@ def parse(buf: bytes | memoryview, expected_kind: str | None = None) -> Containe
     if c.total_bytes != len(buf):
         raise Kpb2Error(f"trailing bytes after kpb2 container ({len(buf) - c.total_bytes} bytes)")
     return c
+
+
+def read_manifest(path: str | Path) -> dict[str, Any]:
+    """The manifest of a `.kpb2` file alone, without reading its tensors."""
+    with open(path, "rb") as file:
+        head = file.read(HEADER_LEN)
+        if len(head) < HEADER_LEN:
+            raise Kpb2Error("truncated container header")
+        magic, version, _, manifest_offset, manifest_len, *_ = HEADER_STRUCT.unpack(head)
+        if KIND_BY_MAGIC.get(bytes(magic)) != "file" or version != FORMAT_VERSION:
+            raise Kpb2Error(f"`{path}` is not a version {FORMAT_VERSION} kpb2 file")
+        if manifest_offset != HEADER_LEN or manifest_len > MAX_MANIFEST_LEN:
+            raise Kpb2Error("invalid manifest offset or manifest too large")
+        said = file.read(manifest_len)
+    try:
+        manifest = json.loads(said.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError) as exc:
+        raise Kpb2Error(f"invalid manifest JSON: {exc}") from None
+    if len(said) != manifest_len or not isinstance(manifest, dict):
+        raise Kpb2Error("manifest is truncated or not a JSON object")
+    return manifest
 
 
 def split(buf: bytes | memoryview, expected_kind: str | None = None) -> list[Container]:

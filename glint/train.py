@@ -61,6 +61,9 @@ from glint.triton_ops import triton_available
 _INDUCTOR_MIN_MAJOR: int = 8
 _INDUCTOR_MIN_SMS: int = 68
 
+# A slow step is told from a stuck one by its line: one at the least this often, whatever `log_every`.
+LOG_AT_LEAST_EVERY_SEC: float = 15.0
+
 
 def _ensure_writable_torch_caches(
     *,
@@ -952,19 +955,20 @@ def held_back(files: int) -> int:
 def _split_kpb2_train_val(
     kpb2_paths: list[str | Path],
     val_kpb2_paths: list[str | Path] | None,
+    max_cache_bytes: int = 0,
 ) -> tuple[Kpb2SequenceDataset, list[list[dict[str, Any]]], list[int] | None, list[str]]:
     """Build strictly disjoint train/val `.kpb2` sets (zero file or frame leakage)."""
     warnings_out: list[str] = []
     paths = [Path(p) for p in kpb2_paths]
     if val_kpb2_paths:
-        train_ds = Kpb2SequenceDataset(paths)
+        train_ds = Kpb2SequenceDataset(paths, max_cache_bytes=max_cache_bytes)
         val_ds = Kpb2SequenceDataset(list(val_kpb2_paths))
         val_seqs = [val_ds[i] for i in range(min(3, len(val_ds)))]
         return train_ds, val_seqs, None, warnings_out
 
     if len(paths) >= 2:
         n_val = held_back(len(paths))
-        train_ds = Kpb2SequenceDataset(paths[:-n_val])
+        train_ds = Kpb2SequenceDataset(paths[:-n_val], max_cache_bytes=max_cache_bytes)
         val_ds = Kpb2SequenceDataset(paths[-n_val:])
         val_seqs = [val_ds[i] for i in range(len(val_ds))]
         return train_ds, val_seqs, None, warnings_out
@@ -1225,6 +1229,12 @@ def train_glint(
 
     is_main = rank == 0
     nb_cuda = device.type == "cuda"
+
+    def _say(what: str) -> None:
+        """What is being done, where a run would else be silent for long enough to seem stuck."""
+        if is_main and tcfg.log_every > 0:
+            print(f"[GLINT {GLINT_MODEL_VERSION} {tcfg.preset or 'research'}] {what}", flush=True)
+
     grad_accum = max(1, int(tcfg.grad_accum_steps))
 
     try:
@@ -1360,13 +1370,14 @@ def train_glint(
 
         if kpb2_paths:
             kpb2_dataset, kpb2_val_seqs, train_frame_slice, split_warns = _split_kpb2_train_val(
-                kpb2_paths, val_kpb2_paths
+                kpb2_paths, val_kpb2_paths, cache_bytes
             )
             warnings_list.extend(split_warns)
             if is_main:
                 val_seqs.extend(kpb2_val_seqs)
 
         if image_paths:
+            _say("Decoding the pictures to score on...")
             cpu_proj = MetricNyquistOrthogonalProjector(
                 radius=mcfg.ewa_radius,
                 prior_tau=mcfg.prior_tau,
@@ -1459,6 +1470,7 @@ def train_glint(
         # Warm up 4 GiB RAM FP16 image cache in parallel BEFORE step 1 on CUDA (zero step-time disk I/O!).
         cache_warmup_sec = 0.0
         if img_dataset is not None and len(img_dataset) > 0 and nb_cuda:
+            _say(f"Decoding {len(img_dataset)} pictures to train on...")
             t_warm0 = time.perf_counter()
             warmed_n = img_dataset.warmup_cache(max_workers=2 if ddp_active else 4)
             cache_warmup_sec = time.perf_counter() - t_warm0
@@ -1800,13 +1812,19 @@ def train_glint(
             lv, vv, gv, wv = m_vec.tolist()
             return {"loss": float(lv), "vel_loss": float(vv), "grad_loss": float(gv), "wavelet_loss": float(wv)}
 
+        last_said = time.perf_counter()
+
         def maybe_log_and_val(stage: int, local_step: int, loss_val: float) -> None:
-            nonlocal win_data_sec, win_gpu_sec, win_steps, win_samples
+            nonlocal win_data_sec, win_gpu_sec, win_steps, win_samples, last_said
             if not is_main:
                 return
             if tcfg.log_every > 0 and (
-                global_step == 1 or global_step % tcfg.log_every == 0 or global_step == total_steps
+                global_step == 1
+                or global_step % tcfg.log_every == 0
+                or global_step == total_steps
+                or time.perf_counter() - last_said >= LOG_AT_LEAST_EVERY_SEC
             ):
+                last_said = time.perf_counter()
                 lr_now = optimizer.param_groups[0]["lr"]
                 elapsed = time.perf_counter() - t_start
                 w_steps = max(1, win_steps)
@@ -1840,8 +1858,11 @@ def train_glint(
                 matcher.train()
 
         if draws_curve:
+            _say("Scoring the untrained model; the first step comes after...")
             began = time.perf_counter()
             _curve_point(began, _score(val_seqs, val_cache))
+            _say(f"Scored in {time.perf_counter() - began:.1f}s; training {total_steps} steps...")
+            last_said = time.perf_counter()
 
         # Stage 1: Single-frame sub-Nyquist & micro-texture residual flow matching (batched + async prefetch).
         matcher.train()

@@ -5,6 +5,7 @@ from __future__ import annotations
 import math
 from pathlib import Path
 
+import numpy as np
 import pytest
 import torch
 
@@ -2592,3 +2593,51 @@ def test_pictures_are_not_dropped_when_a_decoder_is_first_imported_in_threads(
     broken.write_bytes(b"#?RADIANCE\nnot a picture\n")
     ds = RealHdrSelfSupervisedDataset([good, broken], height=16, width=16)
     assert ds.warmup_cache(max_workers=2) == 1
+
+
+def test_which_frames_to_draw_is_known_without_reading_a_files_tensors(tmp_path, monkeypatch) -> None:
+    from glint import kpb2
+    from glint.data import Kpb2SequenceDataset
+
+    paths = []
+    for at in range(3):
+        drawn = np.full((3, 8, 8, 3), 0.5, np.float16)
+        said = [{"policy": {}, "clock": {}, "extra": {"role": role}} for role in ("anchor", "target", "target")]
+        tensors = [
+            {"name": name, "dtype": "f16", "shape": [3, 8, 8, 3], "data": drawn}
+            for name in ("direct_radiance", "target_rgb")
+        ]
+        paths.append(tmp_path / f"{at}.kpb2")
+        paths[-1].write_bytes(kpb2.encode("file", {"frames": 3, "size": [8, 8], "stream_c": said}, tensors))
+
+    files = Kpb2SequenceDataset(paths, max_cached_files=1)
+    with monkeypatch.context() as patched:
+        patched.setattr(files, "_load_file", lambda idx: pytest.fail("read the tensors"))
+        assert [files.target_frame_indices(at) for at in range(3)] == [[1, 2]] * 3
+        assert files.num_frames(0) == 3
+
+    # As many files as asked for are kept, and more only while they fit.
+    roomy = Kpb2SequenceDataset(paths, max_cached_files=1, max_cache_bytes=1 << 20)
+    for at in range(3):
+        files.get_frame(at, 1)
+        roomy.get_frame(at, 1)
+    assert (len(files._cache), len(roomy._cache)) == (1, 3)
+
+    paths[0].write_bytes(paths[0].read_bytes()[:80])
+    with pytest.raises(kpb2.Kpb2Error):
+        Kpb2SequenceDataset(paths).num_frames(0)
+
+
+def test_a_slow_run_says_how_far_it_is_between_its_log_steps(tmp_path, monkeypatch, capsys) -> None:
+    from glint import train
+
+    def said(least_every: float) -> str:
+        monkeypatch.setattr(train, "LOG_AT_LEAST_EVERY_SEC", least_every)
+        asked = train.TrainConfig(
+            stage1_steps=3, stage2_steps=0, stage3_steps=0, height=16, width=16, seq_frames=1, log_every=100
+        )
+        train.train_glint(asked)
+        return capsys.readouterr().out
+
+    assert "(2/3)" in said(0.0)
+    assert "(2/3)" not in said(1e9)
