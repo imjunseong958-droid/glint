@@ -1309,6 +1309,7 @@ def train_glint(
             print(f"[GLINT {GLINT_MODEL_VERSION} {tcfg.preset or 'research'}] {what}", flush=True)
 
     grad_accum = max(1, int(tcfg.grad_accum_steps))
+    ddp_net: Any | None = None
 
     try:
         # Identical initial weights across ranks before DDP; distinct data RNG per rank below.
@@ -1367,7 +1368,6 @@ def train_glint(
                         flush=True,
                     )
 
-        ddp_net: Any | None = None
         if ddp_active:
             from torch.nn.parallel import DistributedDataParallel as DDP
 
@@ -2610,5 +2610,9 @@ def train_glint(
             }
         return ema_matcher, report
     finally:
+        if ddp_net is not None:
+            # Its reducer is not to be what holds the process group last: freed by it, the group
+            # waits for its thread with the interpreter locked, and the thread waits for that lock.
+            ddp_net.logger = ddp_net.reducer = None
         if owns_pg and torch.distributed.is_initialized():
             torch.distributed.destroy_process_group()
