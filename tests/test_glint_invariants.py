@@ -1357,6 +1357,7 @@ def test_real_hdr_selfsup_dataset_training_mixed_kpb2_and_cli(tmp_path: Path) ->
         hdr_sampling_weight=3.0,
     )
     assert rep["data"]["source"] == "real_hdr"
+    assert any(w.startswith("Trained on pictures alone") for w in rep["warnings"])
     assert rep["data"]["image_train_hdr_files"] == 5 and rep["data"]["image_val_files"] == 1
     assert rep["steps_run"] == 7 and rep["skipped_nonfinite_steps"] == 0
     assert rep["val"]["val_max_obs_err"] < 1e-5
@@ -1418,6 +1419,7 @@ def test_real_hdr_selfsup_dataset_training_mixed_kpb2_and_cli(tmp_path: Path) ->
         kpb2_mix_ratio=0.5,
     )
     assert rep_mix["data"]["source"] == "kpb2+real_hdr"
+    assert not any(w.startswith("Trained on pictures alone") for w in rep_mix["warnings"])
     assert rep_mix["steps_run"] == 4 and rep_mix["skipped_nonfinite_steps"] == 0
     assert rep_mix["val"]["val_max_obs_err"] < 1e-5
 

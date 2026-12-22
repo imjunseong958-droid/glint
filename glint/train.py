@@ -1358,6 +1358,16 @@ def train_glint(
         else:
             data_source = "synthetic"
 
+        if kpb2_dataset is None and img_dataset is not None:
+            pictures_alone = (
+                "Trained on pictures alone: they have no reflected light, normals, depth or materials, "
+                "and bounce light only in `harmonize`. Add `.kpb2` files of `kerf posterior dataset` "
+                "for the net to learn light."
+            )
+            warnings_list.append(pictures_alone)
+            if is_main and tcfg.log_every > 0:
+                print(f"[GLINT {GLINT_MODEL_VERSION} {tcfg.preset}] {pictures_alone}", flush=True)
+
         # Warm up 4 GiB RAM FP16 image cache in parallel BEFORE step 1 on CUDA (zero step-time disk I/O!).
         cache_warmup_sec = 0.0
         if img_dataset is not None and len(img_dataset) > 0 and nb_cuda:
