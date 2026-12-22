@@ -34,8 +34,6 @@ def compute_metric_nyquist_base(
     mode: str = "forward",
     direct_is_beauty: bool = False,
     harmonize_delta_on_observed: bool = False,
-    prev_rgb: torch.Tensor | None = None,
-    speed_ratio: float = 1.0,
     y_obs_already_filtered: bool = False,
     compute_telemetry: bool = True,
 ) -> tuple[torch.Tensor, torch.Tensor, dict[str, Any]]:
@@ -111,13 +109,6 @@ def compute_metric_nyquist_base(
         # Pin hard-locked well-sampled observed pixels identically to footage (unless harmonize override).
         if not (diff_rc_harmonize and harmonize_delta_on_observed):
             fused = torch.where(hard_lock, footage, fused)
-
-    if prev_rgb is not None and prev_rgb.shape == fused.shape:
-        t_alpha = 0.35 if abs(speed_ratio) <= 1.5 else 0.15
-        t_blend = t_alpha * (1.0 - k_eff)
-        if not (diff_rc_harmonize and harmonize_delta_on_observed):
-            t_blend = torch.where(hard_lock, torch.zeros_like(t_blend), t_blend)
-        fused = (1.0 - t_blend) * fused + t_blend * prev_rgb
 
     fused = torch.clamp(fused, min=0.0)
 
