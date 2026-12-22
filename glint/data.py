@@ -373,6 +373,16 @@ def collate_frame_batch(samples: list[dict[str, Any]]) -> dict[str, Any]:
     return out
 
 
+def effective_policy(stream_c: dict[str, Any]) -> dict[str, Any]:
+    """A frame's policy with the settings Kerf carries for the model (`policy.extra`) beside its own.
+
+    `PosteriorPolicy` in Kerf has no field for a setting only GLINT knows (`glint_nfe`,
+    `y_obs_already_filtered`, ...): it can send one in `extra` alone.
+    """
+    policy = stream_c.get("policy") or {}
+    return {**(policy.get("extra") or {}), **policy}
+
+
 def is_precision_weighted_anisotropy(manifest: dict[str, Any]) -> bool:
     """Detect Kerf `pack --holdout` files storing additive natural-parameter `G = sum(w J^T J)`."""
     if manifest.get("cross_time_holdout") is not None:
@@ -532,7 +542,7 @@ class Kpb2SequenceDataset(Dataset):
             ten = torch.from_numpy(sl.astype(np.float32 if dtype.is_floating_point else np.int64))
             return ten.permute(0, 3, 1, 2).contiguous().to(dtype=dtype)
 
-        policy = sc.get("policy") or {}
+        policy = effective_policy(sc)
         mode = str(policy.get("mode", "forward"))
         role = (sc.get("extra") or {}).get("role")
         paired_refs = list(info["frame_paired_refs"][t_idx])

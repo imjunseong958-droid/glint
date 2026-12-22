@@ -10,6 +10,7 @@ from pathlib import Path
 
 import numpy as np
 import pytest
+import torch
 
 from glint import kpb2
 from glint.serve import (
@@ -327,3 +328,40 @@ def test_posterior_v2_batch_holdout_anisotropy_normalization_and_noise_flush(tmp
     adapter.step(state, _stream_c("cut"), "cut", (w, h), frame_tensors)
     assert not np.allclose(state["raw_noise"][0].cpu().numpy(), first_noise.cpu().numpy())
 
+
+def test_served_frames_get_the_input_the_net_is_trained_on(monkeypatch) -> None:
+    """Every frame of a stream, not only the first, is conditioned as `_prepare_step_inputs` does."""
+    import glint.serve as serve
+    from glint.data import make_synthetic_sequence
+    from glint.train import _prepare_step_inputs
+
+    adapter = GlintPosteriorAdapter(cfg=GlintConfig.nano(), device="cpu")
+    seen: list[torch.Tensor] = []
+    pack = serve.pack_conditioning_tensors
+
+    def spy(*args, **kwargs):
+        seen.append(pack(*args, **kwargs))
+        return seen[-1]
+
+    monkeypatch.setattr(serve, "pack_conditioning_tensors", spy)
+    # The settings only GLINT knows come in `policy.extra`, where Kerf puts them.
+    policy = {
+        "mode": "forward",
+        "preserve_observed_min_precision": 5.0,
+        "extra": {"y_obs_already_filtered": True, "glint_nfe": 1},
+    }
+    state = adapter.new_state()
+    for frame in make_synthetic_sequence(4, 48, 48, rich_hdr=True):
+        _, _, trained, _ = _prepare_step_inputs(adapter.matcher, frame, torch.device("cpu"))
+        tensors = {}
+        for name, value in frame.items():
+            spec = kpb2.SPEC.get(name)
+            if spec is None or name == "target_rgb" or not isinstance(value, torch.Tensor):
+                continue
+            array = value.permute(0, 2, 3, 1).numpy()
+            entry = {"name": name, "dtype": spec["dtype"], "shape": list(array.shape)}
+            tensors[name] = (entry, kpb2.pack_array(spec["dtype"], array))
+        _, _, said = adapter.step(state, {"policy": policy}, frame["continuity"], (48, 48), tensors)
+        assert said["glint"]["nfe"] == 1
+        # Tensors travel as f16, so they agree to its rounding.
+        assert (seen[-1] - trained).abs().max().item() < 5e-3

@@ -35,7 +35,7 @@ import torch
 from glint import kpb2
 from glint.baseline import compute_metric_nyquist_base
 from glint.canonical_ref import PairedRefTensor
-from glint.data import is_precision_weighted_anisotropy, normalize_anisotropy_by_precision
+from glint.data import effective_policy, is_precision_weighted_anisotropy, normalize_anisotropy_by_precision
 from glint.flow import GlintFlowMatcher
 from glint.kmdl import export_glint_to_kmdl, load_glint_from_kmdl
 from glint.model import pack_conditioning_tensors, warp_feature_backward, warp_unit_noise_backward
@@ -145,7 +145,7 @@ class GlintPosteriorAdapter:
         }
 
     def new_state(self) -> dict[str, Any]:
-        return {"mem": None, "prev_rgb": None, "raw_noise": None, "frames": 0, "bank": {}}
+        return {"mem": None, "raw_noise": None, "frames": 0, "bank": {}}
 
     def _decode_tensor(
         self,
@@ -221,7 +221,6 @@ class GlintPosteriorAdapter:
         flushed = continuity in ("cut", "seek")
         if flushed:
             state["mem"] = None
-            state["prev_rgb"] = None
             state["raw_noise"] = None
             state["frames"] = 0
 
@@ -242,7 +241,7 @@ class GlintPosteriorAdapter:
         canon_t = self._decode_tensor(tensors, "canonical_xyz", height, width, 3)
         entity_t = self._decode_tensor(tensors, "entity_id", height, width, 1, dtype=torch.long)
 
-        policy = stream_c.get("policy") or {}
+        policy = effective_policy(stream_c)
         mode = str(policy.get("mode", "forward"))
         mode_idx = MODE_TO_ID.get(mode, 0)
         threshold = policy.get("preserve_observed_min_precision")
@@ -254,7 +253,6 @@ class GlintPosteriorAdapter:
         nfe = int(policy.get("glint_nfe", policy.get("bridge_nfe", self.cfg.nfe_steps)))
         noise_scale_raw = policy.get("glint_noise_scale")
         noise_scale = float(noise_scale_raw) if noise_scale_raw is not None else None
-        speed_ratio = float((stream_c.get("clock") or {}).get("speed_ratio", 1.0))
 
         gates = self.matcher.projector.build_gates(
             precision_t,
@@ -281,8 +279,6 @@ class GlintPosteriorAdapter:
             mode=mode,
             direct_is_beauty=direct_is_beauty,
             harmonize_delta_on_observed=harmonize_obs,
-            prev_rgb=state["prev_rgb"],
-            speed_ratio=speed_ratio,
             y_obs_already_filtered=obs_filtered,
         )
 
@@ -334,7 +330,6 @@ class GlintPosteriorAdapter:
 
         if continuity not in ("drag_preview", "edit_delta"):
             state["mem"] = next_mem
-            state["prev_rgb"] = out_rgb_t.detach()
             state["raw_noise"] = next_raw_noise
             state["frames"] += 1
 
