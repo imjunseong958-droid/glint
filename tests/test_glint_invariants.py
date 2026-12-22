@@ -539,11 +539,8 @@ def test_odd_non_power_of_two_resolution_forward_backward_and_ode() -> None:
     assert bool(torch.isfinite(out_rgb).all().item())
 
 
-def test_safe_optimizer_step_kmdl_corruption_and_kaggle_notebook_contract(tmp_path: Path) -> None:
-    """Verify NaN grad guard, .kmdl corruption rejection, and Kaggle notebook syntax/contracts."""
-    import ast
-    import json
-
+def test_safe_optimizer_step_and_kmdl_corruption(tmp_path: Path) -> None:
+    """Verify NaN grad guard and .kmdl corruption rejection."""
     # 1. _safe_optimizer_step must skip NaN/Inf gradients without touching weights
     p = torch.nn.Parameter(torch.tensor([1.0, -2.0, 3.0], dtype=torch.float32))
     opt = torch.optim.AdamW([p], lr=1e-1)
@@ -580,27 +577,6 @@ def test_safe_optimizer_step_kmdl_corruption_and_kaggle_notebook_contract(tmp_pa
     trunc.write_bytes(bytes(raw[:52]))
     with pytest.raises(ValueError, match="truncated"):
         load_glint_from_kmdl(trunc)
-
-    # 3. Kaggle notebook JSON, AST (including embedded GPU-1 worker script), and Cell 4/5 contracts
-    nb_path = Path(__file__).resolve().parents[1] / "notebooks" / "glint_kaggle_suite.ipynb"
-    if nb_path.exists():
-        nb = json.loads(nb_path.read_text(encoding="utf-8"))
-        code_cells = [c for c in nb["cells"] if c.get("cell_type") == "code"]
-        assert len(code_cells) >= 5
-        for cell in code_cells:
-            src = "".join(cell.get("source", []))
-            tree = ast.parse(src)
-            # Also syntax-check embedded multi-line worker script strings
-            for node in ast.walk(tree):
-                if isinstance(node, ast.Assign):
-                    for tgt in node.targets:
-                        if isinstance(tgt, ast.Name) and tgt.id == "_GPU1_NANO_WORKER":
-                            assert isinstance(node.value, ast.Constant) and isinstance(node.value.value, str)
-                            ast.parse(node.value.value)
-        cell4_src = "".join(code_cells[3].get("source", []))
-        assert "_prepare_step_inputs" in cell4_src, "Cell 4 visual audit must use _prepare_step_inputs for rich_hdr parity"
-        cell5_src = "".join(code_cells[4].get("source", []))
-        assert "'precision': ({'name': 'precision', 'dtype': 'f32'" in cell5_src
 
 
 def test_kaggle_t4_vectorized_ewa_self_adjoint_proj_and_batched_stage2():

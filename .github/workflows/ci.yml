@@ -65,10 +65,10 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           pip install --index-url https://download.pytorch.org/whl/cpu "${{ matrix.torch-spec }}"
-          pip install numpy pytest "flip-evaluator>=1.6" "pyoidn>=2.5"
+          pip install numpy pytest "flip-evaluator>=1.6" "pyoidn>=2.5" ipython
           pip install --no-build-isolation --no-deps -e .
       - name: Run full GLINT invariant & Posterior v2 server suite
         env:
           OMP_NUM_THREADS: "2"
           MKL_NUM_THREADS: "2"
-        run: pytest -v --tb=short tests/test_glint_invariants.py tests/test_posterior_server.py tests/test_open_datasets.py tests/test_rooms.py tests/test_sizes.py tests/test_bench.py
+        run: pytest -v --tb=short tests/test_glint_invariants.py tests/test_posterior_server.py tests/test_open_datasets.py tests/test_rooms.py tests/test_sizes.py tests/test_bench.py tests/test_notebook.py
