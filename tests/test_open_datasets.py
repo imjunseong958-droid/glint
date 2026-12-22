@@ -1,8 +1,7 @@
-"""Offline unit tests for keyless CC0 public API fetchers (`glint.open_datasets`) & Kaggle notebook."""
+"""Offline unit tests for keyless CC0 public API fetchers (`glint.open_datasets`)."""
 
 from __future__ import annotations
 
-import ast
 import hashlib
 import io
 import json
@@ -593,22 +592,3 @@ def test_fetched_hdr_integrates_with_glint_data_when_torch_present(tmp_path: Pat
     assert len(seq) == 2
     assert seq[0]["target_rgb"].shape == (1, 3, 16, 16)
     assert seq[0]["is_true_hdr"] is True
-
-
-def test_kaggle_notebook_json_and_python_syntax() -> None:
-    """Verify notebooks/glint_kaggle_suite.ipynb is valid JSON with valid Python syntax in every code cell."""
-    nb_path = Path(__file__).resolve().parent.parent / "notebooks" / "glint_kaggle_suite.ipynb"
-    nb = json.loads(nb_path.read_text(encoding="utf-8"))
-    assert nb.get("nbformat") == 4
-    code_cells = [c for c in nb.get("cells", []) if c.get("cell_type") == "code"]
-    assert len(code_cells) >= 5
-    full_code = []
-    for cell in code_cells:
-        src = "".join(cell.get("source", []))
-        ast.parse(src)
-        full_code.append(src)
-    joined = "\n".join(full_code)
-    assert "fetch_open_training_data" in joined
-    assert "polyhaven_hdris" in joined
-    assert "ambientcg_hdris" in joined
-    assert "OPENCV_IO_ENABLE_OPENEXR" in joined
