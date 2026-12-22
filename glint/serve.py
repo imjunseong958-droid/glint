@@ -33,7 +33,7 @@ import numpy as np
 import torch
 
 from glint import kpb2
-from glint.baseline import compute_metric_nyquist_base
+from glint.baseline import compute_metric_nyquist_base, observed_with_light
 from glint.canonical_ref import PairedRefTensor
 from glint.data import effective_policy, is_precision_weighted_anisotropy, normalize_anisotropy_by_precision
 from glint.flow import GlintFlowMatcher
@@ -310,7 +310,16 @@ class GlintPosteriorAdapter:
             )
 
         paired_refs = self._resolve_paired_refs(stream_c, slab_reader)
-        retract_obs = footage_t if (footage_t is not None and not (mode == "harmonize" and harmonize_obs)) else None
+        retract_obs = None
+        if footage_t is not None and not (mode == "harmonize" and harmonize_obs):
+            retract_obs = observed_with_light(
+                footage_t,
+                [ind_diff_t, ind_spec_t, vol_t, sss_t],
+                mode=mode,
+                gates=gates,
+                projector=self.matcher.projector,
+                y_obs_already_filtered=obs_filtered,
+            )
         out_rgb_t, next_mem, next_raw_noise = self.matcher.sample_ode(
             l_init_t,
             cond_phys,

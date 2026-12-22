@@ -18,6 +18,45 @@ from typing import Any
 import torch
 
 from glint.projector import MetricNyquistOrthogonalProjector
+from glint.spec import MODE_TO_ID
+
+
+def _harmonize_rows(mode: str | torch.Tensor) -> bool | torch.Tensor:
+    """Whether a batch is harmonized, or which rows are, as `[B,1,1,1]`, for `[B]` mode ids."""
+    if isinstance(mode, str):
+        return mode == "harmonize"
+    return (mode == MODE_TO_ID["harmonize"]).view(-1, 1, 1, 1)
+
+
+def _sum_of_passes(like: torch.Tensor, passes: list[torch.Tensor]) -> torch.Tensor:
+    total = torch.zeros_like(like)
+    for buf in passes:
+        total = total + torch.nan_to_num(buf, nan=0.0, posinf=1e4, neginf=-1e4)
+    return total
+
+
+def observed_with_light(
+    footage_rgb: torch.Tensor,
+    passes: list[torch.Tensor | None],
+    *,
+    mode: str | torch.Tensor,
+    gates: dict[str, Any],
+    projector: MetricNyquistOrthogonalProjector,
+    y_obs_already_filtered: bool = False,
+) -> torch.Tensor:
+    """The observation a frame is held to: the footage, and in `harmonize` the light added to it.
+
+    `compute_metric_nyquist_base` adds the light to observed surfaces. Holding the frame to the
+    bare footage after that would take the light off again wherever the footage is stretched.
+    """
+    rows = _harmonize_rows(mode)
+    given = [t for t in passes if t is not None]
+    if rows is False or not given:
+        return footage_rgb
+    light = _sum_of_passes(footage_rgb, given)
+    if y_obs_already_filtered:
+        light = projector.apply_ewa(light, gates["ewa_weights"], gates["gather_indices"])
+    return torch.clamp(footage_rgb + light * rows, min=0.0)
 
 
 def compute_metric_nyquist_base(
@@ -31,7 +70,7 @@ def compute_metric_nyquist_base(
     footage_alpha: torch.Tensor | None = None,
     gates: dict[str, Any],
     projector: MetricNyquistOrthogonalProjector,
-    mode: str = "forward",
+    mode: str | torch.Tensor = "forward",
     direct_is_beauty: bool = False,
     harmonize_delta_on_observed: bool = False,
     y_obs_already_filtered: bool = False,
@@ -53,9 +92,7 @@ def compute_metric_nyquist_base(
     indirect_delta = None
     mean_indirect_energy_t: torch.Tensor | None = None
     if indirect_passes:
-        indirect_delta = torch.zeros_like(direct)
-        for _, buf in indirect_passes:
-            indirect_delta = indirect_delta + torch.nan_to_num(buf, nan=0.0, posinf=1e4, neginf=-1e4)
+        indirect_delta = _sum_of_passes(direct, [buf for _, buf in indirect_passes])
         if compute_telemetry:
             mean_indirect_energy_t = indirect_delta.abs().mean().detach()
 
@@ -64,8 +101,10 @@ def compute_metric_nyquist_base(
     else:
         candidate = direct
 
+    # `mode` is one for the whole batch, or a `[B]` tensor of mode ids, one a row.
+    harmonize_rows = _harmonize_rows(mode)
     diff_rc_harmonize = (
-        mode == "harmonize" and footage_rgb is not None and indirect_delta is not None
+        harmonize_rows is not False and footage_rgb is not None and indirect_delta is not None
     )
 
     prec = gates["prec"]
@@ -104,7 +143,7 @@ def compute_metric_nyquist_base(
             fused = (1.0 - k_eff) * candidate + k_eff * footage
 
         if diff_rc_harmonize:
-            fused = torch.clamp(fused + k_eff * indirect_delta, min=0.0)
+            fused = torch.clamp(fused + k_eff * indirect_delta * harmonize_rows, min=0.0)
 
         # Pin hard-locked well-sampled observed pixels identically to footage (unless harmonize override).
         if not (diff_rc_harmonize and harmonize_delta_on_observed):

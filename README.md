@@ -44,6 +44,8 @@ glint fetch-data --out-dir ./hdris --sources polyhaven_hdris,ambientcg_hdris,pol
 # Stage 1 pretrain on real HDR/EXR/PNG/JPG folders (zero manual labels)
 glint train --preset base --image-dir ./hdris --height 256 --width 256 --batch-size 4 --stage1 400 --stage2 120 --stage3 120 --device cuda --out glint_base.kmdl
 
+# Kerf writes what a live session sends the model, and a path-traced target beside it
+kerf posterior dataset rooms/* --each 8 --scale 0.5 --target across=2,paths=64 -o kerf_kpb2
 # Stage 2 fine-tune from a Phase-1 .kmdl/.pt checkpoint onto Kerf .kpb2 bundles (optional HDR replay mix)
 glint train --preset base --init-checkpoint glint_base.kmdl --kpb2-dir ./kerf_kpb2 --image-dir ./hdris --kpb2-mix 0.7 --lr 1e-4 --height 256 --width 256 --batch-size 4 --device cuda --out glint_base_ft.kmdl
 

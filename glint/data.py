@@ -239,10 +239,16 @@ def make_synthetic_sequence(
             direct, ind_diff, ind_spec, _, target = _frame_fields(phase_x, phase_y)
 
         tgt_b = target.unsqueeze(0)
+        plate = tgt_b
+        if mode_idx == MODE_TO_ID["harmonize"]:
+            # The plate was filmed without the light, and where it is locked it stays so.
+            light = (ind_diff + ind_spec).unsqueeze(0)
+            plate = torch.clamp(tgt_b - light, min=0.01)
+            tgt_b = torch.where(gates["hard_lock"], plate, plate + light)
         if gates["has_sub_nyquist"]:
-            footage_rgb = proj.apply_ewa(tgt_b, gates["ewa_weights"], gates["gather_indices"])
+            footage_rgb = proj.apply_ewa(plate, gates["ewa_weights"], gates["gather_indices"])
         else:
-            footage_rgb = tgt_b.clone()
+            footage_rgb = plate.clone()
         footage_rgb = footage_rgb * footage_alpha
 
         motion_bwd = torch.zeros((1, 2, height, width), device=device)
@@ -287,6 +293,35 @@ def make_synthetic_sequence(
     return seq
 
 
+LIGHT_PASSES = ("indirect_diffuse", "indirect_specular", "volume_radiance", "sss_radiance")
+
+
+def _added_light(
+    direct: torch.Tensor,
+    canon_xy: torch.Tensor,
+    *,
+    ang: torch.Tensor,
+    edge: torch.Tensor,
+    gain: torch.Tensor,
+) -> torch.Tensor:
+    """Bounce light an engine adds to a plate: `direct` times a smooth ramp fixed to the surface.
+
+    `canon_xy` is `[B,2,H,W]`, `ang` and `edge` are `[B,1,1,1]`, and `gain` is `[B,3,1,1]`, 0 on
+    rows that get none.
+    """
+    along = canon_xy[:, 0:1] * torch.cos(ang) + canon_xy[:, 1:2] * torch.sin(ang)
+    return direct * gain * torch.sigmoid(4.0 * (along - edge))
+
+
+def _draw_added_light(gen: torch.Generator, mode_name: str) -> tuple[float, float, torch.Tensor]:
+    """`(ang, edge, gain [3,1,1])` of `_added_light`; `gain` is 0 but in `harmonize`."""
+    ang = float(torch.empty(()).uniform_(0.0, 2.0 * math.pi, generator=gen).item())
+    edge = float(torch.empty(()).uniform_(-0.6, 0.6, generator=gen).item())
+    gain = torch.empty((3, 1, 1)).uniform_(0.7, 1.3, generator=gen)
+    gain = gain * float(torch.empty(()).uniform_(0.1, 0.9, generator=gen).item())
+    return ang, edge, gain if mode_name == "harmonize" else torch.zeros_like(gain)
+
+
 def collate_frame_batch(samples: list[dict[str, Any]]) -> dict[str, Any]:
     """Collate `B` single-frame sample dicts into one batched GPU training sample.
 
@@ -321,6 +356,13 @@ def collate_frame_batch(samples: list[dict[str, Any]]) -> dict[str, Any]:
     for key in tensor_keys:
         if all(s.get(key) is not None for s in samples):
             out[key] = torch.cat([s[key] for s in samples], dim=0)
+        elif key in LIGHT_PASSES and any(s.get(key) is not None for s in samples):
+            # A sample without the pass has none of that light. Leaving the pass out would take it
+            # from the samples that have it, whose targets are lit by it.
+            out[key] = torch.cat(
+                [torch.zeros_like(s["direct_radiance"]) if s.get(key) is None else s[key] for s in samples],
+                dim=0,
+            )
 
     # Remap entity_id & paired_refs cleanly into disjoint non-overlapping intervals per batch item.
     if all(s.get("entity_id") is not None for s in samples):
@@ -1568,6 +1610,9 @@ class RealHdrSelfSupervisedDataset(Dataset):
         gf_radius_l: list[int] = []
         gf_eps_l: list[float] = []
         base_tint_l: list[torch.Tensor] = []
+        light_ang_l: list[float] = []
+        light_edge_l: list[float] = []
+        light_gain_l: list[torch.Tensor] = []
         cut_frame_l: list[int] = []
         mode_id_l: list[int] = []
         f_idx_rows: list[list[int]] = []
@@ -1644,6 +1689,11 @@ class RealHdrSelfSupervisedDataset(Dataset):
                 cut_f = int(torch.randint(1, self.seq_frames, (1,), generator=gen).item())
             cut_frame_l.append(cut_f)
 
+            l_ang, l_edge, l_gain = _draw_added_light(gen, mode_name)
+            light_ang_l.append(l_ang)
+            light_edge_l.append(l_edge)
+            light_gain_l.append(l_gain)
+
             if frame_indices_per_item is not None:
                 f_idx_rows.append([int(ti) for ti in frame_indices_per_item[bi]])
             else:
@@ -1695,10 +1745,14 @@ class RealHdrSelfSupervisedDataset(Dataset):
             "gf_radius_list": gf_radius_l,
             "gf_eps": torch.tensor(gf_eps_l, dtype=torch.float32).view(b, 1, 1, 1),
             "base_tint": torch.stack(base_tint_l, dim=0),  # [B, 3, 1, 1]
+            "light_ang": torch.tensor(light_ang_l, dtype=torch.float32).view(b, 1, 1, 1),
+            "light_edge": torch.tensor(light_edge_l, dtype=torch.float32).view(b, 1, 1, 1),
+            "light_gain": torch.stack(light_gain_l, dim=0),  # [B, 3, 1, 1]
             "mode_id": torch.tensor(mode_id_l, dtype=torch.long),
             "frame_indices": torch.tensor(f_idx_rows, dtype=torch.float32),  # [B, T]
             "continuities_per_t": continuities_per_t,
             "is_cut_per_t": is_cut_per_t,
+            "any_light": MODE_TO_ID["harmonize"] in mode_id_l,
             "pad_m": pad_m,
             "n_t": n_t,
         }
@@ -1856,6 +1910,7 @@ class RealHdrSelfSupervisedDataset(Dataset):
         gf_radius_list: list[int] = raw["gf_radius_list"]
         gf_eps = raw["gf_eps"].to(dev, non_blocking=nb)
         base_tint = raw["base_tint"].to(dev, non_blocking=nb)
+        light_at = {k: raw[f"light_{k}"].to(dev, non_blocking=nb) for k in ("ang", "edge", "gain")}
         frame_indices = raw["frame_indices"].to(dev, non_blocking=nb)  # [B, T]
 
         # Group batch indices by guided-filter radius (at most 5 tiny buckets 3..7).
@@ -1938,9 +1993,18 @@ class RealHdrSelfSupervisedDataset(Dataset):
                 dim=1,
             )
 
+            # A harmonized plate was filmed without the light the engine gives, and is answered
+            # with it but where it is locked. `base_tint` is the direct light's error, not this one's.
+            light: dict[str, torch.Tensor] = {}
+            if raw["any_light"]:
+                light_rgb = _added_light(direct_rgb / base_tint, canonical_xyz[:, :2], **light_at)
+                light["indirect_diffuse"] = light_rgb
+                target_rgb = torch.where(gates["hard_lock"], target_rgb, target_rgb + light_rgb)
+
             out_frames.append(
                 {
                     "direct_radiance": direct_rgb,
+                    **light,
                     "target_rgb": target_rgb,
                     "footage_rgb": footage_rgb,
                     "footage_alpha": footage_alpha,
@@ -2080,6 +2144,7 @@ class RealHdrSelfSupervisedDataset(Dataset):
         cut_frame = -1
         if self.seq_frames >= 3 and not self.deterministic and float(torch.rand((), generator=gen).item()) < 0.15:
             cut_frame = int(torch.randint(1, self.seq_frames, (1,), generator=gen).item())
+        light_ang, light_edge, light_gain = _draw_added_light(gen, mode_name)
 
         footage_alpha = (prec > 0.0).to(dtype=torch.float32)
         entity_id = torch.ones((1, 1, h, w), dtype=torch.long)
@@ -2129,6 +2194,9 @@ class RealHdrSelfSupervisedDataset(Dataset):
             aniso_f = torch.zeros((1, 3, h, w), dtype=torch.float32)
             aniso_f[:, 0] = obs_bool[:, 0].to(torch.float32)
             aniso_f[:, 2] = obs_bool[:, 0].to(torch.float32)
+
+        # Without stretched pixels all that is observed well enough to be kept is locked.
+        hard_lock = gates_tmp["hard_lock"] if gates_tmp is not None else prec >= 5.0
 
         t_list = list(range(self.seq_frames)) if frame_indices is None else [int(ti) for ti in frame_indices]
         seq: list[dict[str, Any]] = []
@@ -2195,8 +2263,21 @@ class RealHdrSelfSupervisedDataset(Dataset):
                 [(gx + shift_x) * scale_x - 1.0, (gy + shift_y) * scale_y - 1.0, zero_hw], dim=0
             ).unsqueeze(0)
 
+            light: dict[str, torch.Tensor] = {}
+            if mode_name == "harmonize":
+                light_rgb = _added_light(
+                    direct_rgb / base_tint,
+                    canonical_xyz[:, :2],
+                    ang=torch.full((1, 1, 1, 1), light_ang),
+                    edge=torch.full((1, 1, 1, 1), light_edge),
+                    gain=light_gain.unsqueeze(0),
+                )
+                light["indirect_diffuse"] = light_rgb.to(dev)
+                target_rgb = torch.where(hard_lock, target_rgb, target_rgb + light_rgb)
+
             frame_dict: dict[str, Any] = {
                 "direct_radiance": direct_rgb.to(dev),
+                **light,
                 "target_rgb": target_rgb.to(dev),
                 "footage_rgb": footage_rgb.to(dev),
                 "footage_alpha": alpha_dev,
