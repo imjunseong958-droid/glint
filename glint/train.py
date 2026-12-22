@@ -31,7 +31,7 @@ from typing import Any, Callable
 
 import torch
 
-from glint.baseline import compute_metric_nyquist_base
+from glint.baseline import compute_metric_nyquist_base, observed_with_light
 from glint.canonical_ref import PairedRefTensor
 from glint.data import (
     Kpb2SequenceDataset,
@@ -393,6 +393,32 @@ class _AsyncStagePrefetcher:
         self._staged = None
 
 
+def _observation_held(
+    matcher: GlintFlowMatcher,
+    sample: dict[str, Any],
+    device: torch.device,
+    gates: dict[str, Any],
+    *,
+    non_blocking: bool,
+) -> torch.Tensor | None:
+    """The observation the sampled frame is held to, as the server holds it (`None` without footage)."""
+    if sample.get("footage_rgb") is None:
+        return None
+
+    def on_device(key: str) -> torch.Tensor | None:
+        v = sample.get(key)
+        return v if v is None or v.device == device else v.to(device, non_blocking=non_blocking)
+
+    return observed_with_light(
+        on_device("footage_rgb"),
+        [on_device(k) for k in ("indirect_diffuse", "indirect_specular", "volume_radiance", "sss_radiance")],
+        mode=on_device("mode_id"),
+        gates=gates,
+        projector=matcher.projector,
+        y_obs_already_filtered=bool(sample.get("y_obs_already_filtered", False)),
+    )
+
+
 def _prepare_step_inputs(
     matcher: GlintFlowMatcher,
     sample: dict[str, Any],
@@ -407,7 +433,7 @@ def _prepare_step_inputs(
     if sample.get("target_rgb") is None:
         raise ValueError(
             "training sample is missing required `target_rgb` supervision tensor "
-            "(export held-out `.kpb2` bundles with `kerf posterior pack --holdout`)"
+            "(export training `.kpb2` bundles with `kerf posterior dataset`)"
         )
     nb = (device.type == "cuda") if non_blocking is None else bool(non_blocking)
     sync_ok = (device.type != "cuda") if allow_sync is None else bool(allow_sync)
@@ -451,6 +477,7 @@ def _prepare_step_inputs(
             allow_sync=sync_ok,
         )
 
+    mode_id = opt("mode_id")
     l_init, _, _ = compute_metric_nyquist_base(
         direct,
         indirect_diffuse=opt("indirect_diffuse"),
@@ -461,6 +488,7 @@ def _prepare_step_inputs(
         footage_alpha=opt("footage_alpha"),
         gates=gates,
         projector=matcher.projector,
+        mode=mode_id if mode_id is not None else "forward",
         y_obs_already_filtered=bool(sample.get("y_obs_already_filtered", False)),
         compute_telemetry=False,
     )
@@ -592,11 +620,7 @@ def _prepare_val_cache(
                         if batch.get("disocclusion") is not None
                         else None
                     ),
-                    "footage_dev": (
-                        batch["footage_rgb"].to(device, non_blocking=nb)
-                        if batch.get("footage_rgb") is not None
-                        else None
-                    ),
+                    "footage_dev": _observation_held(matcher, batch, device, gates, non_blocking=nb),
                     "mode_dev": batch["mode_id"].to(device, non_blocking=nb),
                     "canon_dev": (
                         batch["canonical_xyz"].to(device, non_blocking=nb)
@@ -650,11 +674,7 @@ def _prepare_val_cache(
                         if sample.get("disocclusion") is not None
                         else None
                     ),
-                    "footage_dev": (
-                        sample["footage_rgb"].to(device, non_blocking=nb)
-                        if sample.get("footage_rgb") is not None
-                        else None
-                    ),
+                    "footage_dev": _observation_held(matcher, sample, device, gates, non_blocking=nb),
                     "mode_dev": sample["mode_id"].to(device, non_blocking=nb),
                     "canon_dev": (
                         sample["canonical_xyz"].to(device, non_blocking=nb)
@@ -2066,15 +2086,8 @@ def train_glint(
                                     p_init, _, p_cond, p_gates = _prepare_step_inputs(
                                         matcher, prev_sample, device, non_blocking=nb_cuda, allow_sync=not nb_cuda
                                     )
-                                    p_foot_raw = prev_sample.get("footage_rgb")
-                                    p_foot = (
-                                        None
-                                        if p_foot_raw is None
-                                        else (
-                                            p_foot_raw
-                                            if p_foot_raw.device == device
-                                            else p_foot_raw.to(device, non_blocking=nb_cuda)
-                                        )
+                                    p_foot = _observation_held(
+                                        matcher, prev_sample, device, p_gates, non_blocking=nb_cuda
                                     )
                                     p_mode = prev_sample["mode_id"].to(device, non_blocking=nb_cuda)
                                     p_canon = (
@@ -2142,15 +2155,8 @@ def train_glint(
                         ):
                             prev_mem_s3 = None
                         step_samples += int(l_init.shape[0])
-                        foot_raw = sample.get("footage_rgb")
-                        footage_dev = (
-                            None
-                            if foot_raw is None
-                            else (
-                                foot_raw
-                                if foot_raw.device == device
-                                else foot_raw.to(device, non_blocking=nb_cuda)
-                            )
+                        footage_dev = _observation_held(
+                            matcher, sample, device, gates, non_blocking=nb_cuda
                         )
                         obs_filtered = bool(sample.get("y_obs_already_filtered", False))
                         mode_dev = sample["mode_id"].to(device, non_blocking=nb_cuda)

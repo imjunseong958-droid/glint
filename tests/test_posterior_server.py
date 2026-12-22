@@ -329,13 +329,18 @@ def test_posterior_v2_batch_holdout_anisotropy_normalization_and_noise_flush(tmp
     assert not np.allclose(state["raw_noise"][0].cpu().numpy(), first_noise.cpu().numpy())
 
 
-def test_served_frames_get_the_input_the_net_is_trained_on(monkeypatch) -> None:
+@pytest.mark.parametrize("mode", ["forward", "harmonize"])
+def test_served_frames_get_the_input_the_net_is_trained_on(monkeypatch, mode) -> None:
     """Every frame of a stream, not only the first, is conditioned as `_prepare_step_inputs` does."""
     import glint.serve as serve
     from glint.data import make_synthetic_sequence
+    from glint.spec import MODE_TO_ID
     from glint.train import _prepare_step_inputs
 
     adapter = GlintPosteriorAdapter(cfg=GlintConfig.nano(), device="cpu")
+    # A net that changes nothing is not held to the footage after it, as a trained one is.
+    with torch.no_grad():
+        adapter.matcher.net.out_proj.weight.fill_(1e-4)
     seen: list[torch.Tensor] = []
     pack = serve.pack_conditioning_tensors
 
@@ -346,13 +351,15 @@ def test_served_frames_get_the_input_the_net_is_trained_on(monkeypatch) -> None:
     monkeypatch.setattr(serve, "pack_conditioning_tensors", spy)
     # The settings only GLINT knows come in `policy.extra`, where Kerf puts them.
     policy = {
-        "mode": "forward",
+        "mode": mode,
         "preserve_observed_min_precision": 5.0,
         "extra": {"y_obs_already_filtered": True, "glint_nfe": 1},
     }
     state = adapter.new_state()
-    for frame in make_synthetic_sequence(4, 48, 48, rich_hdr=True):
-        _, _, trained, _ = _prepare_step_inputs(adapter.matcher, frame, torch.device("cpu"))
+    seed = {"forward": 0, "harmonize": 2}[mode]
+    for frame in make_synthetic_sequence(4, 48, 48, seed=seed, rich_hdr=True):
+        assert int(frame["mode_id"]) == MODE_TO_ID[mode]
+        _, target, trained, gates = _prepare_step_inputs(adapter.matcher, frame, torch.device("cpu"))
         tensors = {}
         for name, value in frame.items():
             spec = kpb2.SPEC.get(name)
@@ -361,7 +368,18 @@ def test_served_frames_get_the_input_the_net_is_trained_on(monkeypatch) -> None:
             array = value.permute(0, 2, 3, 1).numpy()
             entry = {"name": name, "dtype": spec["dtype"], "shape": list(array.shape)}
             tensors[name] = (entry, kpb2.pack_array(spec["dtype"], array))
-        _, _, said = adapter.step(state, {"policy": policy}, frame["continuity"], (48, 48), tensors)
+        made, _, said = adapter.step(state, {"policy": policy}, frame["continuity"], (48, 48), tensors)
         assert said["glint"]["nfe"] == 1
+        # Stretched footage is answered with the light that is in its target.
+        rgb = np.frombuffer(made[0]["data"], "<f2").astype(np.float32).reshape(1, 48, 48, 3)
+        low = [
+            adapter.matcher.projector.apply_ewa(x, gates["ewa_weights"], gates["gather_indices"])
+            for x in (torch.from_numpy(rgb).permute(0, 3, 1, 2), target)
+        ]
+        inner = torch.zeros_like(gates["sub_nyquist"])
+        inner[:, :, 4:-4, 20:28] = True
+        there = (gates["sub_nyquist"] & inner).expand_as(target)
+        off = ((low[0] - low[1]).abs() / low[1].clamp(min=0.05))[there]
+        assert there.any() and off.mean().item() < 0.01
         # Tensors travel as f16, so they agree to its rounding.
         assert (seen[-1] - trained).abs().max().item() < 5e-3

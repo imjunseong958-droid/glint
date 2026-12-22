@@ -9,6 +9,7 @@ import pytest
 import torch
 
 from glint.baseline import compute_metric_nyquist_base
+from glint.spec import MODE_TO_ID
 from glint.benchmarks import benchmark_linear_hdr_conservation, benchmark_projector_leakage
 from glint.canonical_ref import PairedRefTensor
 from glint.data import collate_frame_batch, make_synthetic_sequence
@@ -1252,8 +1253,8 @@ def test_real_hdr_selfsup_dataset_training_mixed_kpb2_and_cli(tmp_path: Path) ->
     )
     assert ds.num_hdr_files == 6 and ds.num_sdr_files == 0
 
+    # Only `harmonize` has bounce light: it is what the mode adds to the plate.
     forbidden_fake_keys = (
-        "indirect_diffuse",
         "indirect_specular",
         "volume_radiance",
         "sss_radiance",
@@ -1276,6 +1277,8 @@ def test_real_hdr_selfsup_dataset_training_mixed_kpb2_and_cli(tmp_path: Path) ->
             batch_samples.append(seq[0])
 
         for t_i, fr in enumerate(seq):
+            harmonized = int(fr["mode_id"]) == MODE_TO_ID["harmonize"]
+            assert ("indirect_diffuse" in fr) == harmonized
             for fk in forbidden_fake_keys:
                 assert fk not in fr, f"Conditioning Dropout violated: fake key `{fk}` present"
             gates = proj.build_gates(
@@ -1317,7 +1320,7 @@ def test_real_hdr_selfsup_dataset_training_mixed_kpb2_and_cli(tmp_path: Path) ->
     # Mixed paired_refs collation must produce clean disjoint batched entity_ids.
     collated = collate_frame_batch(batch_samples)
     assert collated["direct_radiance"].shape == (4, 3, 32, 32)
-    assert "indirect_diffuse" not in collated
+    assert ("indirect_diffuse" in collated) == any("indirect_diffuse" in s for s in batch_samples)
 
     # 2. Strictly disjoint train/val file split.
     train_ds, val_seqs, stats, _ = _split_image_train_val(
@@ -1828,7 +1831,11 @@ def test_phase_abc_sync_free_canonical_ref_batched_gpu_synth_and_perf_trainer(tm
     for fr in frames:
         assert fr["target_rgb"].shape == (4, 3, 32, 32)
         assert "_gates" in fr
-        for fk in ("indirect_diffuse", "indirect_specular", "normals_cam", "depth", "pbr"):
+        lit = fr["mode_id"] == MODE_TO_ID["harmonize"]
+        assert ("indirect_diffuse" in fr) == bool(lit.any())
+        if bool(lit.any()):
+            assert ((fr["indirect_diffuse"].amax(dim=(1, 2, 3)) > 0.0) == lit).all()
+        for fk in ("indirect_specular", "normals_cam", "depth", "pbr"):
             assert fk not in fr
         hl = fr["_gates"]["hard_lock"].expand_as(fr["target_rgb"])
         if bool(hl.any()):
@@ -2552,4 +2559,9 @@ def test_phase1_mem_head_neumann_fno_loss_balance_and_best_val_selection(
     assert "final_val" in rep_best and abs(rep_best["final_val"]["val_log_mse_pred"] - 0.08) < 1e-9
 
 
-
+def test_samples_without_a_light_pass_do_not_take_it_from_the_rest_of_the_batch() -> None:
+    lit = make_synthetic_sequence(1, 32, 32, seed=1, rich_hdr=True)[0]
+    unlit = {k: v for k, v in lit.items() if k != "indirect_specular"}
+    batch = collate_frame_batch([unlit, lit])
+    assert torch.equal(batch["indirect_specular"][1:], lit["indirect_specular"])
+    assert batch["indirect_specular"][:1].abs().max().item() == 0.0
