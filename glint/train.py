@@ -927,7 +927,9 @@ def _split_kpb2_train_val(
         return train_ds, val_seqs, None, warnings_out
 
     if len(paths) >= 2:
-        n_val = max(1, min(3, len(paths) // 5))
+        # Of many files, enough to hold each kind of scene: a net can better rooms and spoil what
+        # stands under a sky, and three rooms do not say so.
+        n_val = max(1, min(3, len(paths) // 5), min(8, len(paths) // 25))
         train_ds = Kpb2SequenceDataset(paths[:-n_val])
         val_ds = Kpb2SequenceDataset(paths[-n_val:])
         val_seqs = [val_ds[i] for i in range(len(val_ds))]

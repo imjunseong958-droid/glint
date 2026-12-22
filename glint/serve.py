@@ -876,6 +876,17 @@ def cli_main(argv: list[str] | None = None) -> int:
     fd.add_argument("--workers", type=int, default=8, help="Concurrent download workers")
     fd.add_argument("--seed", type=int, default=42, help="Deterministic stratified sampling seed")
 
+    mr = sub.add_parser(
+        "make-rooms", help="Write random rooms for `kerf posterior dataset` to make training files of"
+    )
+    mr.add_argument("--out-dir", default="./rooms", help="A folder a room, each with its project.kerf")
+    mr.add_argument("--count", type=int, default=400)
+    mr.add_argument("--seed", type=int, default=0, help="The first room's seed; the next has the next")
+    mr.add_argument("--frames", type=int, default=1, help="How many frames each is long")
+    mr.add_argument("--width", type=int, default=256)
+    mr.add_argument("--height", type=int, default=144)
+    mr.add_argument("--open-share", type=float, default=0.25, help="The share without walls, under a sun")
+
     args = parser.parse_args(argv)
     if args.cmd == "serve":
         adapter = GlintPosteriorAdapter(
@@ -976,6 +987,19 @@ def cli_main(argv: list[str] | None = None) -> int:
         matcher = GlintFlowMatcher(cfg)
         info = export_glint_to_kmdl(matcher.net, cfg, args.out, dtype=args.dtype)
         print(json.dumps({"path": info["path"], "sha256": info["sha256"], "bytes": info["bytes"]}, indent=2))
+        return 0
+    if args.cmd == "make-rooms":
+        from glint.rooms import write_rooms
+
+        rooms = write_rooms(
+            args.out_dir,
+            args.count,
+            seed=args.seed,
+            frames=args.frames,
+            size=(args.width, args.height),
+            open_share=args.open_share,
+        )
+        print(json.dumps({"rooms": len(rooms), "out_dir": str(args.out_dir)}, indent=2))
         return 0
     if args.cmd == "fetch-data":
         from glint.open_datasets import OpenFetchConfig, fetch_open_training_data

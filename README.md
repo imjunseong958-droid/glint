@@ -38,6 +38,10 @@ pytest -v
 # Run quantitative mathematical, sunlit HDR passband, & GN retraction benchmarks
 glint benchmark --size 48
 
+# Random rooms with every light Kerf sends, a quarter of them open ground under a sun; projects of
+# your own can go beside them
+glint make-rooms --out-dir ./rooms --count 400 --frames 8
+
 # The data to train on: what a live Kerf session sends the model, and a path-traced target beside it
 kerf posterior dataset rooms/* --each 8 --scale 0.5 --target across=2,paths=64 -o kerf_kpb2
 

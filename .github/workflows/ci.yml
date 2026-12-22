@@ -71,4 +71,4 @@ jobs:
         env:
           OMP_NUM_THREADS: "2"
           MKL_NUM_THREADS: "2"
-        run: pytest -v --tb=short tests/test_glint_invariants.py tests/test_posterior_server.py tests/test_open_datasets.py
+        run: pytest -v --tb=short tests/test_glint_invariants.py tests/test_posterior_server.py tests/test_open_datasets.py tests/test_rooms.py
