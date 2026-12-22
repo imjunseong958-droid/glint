@@ -2641,3 +2641,26 @@ def test_a_slow_run_says_how_far_it_is_between_its_log_steps(tmp_path, monkeypat
 
     assert "(2/3)" in said(0.0)
     assert "(2/3)" not in said(1e9)
+
+
+def test_two_processes_share_the_scoring_and_score_as_one_does(tmp_path) -> None:
+    import json
+    import subprocess
+    import sys
+
+    def curve(name: str, *launch: str) -> tuple[list[dict], dict]:
+        out = tmp_path / f"{name}.kmdl"
+        asked = "train --stage1 2 --stage2 1 --stage3 1 --height 16 --width 16 --seq-frames 2 --val-every 2"
+        command = [sys.executable, "-m", *launch, *asked.split(), "--out", out, "--report-json", tmp_path / name]
+        if launch[0] != "glint.serve":
+            command.append("--ddp")
+        subprocess.run([str(part) for part in command], check=True, timeout=300, capture_output=True)
+        points = [json.loads(line) for line in out.with_suffix(".curve.jsonl").read_text().splitlines()]
+        return points, json.loads((tmp_path / name).read_text())
+
+    one, _ = curve("one", "glint.serve")
+    two, said = curve("two", "torch.distributed.run", "--standalone", "--nproc_per_node=2", "-m", "glint.serve")
+    assert [point["step"] for point in two] == [point["step"] for point in one] == [0, 2, 4]
+    # The engine's own picture has no chance in it, so that its score says the parts make the whole.
+    assert two[0]["held_engine_pct"] == pytest.approx(one[0]["held_engine_pct"], abs=1e-3)
+    assert len(said["perf"]["data_ms_by_gpu"]) == 2

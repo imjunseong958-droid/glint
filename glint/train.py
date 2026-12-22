@@ -721,8 +721,12 @@ def evaluate_matcher(
     use_amp: bool = False,
     prepared_cache: dict[str, Any] | None = None,
     seen: Callable[[torch.Tensor, torch.Tensor, torch.Tensor], None] | None = None,
+    shared: bool = False,
 ) -> dict[str, float]:
     """Evaluate `matcher` on a fixed validation suite against `L_init` baseline.
+
+    When `shared`, each process of the group is given its part of the suite, all call this at the
+    same time, and each is told the score of the whole.
 
     `seen` is handed each frame's engine picture, model's picture and target, `[B,3,H,W]`.
 
@@ -929,6 +933,18 @@ def evaluate_matcher(
                     rel_hdr_ewa_err += float(err)
                 count += 1
 
+    if shared:
+        sums = torch.tensor(
+            [mse_init, mse_pred, rel_hdr_ewa_err, off_init, off_pred, light, float(count)],
+            device=device,
+            dtype=torch.float64,
+        )
+        most = torch.tensor(max_obs_err, device=device, dtype=torch.float64)
+        torch.distributed.all_reduce(sums)
+        torch.distributed.all_reduce(most, op=torch.distributed.ReduceOp.MAX)
+        mse_init, mse_pred, rel_hdr_ewa_err, off_init, off_pred, light, count = sums.tolist()
+        max_obs_err = float(most.item())
+
     denom = max(1, count)
     avg_init = mse_init / denom
     avg_pred = mse_pred / denom
@@ -1004,7 +1020,7 @@ def _split_image_train_val(
     n_val_seqs: int,
     train_seed: int | None = None,
     max_cache_bytes: int = 4 * 1024 * 1024 * 1024,
-    build_val: bool = True,
+    val_share: slice = slice(None),
 ) -> tuple[RealHdrSelfSupervisedDataset | None, list[list[dict[str, Any]]], dict[str, int], list[str]]:
     """Build strictly disjoint stratified HDR/SDR train & val sets for RealHdrSelfSupervisedDataset."""
     warnings_out: list[str] = []
@@ -1069,21 +1085,19 @@ def _split_image_train_val(
         deterministic=False,
         max_cache_bytes=max_cache_bytes,
     )
-    val_seqs: list[list[dict[str, Any]]] = []
-    if build_val:
-        val_ds = RealHdrSelfSupervisedDataset(
-            val_files,
-            height=height,
-            width=width,
-            seq_frames=seq_frames,
-            projector=projector,
-            hdr_sampling_weight=1.0,
-            seed=9000 + seed,
-            deterministic=True,
-            max_cache_bytes=min(max_cache_bytes, 512 * 1024 * 1024),
-        )
-        val_count = max(1, min(int(n_val_seqs), max(len(val_ds), 2)))
-        val_seqs = [val_ds.sample_sequence(i) for i in range(val_count)]
+    val_ds = RealHdrSelfSupervisedDataset(
+        val_files,
+        height=height,
+        width=width,
+        seq_frames=seq_frames,
+        projector=projector,
+        hdr_sampling_weight=1.0,
+        seed=9000 + seed,
+        deterministic=True,
+        max_cache_bytes=min(max_cache_bytes, 512 * 1024 * 1024),
+    )
+    val_count = max(1, min(int(n_val_seqs), max(len(val_ds), 2)))
+    val_seqs = [val_ds.sample_sequence(i) for i in range(val_count)[val_share]]
     stats = {
         "train_hdr": train_ds.num_hdr_files,
         "train_sdr": train_ds.num_sdr_files,
@@ -1363,6 +1377,8 @@ def train_glint(
         train_frame_slice: list[int] | None = None
         kpb2_dataset: Kpb2SequenceDataset | None = None
         img_dataset: RealHdrSelfSupervisedDataset | None = None
+        # What is scored is shared out: were it all one GPU's, the rest would stand idle meanwhile.
+        share = slice(rank, None, world_size) if ddp_active else slice(None)
         val_seqs: list[list[dict[str, Any]]] = []
         img_stats = {"train_hdr": 0, "train_sdr": 0, "val_files": 0}
         cache_bytes = int(max(0.25, float(tcfg.image_cache_gb)) * 1024 * 1024 * 1024)
@@ -1373,8 +1389,7 @@ def train_glint(
                 kpb2_paths, val_kpb2_paths, cache_bytes
             )
             warnings_list.extend(split_warns)
-            if is_main:
-                val_seqs.extend(kpb2_val_seqs)
+            val_seqs.extend(kpb2_val_seqs[share])
 
         if image_paths:
             _say("Decoding the pictures to score on...")
@@ -1395,13 +1410,12 @@ def train_glint(
                 train_seed=rank_data_seed,
                 n_val_seqs=12 if nb_cuda else 2,
                 max_cache_bytes=cache_bytes,
-                build_val=is_main,
+                val_share=share,
             )
             warnings_list.extend(img_warns)
-            if is_main:
-                val_seqs.extend(img_val_seqs)
+            val_seqs.extend(img_val_seqs)
 
-        if is_main and not val_seqs:
+        if kpb2_dataset is None and img_dataset is None:
             val_seqs = [
                 make_synthetic_sequence(
                     tcfg.seq_frames,
@@ -1412,14 +1426,14 @@ def train_glint(
                     projector=matcher.projector,
                     rich_hdr=tcfg.rich_hdr_data,
                 )
-                for i in range(3 if tcfg.rich_hdr_data else 2)
+                for i in range(3 if tcfg.rich_hdr_data else 2)[share]
             ]
 
         # Some of what is trained on, scored beside what is held back: how well the net has learned
         # what it is taught, against how well that carries over.
         taught_seqs: list[list[dict[str, Any]]] = []
         curve_out = Path(tcfg.out_kmdl).with_suffix(".curve.jsonl") if tcfg.out_kmdl else None
-        draws_curve = is_main and tcfg.val_every > 0 and curve_out is not None
+        draws_curve = tcfg.val_every > 0 and curve_out is not None
         if draws_curve:
             if kpb2_dataset is not None:
                 files = len(kpb2_dataset)
@@ -1428,13 +1442,13 @@ def train_glint(
                     [kpb2_dataset.get_frame(at, t) for t in train_frame_slice]
                     if train_frame_slice is not None
                     else kpb2_dataset[at]
-                    for at in sorted({i * files // some for i in range(some)})
+                    for at in sorted({i * files // some for i in range(some)})[share]
                 ]
             if img_dataset is not None and len(img_dataset) > 0:
                 taught_seqs += [
                     img_dataset.sample_sequence(i, device="cpu") for i in range(len(img_val_seqs))
                 ]
-            if not taught_seqs:
+            if kpb2_dataset is None and img_dataset is None:
                 taught_seqs = [
                     make_synthetic_sequence(
                         tcfg.seq_frames,
@@ -1498,12 +1512,14 @@ def train_glint(
 
         use_gpu_synth = bool(tcfg.gpu_data_synth) and (img_dataset is not None and len(img_dataset) > 0)
         data_gen = torch.Generator().manual_seed(rank_data_seed + 101)
+        # The same on each GPU, so that none waits while another has the slower kind of batch.
+        kind_gen = torch.Generator().manual_seed(int(tcfg.seed) + 103)
         bs = max(1, int(tcfg.batch_size))
         n_seq_cfg = max(1, int(tcfg.seq_frames))
 
         def _pick_use_kpb2() -> bool:
             if kpb2_dataset is not None and img_dataset is not None:
-                return float(torch.rand((), generator=data_gen).item()) < float(kpb2_mix_ratio)
+                return float(torch.rand((), generator=kind_gen).item()) < float(kpb2_mix_ratio)
             return kpb2_dataset is not None
 
         def _build_single_frame_jobs(n_steps: int, base_offset: int) -> list[dict[str, Any]]:
@@ -1784,14 +1800,16 @@ def train_glint(
                 nfe_steps=mcfg.nfe_steps,
                 use_amp=amp_active,
                 prepared_cache=cache,
+                shared=ddp_active,
             )
 
         def _curve_point(began: float, held: dict[str, float]) -> None:
             """How far off the net is now, of what it is taught and of what it never sees."""
             nonlocal scoring_sec
             if draws_curve:
-                assert curve_out is not None
                 taught = _score(taught_seqs, taught_cache)
+            if draws_curve and is_main:
+                assert curve_out is not None
                 point = {
                     "step": global_step,
                     "sec": round(began - t_start - scoring_sec, 2),  # Of training alone.
@@ -1812,13 +1830,20 @@ def train_glint(
             lv, vv, gv, wv = m_vec.tolist()
             return {"loss": float(lv), "vel_loss": float(vv), "grad_loss": float(gv), "wavelet_loss": float(wv)}
 
+        def _data_ms_by_gpu() -> list[float]:
+            """How long a step has waited for its data on each GPU: the slowest holds up the rest."""
+            mine = torch.tensor([1000.0 * total_data_sec / max(1, len(history))], device=device)
+            if not ddp_active:
+                return [round(float(mine.item()), 1)]
+            each = [torch.zeros_like(mine) for _ in range(world_size)]
+            torch.distributed.all_gather(each, mine)
+            return [round(float(ms.item()), 1) for ms in each]
+
         last_said = time.perf_counter()
 
         def maybe_log_and_val(stage: int, local_step: int, loss_val: float) -> None:
             nonlocal win_data_sec, win_gpu_sec, win_steps, win_samples, last_said
-            if not is_main:
-                return
-            if tcfg.log_every > 0 and (
+            if is_main and tcfg.log_every > 0 and (
                 global_step == 1
                 or global_step % tcfg.log_every == 0
                 or global_step == total_steps
@@ -1856,6 +1881,9 @@ def train_glint(
                 _record_best_val(global_step, vm)
                 _curve_point(began, vm)
                 matcher.train()
+                if ddp_active:
+                    by_gpu = ", ".join(f"{ms:.1f}ms" for ms in _data_ms_by_gpu())
+                    _say(f"Scored in {time.perf_counter() - began:.1f}s; a step's wait for data, by GPU: {by_gpu}")
 
         if draws_curve:
             _say("Scoring the untrained model; the first step comes after...")
@@ -2409,32 +2437,32 @@ def train_glint(
         raw_ema_net = _unwrap_module(ema_matcher.net)
         val_metrics: dict[str, float] = {}
         final_val_metrics: dict[str, float] | None = None
-        if is_main:
-            if val_history and val_history[-1].get("global_step") == float(global_step):
-                val_metrics = {k: v for k, v in val_history[-1].items() if k != "global_step"}
-            else:
-                began = time.perf_counter()
-                val_metrics = _score(val_seqs, val_cache)
-                val_history.append({"global_step": float(global_step), **val_metrics})
-                _record_best_val(global_step, val_metrics)
-                _curve_point(began, val_metrics)
+        if val_history and val_history[-1].get("global_step") == float(global_step):
+            val_metrics = {k: v for k, v in val_history[-1].items() if k != "global_step"}
+        else:
+            began = time.perf_counter()
+            val_metrics = _score(val_seqs, val_cache)
+            val_history.append({"global_step": float(global_step), **val_metrics})
+            _record_best_val(global_step, val_metrics)
+            _curve_point(began, val_metrics)
 
-            # Restore best validation EMA checkpoint if an earlier step outperformed the final step.
-            final_mse = float(val_metrics.get("val_log_mse_pred", float("inf")))
-            if (
-                best_ema_state is not None
-                and best_val_metrics is not None
-                and best_val_step != global_step
-                and best_val_mse < final_mse
-            ):
-                raw_ema_net.load_state_dict(
-                    {k: v.to(device=device) for k, v in best_ema_state.items()}, strict=True
-                )
-                if use_channels_last:
-                    apply_channels_last_4d(raw_ema_net)
-                final_val_metrics = dict(val_metrics)
-                val_metrics = dict(best_val_metrics)
+        # Restore best validation EMA checkpoint if an earlier step outperformed the final step.
+        final_mse = float(val_metrics.get("val_log_mse_pred", float("inf")))
+        if (
+            best_ema_state is not None
+            and best_val_metrics is not None
+            and best_val_step != global_step
+            and best_val_mse < final_mse
+        ):
+            raw_ema_net.load_state_dict(
+                {k: v.to(device=device) for k, v in best_ema_state.items()}, strict=True
+            )
+            if use_channels_last:
+                apply_channels_last_4d(raw_ema_net)
+            final_val_metrics = dict(val_metrics)
+            val_metrics = dict(best_val_metrics)
 
+        data_ms_by_gpu = _data_ms_by_gpu()
         wall_sec = time.perf_counter() - t_start
         steps_run = len(history)
         denom_steps = max(1, steps_run)
@@ -2468,6 +2496,7 @@ def train_glint(
                 "image_cache_gb": float(tcfg.image_cache_gb),
                 "avg_step_ms": round(1000.0 * total_step_sec / denom_steps, 2),
                 "avg_data_ms": round(1000.0 * total_data_sec / denom_steps, 2),
+                "data_ms_by_gpu": data_ms_by_gpu,
                 "avg_gpu_ms": round(1000.0 * total_gpu_sec / denom_steps, 2),
                 "samples_per_sec": round((total_samples_seen * world_size) / total_step_sec, 2),
                 "peak_vram_mb": round(peak_vram_mb, 1),
