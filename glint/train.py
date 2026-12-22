@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import contextlib
 import copy
+import json
 import math
 import os
 import tempfile
@@ -31,7 +32,7 @@ from typing import Any, Callable
 
 import torch
 
-from glint.baseline import compute_metric_nyquist_base, observed_with_light
+from glint.baseline import compute_metric_nyquist_base, nothing_drawn, observed_with_light
 from glint.canonical_ref import PairedRefTensor
 from glint.data import (
     Kpb2SequenceDataset,
@@ -196,6 +197,7 @@ class TrainConfig:
     log_every: int = 0
     val_every: int = 0
     kmdl_dtype: str = "f16"
+    # The model; beside it, as `.curve.jsonl`, how far off it was at each `val_every`, as it is measured.
     out_kmdl: str | None = None
     init_checkpoint: str | None = None
     # High-throughput GPU & multi-GPU training options (backwards-compatible defaults).
@@ -493,6 +495,14 @@ def _prepare_step_inputs(
         y_obs_already_filtered=bool(sample.get("y_obs_already_filtered", False)),
         compute_telemetry=False,
     )
+    gates["nothing"] = nothing_drawn(
+        l_init,
+        opt("depth"),
+        gates=gates,
+        mode=mode_id if mode_id is not None else "forward",
+        footage_rgb=opt("footage_rgb"),
+        footage_alpha=opt("footage_alpha"),
+    )
     cond_phys = pack_conditioning_tensors(
         LogRadianceCodec.encode(l_init),
         indirect_diffuse=opt("indirect_diffuse"),
@@ -707,8 +717,11 @@ def evaluate_matcher(
     eval_seed: int = 12345,
     use_amp: bool = False,
     prepared_cache: dict[str, Any] | None = None,
+    seen: Callable[[torch.Tensor, torch.Tensor, torch.Tensor], None] | None = None,
 ) -> dict[str, float]:
     """Evaluate `matcher` on a fixed validation suite against `L_init` baseline.
+
+    `seen` is handed each frame's engine picture, model's picture and target, `[B,3,H,W]`.
 
     Uses deterministic seeded Lagrangian noise transport across continuous frames so
     validation metrics are reproducible and match streaming inference behavior.
@@ -787,6 +800,8 @@ def evaluate_matcher(
             )
             prev_mem = next_mem
             prev_raw_noise = next_raw_noise
+            if seen is not None:
+                seen(l_init, pred, target)
 
             u_tgt = LogRadianceCodec.encode(target)
             u_init = LogRadianceCodec.encode(l_init)
@@ -879,6 +894,8 @@ def evaluate_matcher(
                 prev_raw_noise = next_raw_noise
                 if frame["role"] == "anchor":
                     continue
+                if seen is not None:
+                    seen(l_init, pred, target)
                 u_tgt = LogRadianceCodec.encode(target)
                 u_init = LogRadianceCodec.encode(l_init)
                 u_pred = LogRadianceCodec.encode(pred)
@@ -925,6 +942,13 @@ def evaluate_matcher(
     }
 
 
+def held_back(files: int) -> int:
+    """How many of so many Kerf files are not trained on but scored, the last ones."""
+    # Of many files, enough to hold each kind of scene: a net can better rooms and spoil what stands
+    # under a sky, and three rooms do not say so.
+    return max(1, min(3, files // 5), min(8, files // 25)) if files >= 2 else 0
+
+
 def _split_kpb2_train_val(
     kpb2_paths: list[str | Path],
     val_kpb2_paths: list[str | Path] | None,
@@ -939,9 +963,7 @@ def _split_kpb2_train_val(
         return train_ds, val_seqs, None, warnings_out
 
     if len(paths) >= 2:
-        # Of many files, enough to hold each kind of scene: a net can better rooms and spoil what
-        # stands under a sky, and three rooms do not say so.
-        n_val = max(1, min(3, len(paths) // 5), min(8, len(paths) // 25))
+        n_val = held_back(len(paths))
         train_ds = Kpb2SequenceDataset(paths[:-n_val])
         val_ds = Kpb2SequenceDataset(paths[-n_val:])
         val_seqs = [val_ds[i] for i in range(len(val_ds))]
@@ -1382,6 +1404,39 @@ def train_glint(
                 for i in range(3 if tcfg.rich_hdr_data else 2)
             ]
 
+        # Some of what is trained on, scored beside what is held back: how well the net has learned
+        # what it is taught, against how well that carries over.
+        taught_seqs: list[list[dict[str, Any]]] = []
+        curve_out = Path(tcfg.out_kmdl).with_suffix(".curve.jsonl") if tcfg.out_kmdl else None
+        draws_curve = is_main and tcfg.val_every > 0 and curve_out is not None
+        if draws_curve:
+            if kpb2_dataset is not None:
+                files = len(kpb2_dataset)
+                some = min(files, max(3, len(kpb2_val_seqs)))
+                taught_seqs += [
+                    [kpb2_dataset.get_frame(at, t) for t in train_frame_slice]
+                    if train_frame_slice is not None
+                    else kpb2_dataset[at]
+                    for at in sorted({i * files // some for i in range(some)})
+                ]
+            if img_dataset is not None and len(img_dataset) > 0:
+                taught_seqs += [
+                    img_dataset.sample_sequence(i, device="cpu") for i in range(len(img_val_seqs))
+                ]
+            if not taught_seqs:
+                taught_seqs = [
+                    make_synthetic_sequence(
+                        tcfg.seq_frames,
+                        tcfg.height,
+                        tcfg.width,
+                        seed=rank_data_seed + i,
+                        device=device,
+                        projector=matcher.projector,
+                        rich_hdr=tcfg.rich_hdr_data,
+                    )
+                    for i in range(len(val_seqs))
+                ]
+
         if kpb2_dataset is not None and img_dataset is not None:
             data_source = "kpb2+real_hdr"
         elif kpb2_dataset is not None:
@@ -1676,6 +1731,8 @@ def train_glint(
             return [collate_frame_batch([sq[t] for sq in seqs]) for t in range(len(seqs[0]))]
 
         val_cache: dict[str, Any] = {}
+        taught_cache: dict[str, Any] = {}
+        scoring_sec = 0.0
         history: list[dict[str, float]] = []
         val_history: list[dict[str, float]] = []
         best_val_mse = float("inf")
@@ -1706,6 +1763,35 @@ def train_glint(
                     k: v.detach().cpu().clone()
                     for k, v in _unwrap_module(ema_matcher.net).state_dict().items()
                 }
+
+        def _score(seqs: list[list[dict[str, Any]]], cache: dict[str, Any]) -> dict[str, float]:
+            return evaluate_matcher(
+                ema_matcher,
+                seqs,
+                device,
+                nfe_steps=mcfg.nfe_steps,
+                use_amp=amp_active,
+                prepared_cache=cache,
+            )
+
+        def _curve_point(began: float, held: dict[str, float]) -> None:
+            """How far off the net is now, of what it is taught and of what it never sees."""
+            nonlocal scoring_sec
+            if draws_curve:
+                assert curve_out is not None
+                taught = _score(taught_seqs, taught_cache)
+                point = {
+                    "step": global_step,
+                    "sec": round(began - t_start - scoring_sec, 2),  # Of training alone.
+                    "taught_pct": round(taught["val_model_err_pct"], 4),
+                    "taught_engine_pct": round(taught["val_engine_err_pct"], 4),
+                    "held_pct": round(held["val_model_err_pct"], 4),
+                    "held_engine_pct": round(held["val_engine_err_pct"], 4),
+                }
+                curve_out.parent.mkdir(parents=True, exist_ok=True)
+                with open(curve_out, "a" if global_step else "w", encoding="utf-8") as out:
+                    out.write(json.dumps(point) + "\n")
+            scoring_sec += time.perf_counter() - began
 
         def _unpack_metrics(m_vec: torch.Tensor | None, m_host: dict[str, float] | None) -> dict[str, float]:
             if m_host is not None:
@@ -1746,17 +1832,16 @@ def train_glint(
                 win_steps = 0
                 win_samples = 0
             if tcfg.val_every > 0 and global_step % tcfg.val_every == 0:
-                vm = evaluate_matcher(
-                    ema_matcher,
-                    val_seqs,
-                    device,
-                    nfe_steps=mcfg.nfe_steps,
-                    use_amp=amp_active,
-                    prepared_cache=val_cache,
-                )
+                began = time.perf_counter()
+                vm = _score(val_seqs, val_cache)
                 val_history.append({"global_step": float(global_step), **vm})
                 _record_best_val(global_step, vm)
+                _curve_point(began, vm)
                 matcher.train()
+
+        if draws_curve:
+            began = time.perf_counter()
+            _curve_point(began, _score(val_seqs, val_cache))
 
         # Stage 1: Single-frame sub-Nyquist & micro-texture residual flow matching (batched + async prefetch).
         matcher.train()
@@ -2307,16 +2392,11 @@ def train_glint(
             if val_history and val_history[-1].get("global_step") == float(global_step):
                 val_metrics = {k: v for k, v in val_history[-1].items() if k != "global_step"}
             else:
-                val_metrics = evaluate_matcher(
-                    ema_matcher,
-                    val_seqs,
-                    device,
-                    nfe_steps=mcfg.nfe_steps,
-                    use_amp=amp_active,
-                    prepared_cache=val_cache,
-                )
+                began = time.perf_counter()
+                val_metrics = _score(val_seqs, val_cache)
                 val_history.append({"global_step": float(global_step), **val_metrics})
                 _record_best_val(global_step, val_metrics)
+                _curve_point(began, val_metrics)
 
             # Restore best validation EMA checkpoint if an earlier step outperformed the final step.
             final_mse = float(val_metrics.get("val_log_mse_pred", float("inf")))

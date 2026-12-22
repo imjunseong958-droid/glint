@@ -36,6 +36,29 @@ Any other size is `--preset <width>x<depth>`. The size of `scaled` is a starting
 glint study --sizes research,48x1,96x1,96x2 --kpb2-dir ./kerf_kpb2 --held-dir ./held_rooms --held-dir ./held_open --stage1 20000 --batch-size 16 --device cuda --out study.json
 ```
 
+## How good, and how fast
+
+`glint bench` scores trained models by the measures rendering papers report, times them the way MLPerf times a single stream, and writes one page of charts, tables and pictures (`bench/report.html`, its numbers in `bench/bench.json`):
+
+```bash
+pip install -e ".[bench]"
+kerf posterior dataset held_rooms/* --each 8 --scale 0.5 --target across=2,paths=16 -o held
+kerf posterior dataset held_rooms/* --each 8 --scale 0.5 --target across=1,paths=1 -o 1_path_a_pixel
+glint bench --kmdl glint_research.kmdl --kmdl glint_scaled.kmdl --held-dir held --traced-dir 1_path_a_pixel --device cuda
+```
+
+| | What is measured | Against |
+|---|---|---|
+| Training | Error on what is taught and on scenes never seen, by step, with how long it took | The engine's own picture |
+| Picture | HDR- and LDR-FLIP (NVIDIA's own code), PSNR, SSIM, relMSE, SMAPE, and tPSNR for flicker | The engine's own picture, that through Intel's Open Image Denoise, and few-path tracing bare and denoised (`--traced-dir`) |
+| Speed | p50, p90 and p99 of a frame at 720p, 1080p, 1440p and 4K, drawn and over footage, and where its time goes | 60 and 24 frames a second, and Open Image Denoise on the same device |
+| GPU | Memory, watts, joules a frame, how busy it is, and FP32 beside FP16 | |
+
+- `glint train --val-every N` writes the two training curves as it goes, to `.curve.jsonl` beside `--out`. The bench finds them there; the notebook draws them while it trains.
+- Score on files the models were not trained on. The bench does not know what they were trained on.
+- A frame's time is from the bytes Kerf sends to the bytes it gets back, without the connection.
+- `glint serve --amp` runs the net in FP16. It is off until a bench on the GPU at hand says it is quicker and as good.
+
 ## Quick Start & Kaggle `GPU T4 x2` Training
 
 ```bash
@@ -50,9 +73,9 @@ glint benchmark --size 48
 glint make-rooms --out-dir ./rooms --count 400 --frames 8
 
 # The data to train on: what a live Kerf session sends the model, and a path-traced target beside
-# it. An hour on four CPU cores. The Kerf that makes it is to be the one the model will serve:
+# it. The Kerf that makes it is to be the one the model will serve:
 # files from before industrial-kerf#880 have no motion_bwd, and are to be made again
-kerf posterior dataset rooms/* --each 8 --scale 0.5 --target across=2,paths=4 -o kerf_kpb2
+kerf posterior dataset rooms/* --each 8 --scale 0.5 --target across=2,paths=16 -o kerf_kpb2
 
 # Pictures, for texture and footage: CC0 linear HDRIs + PBR albedo textures via keyless public APIs
 glint fetch-data --out-dir ./hdris --sources polyhaven_hdris,ambientcg_hdris,polyhaven_textures
@@ -80,13 +103,13 @@ Once the research model says the data is right, `--preset scaled` trains the lar
 | Both at once, 7 batches of 10 from Kerf's 440 | 3.84%, 3.88% | 3.53%, 3.59% | 3.12%, 3.21% |
 
 - **Pictures first, not both at once.** Mixed in, they spoil the light most. Before Kerf's files they cost little, and nothing where there are few of those. For light alone, leave them out.
-- **`paths=4` is enough.** Targets four times as clean (`paths=16`) taught 160 rooms no better: 3.52% and 3.58%, against 3.53% and 3.55%.
+- **Targets have to be clean: `paths=16`, not `paths=4`.** In 800 steps they teach alike. In 2,400 a net learns the noise of `paths=4` as if it were texture, and makes some of its own: 160 rooms at `paths=4` then leave it at 3.90% and 3.92% as served, against 3.52% and 3.51% at `paths=16`. The table was scored without the noise a served model starts from, which hides this; `glint study` and `glint bench` score with it.
 - **Every light has to be there.** Trained on rooms without smoke or skin, a net is worse than the engine where those are: 4.46% and 4.52% of the light there, against the engine's 4.13%. With them it is 3.70% and 4.11%.
 - **Size does not show in so short a run.** 0.4, 0.9 and 3.5 million parameters came within 0.1% of each other.
 
 What this does not say: under a sky no net here beat the engine yet. Nothing here measured texture, footage, or how steady a sequence is, and so not what pictures are worth there.
 
-For dual-GPU cloud training, upload [`notebooks/glint_kaggle_suite.ipynb`](notebooks/glint_kaggle_suite.ipynb) to Kaggle with **Accelerator: GPU T4 x2**, **Internet: ON**, and a read-only GitHub PAT stored in Kaggle Secrets as `GITHUB_TOKEN`. Attach a dataset of Kerf's `.kpb2` files with **Add Input**: it is what teaches the net light. When nothing is attached under `/kaggle/input`, the notebook still runs, on pictures alone: Cell 1 fetches CC0 linear HDRIs and photoscanned PBR albedo textures via keyless public APIs (**Powered by [Poly Haven](https://polyhaven.com)**, **[ambientCG](https://ambientcg.com)**, and optional Hugging Face `leodriesch/open-hdri-1k` / Openverse CC0) into `/tmp/glint_open_data`, trains the research model on both GPUs at `256×256` (`TRAIN_SIZES` adds the scaled one), runs held-out HDR benchmarks, and exports verified FP16 `.kmdl` capsules. Any `.kpb2` bundles, local HDR/SDR folders, or Phase-1 `glint_{size}.{pt,kmdl}` fine-tuning checkpoints attached under `/kaggle/input` are still auto-discovered automatically.
+For dual-GPU cloud training, upload [`notebooks/glint_kaggle_suite.ipynb`](notebooks/glint_kaggle_suite.ipynb) to Kaggle with **Accelerator: GPU T4 x2**, **Internet: ON**, and a read-only GitHub PAT stored in Kaggle Secrets as `GITHUB_TOKEN`. Attach a dataset of Kerf's `.kpb2` files with **Add Input**: it is what teaches the net light. When nothing is attached under `/kaggle/input`, the notebook still runs, on pictures alone: Cell 1 fetches CC0 linear HDRIs and photoscanned PBR albedo textures via keyless public APIs (**Powered by [Poly Haven](https://polyhaven.com)**, **[ambientCG](https://ambientcg.com)**, and optional Hugging Face `leodriesch/open-hdri-1k` / Openverse CC0) into `/tmp/glint_open_data`, trains the research model on both GPUs at `256×256` (`TRAIN_SIZES` adds the scaled one) with its curves drawn as they grow, runs held-out HDR benchmarks and `glint bench`, and exports verified FP16 `.kmdl` capsules. Any `.kpb2` bundles, local HDR/SDR folders, or Phase-1 `glint_{size}.{pt,kmdl}` fine-tuning checkpoints attached under `/kaggle/input` are still auto-discovered automatically.
 
 > **Open Asset Credits**: Live API pretraining data uses CC0 1.0 assets powered by [Poly Haven](https://polyhaven.com) (free and CC0 thanks to donations: https://polyhaven.com/support-us) and [ambientCG](https://ambientcg.com).
 

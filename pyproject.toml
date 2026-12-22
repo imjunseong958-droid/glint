@@ -18,6 +18,10 @@ dependencies = [
 dev = [
     "pytest>=8.0",
 ]
+bench = [
+    "flip-evaluator>=1.6",
+    "pyoidn>=2.5",
+]
 vision = [
     "pillow>=10.0",
     "opencv-python-headless>=4.8",

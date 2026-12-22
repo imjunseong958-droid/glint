@@ -20,6 +20,9 @@ import torch
 from glint.projector import MetricNyquistOrthogonalProjector
 from glint.spec import MODE_TO_ID
 
+# The modes that change what the engine drew, and make nothing where it drew nothing.
+_ON_WHAT_IS_DRAWN = ("forward", "relight", "harmonize")
+
 
 def _harmonize_rows(mode: str | torch.Tensor) -> bool | torch.Tensor:
     """Whether a batch is harmonized, or which rows are, as `[B,1,1,1]`, for `[B]` mode ids."""
@@ -57,6 +60,37 @@ def observed_with_light(
     if y_obs_already_filtered:
         light = projector.apply_ewa(light, gates["ewa_weights"], gates["gather_indices"])
     return torch.clamp(footage_rgb + light * rows, min=0.0)
+
+
+def nothing_drawn(
+    l_init_rgb: torch.Tensor,
+    depth: torch.Tensor | None,
+    *,
+    gates: dict[str, Any],
+    mode: str | torch.Tensor,
+    footage_rgb: torch.Tensor | None = None,
+    footage_alpha: torch.Tensor | None = None,
+) -> torch.Tensor | None:
+    """Where the engine drew nothing: no surface, no light and no footage, `[B,1,H,W]` of bool.
+
+    There is nothing there to correct, so a model leaves it as it is (`gates["nothing"]`). Only a
+    model asked to make what is missing (`inverse`, `complete`, `compose_4d`) may put something
+    there. None where that is so, or where nobody said how far the surfaces are.
+    """
+    if depth is None:
+        return None
+    if isinstance(mode, str):
+        if mode not in _ON_WHAT_IS_DRAWN:
+            return None
+    else:
+        ids = [MODE_TO_ID[name] for name in _ON_WHAT_IS_DRAWN]
+        keeps = torch.isin(mode, torch.tensor(ids, device=mode.device)).view(-1, 1, 1, 1)
+    nothing = (~torch.isfinite(depth) | (depth <= 0.0)) & (l_init_rgb == 0.0).all(1, keepdim=True)
+    nothing = nothing & (gates["prec"] <= 0.0)
+    if footage_rgb is not None:
+        filmed = torch.ones_like(nothing) if footage_alpha is None else footage_alpha > 0.0
+        nothing = nothing & ~filmed
+    return nothing if isinstance(mode, str) else nothing & keeps
 
 
 def compute_metric_nyquist_base(
