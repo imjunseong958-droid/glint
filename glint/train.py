@@ -31,7 +31,7 @@ from typing import Any, Callable
 
 import torch
 
-from glint.baseline import compute_metric_nyquist_base, observed_with_light
+from glint.baseline import compute_metric_nyquist_base, nothing_drawn, observed_with_light
 from glint.canonical_ref import PairedRefTensor
 from glint.data import (
     Kpb2SequenceDataset,
@@ -492,6 +492,14 @@ def _prepare_step_inputs(
         mode=mode_id if mode_id is not None else "forward",
         y_obs_already_filtered=bool(sample.get("y_obs_already_filtered", False)),
         compute_telemetry=False,
+    )
+    gates["nothing"] = nothing_drawn(
+        l_init,
+        opt("depth"),
+        gates=gates,
+        mode=mode_id if mode_id is not None else "forward",
+        footage_rgb=opt("footage_rgb"),
+        footage_alpha=opt("footage_alpha"),
     )
     cond_phys = pack_conditioning_tensors(
         LogRadianceCodec.encode(l_init),

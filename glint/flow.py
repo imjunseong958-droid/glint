@@ -137,6 +137,12 @@ class GlintFlowMatcher(nn.Module):
             return torch.where(u < 0.15, torch.zeros_like(t_ln), torch.where(u < 0.30, t_unif, t_ln))
         return torch.rand((batch_size,), device=device, dtype=dtype).clamp(1e-3, 1.0 - 1e-3)
 
+    @staticmethod
+    def _but_nothing(change: torch.Tensor, gates: dict[str, Any]) -> torch.Tensor:
+        """`change`, and none where the engine drew nothing (`glint.baseline.nothing_drawn`)."""
+        nothing = gates.get("nothing")
+        return change if nothing is None else change.masked_fill(nothing, 0.0)
+
     def compute_training_loss(
         self,
         l_init_rgb: torch.Tensor,
@@ -193,7 +199,8 @@ class GlintFlowMatcher(nn.Module):
         if self.cfg.residual_x1_param:
             sigma0 = self.cfg.init_noise_sigma if init_noise_sigma is None else float(init_noise_sigma)
             if init_noise is not None:
-                z0 = x0 + sigma0 * init_noise.to(device=x0.device, dtype=x0.dtype)
+                noise = init_noise.to(device=x0.device, dtype=x0.dtype)
+                z0 = x0 + sigma0 * self._but_nothing(noise, gates)
             elif sigma0 > 0.0:
                 if self.cfg.frozen_tangent_bridge:
                     # Fuse `eps0` sampling + `target_v = Pi(x1 - x0)` into ONE 6-channel Dual Woodbury PCG solve!
@@ -213,7 +220,7 @@ class GlintFlowMatcher(nn.Module):
                         dtype=x0.dtype,
                         solve_ctx=shared_ctx,
                     )
-                z0 = x0 + sigma0 * eps0
+                z0 = x0 + sigma0 * self._but_nothing(eps0, gates)
             else:
                 z0 = x0
             x_t = (1.0 - t_view) * z0 + t_view * x1
@@ -279,12 +286,16 @@ class GlintFlowMatcher(nn.Module):
             if shared_ctx is not None
             else self.projector.prepare_solve_context(gates, u_state=u_proj)
         )
-        pred_v = self.projector.project_velocity(raw_v, gates, u_state=u_proj, solve_ctx=proj_ctx)
+        pred_v = self._but_nothing(
+            self.projector.project_velocity(raw_v, gates, u_state=u_proj, solve_ctx=proj_ctx), gates
+        )
         if target_v is None:
             with torch.no_grad():
                 target_v = self.projector.project_velocity(
                     x1 - x0, gates, u_state=u_proj, solve_ctx=proj_ctx
                 )
+
+        target_v = self._but_nothing(target_v, gates)
 
         # Active-weighted normalized L2 + Charbonnier keeps velocity fidelity dominant across all error scales.
         active_w = torch.clamp(gates["m_obs"] + gates["w_hi_free"], min=0.05, max=1.0)
@@ -488,7 +499,7 @@ class GlintFlowMatcher(nn.Module):
                     generator=generator,
                     return_raw_noise=True,
                 )
-            x = x0 + sigma0 * eps0
+            x = x0 + sigma0 * self._but_nothing(eps0, gates)
         else:
             x = x0.clone()
 
@@ -509,8 +520,9 @@ class GlintFlowMatcher(nn.Module):
             raw_out = raw_out.to(dtype=x.dtype, memory_format=torch.contiguous_format)
             mem_cur = mem_cur.to(dtype=x.dtype, memory_format=torch.contiguous_format)
             u_p = x0 if self.cfg.frozen_tangent_bridge else x_cur
-            proj_out = self.projector.project_velocity(
-                raw_out, gates, u_state=u_p, solve_ctx=shared_ctx
+            proj_out = self._but_nothing(
+                self.projector.project_velocity(raw_out, gates, u_state=u_p, solve_ctx=shared_ctx),
+                gates,
             )
             if self.cfg.residual_x1_param:
                 x1_hat = x0 + proj_out

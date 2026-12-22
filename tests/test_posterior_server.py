@@ -474,3 +474,47 @@ def test_only_what_was_filmed_is_kept_at_the_least_precision_kerf_can_ask(least:
     assert np.array_equal(rgb[:, :, : w // 2], footage[:, :, : w // 2])
     # What the engine drew there is still there.
     assert np.abs(rgb[:, :, w // 2 + 2 :].astype(np.float32) - 0.2).max() < 0.1
+
+
+@pytest.mark.parametrize("mode", ["forward", "relight", "harmonize", "complete"])
+def test_nothing_is_made_where_the_engine_drew_nothing(mode: str) -> None:
+    """A sky with no surface, light or footage comes back as it was sent, whatever the net says.
+
+    Smoke in front of it is something, and so is footage; and a model asked to complete a frame
+    may fill it.
+    """
+    torch.manual_seed(0)
+    adapter = GlintPosteriorAdapter(cfg=GlintConfig.sized(8), device="cpu")
+    net = adapter.matcher.net
+    torch.nn.init.normal_(net.out_proj.weight, std=0.05)
+    torch.nn.init.constant_(net.out_proj.bias, 0.3)
+    side = 32
+    ground, smoke, film = slice(16, None), (slice(4, 8), slice(4, 8)), (slice(4, 8), slice(20, 24))
+    depth = np.full((1, side, side, 1), np.inf, np.float32)
+    depth[0, ground] = 2.0
+    direct = np.zeros((1, side, side, 3), np.float16)
+    direct[0, ground] = 0.5
+    volume, footage = np.zeros_like(direct), np.zeros_like(direct)
+    volume[0][smoke] = 0.2
+    footage[0][film] = 0.4
+    alpha = (footage[..., :1] > 0).astype(np.float16)
+    sent = {
+        "direct_radiance": ("f16", direct),
+        "volume_radiance": ("f16", volume),
+        "depth": ("f32", depth),
+        "footage_rgb": ("f16", footage),
+        "footage_alpha": ("f16", alpha),
+    }
+    stream_c = _stream_c("seek")
+    stream_c["policy"] = {"mode": mode}
+    tensors = {
+        name: ({"name": name, "dtype": dtype, "shape": list(data.shape)}, kpb2.pack_array(dtype, data))
+        for name, (dtype, data) in sent.items()
+    }
+    outputs, _, _ = adapter.step(adapter.new_state(), stream_c, "seek", (side, side), tensors)
+    made = np.frombuffer(outputs[0]["data"], np.float16).reshape(side, side, 3)
+    nothing = np.ones((side, side), bool)
+    nothing[ground] = nothing[smoke] = nothing[film] = False
+    assert made[ground].any() and not np.array_equal(made[ground], direct[0, ground])
+    assert not np.array_equal(made[smoke], volume[0][smoke])
+    assert made[nothing].any() == (mode == "complete")

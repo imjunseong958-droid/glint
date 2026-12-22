@@ -33,7 +33,7 @@ import numpy as np
 import torch
 
 from glint import kpb2
-from glint.baseline import compute_metric_nyquist_base, observed_with_light
+from glint.baseline import compute_metric_nyquist_base, nothing_drawn, observed_with_light
 from glint.canonical_ref import PairedRefTensor
 from glint.data import effective_policy, is_precision_weighted_anisotropy, normalize_anisotropy_by_precision
 from glint.flow import GlintFlowMatcher
@@ -281,6 +281,14 @@ class GlintPosteriorAdapter:
             direct_is_beauty=direct_is_beauty,
             harmonize_delta_on_observed=harmonize_obs,
             y_obs_already_filtered=obs_filtered,
+        )
+        gates["nothing"] = nothing_drawn(
+            l_init_t,
+            depth_t,
+            gates=gates,
+            mode=mode,
+            footage_rgb=footage_t,
+            footage_alpha=alpha_t,
         )
 
         cond_phys = pack_conditioning_tensors(
