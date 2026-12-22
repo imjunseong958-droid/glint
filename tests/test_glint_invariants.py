@@ -2495,14 +2495,16 @@ def test_phase1_mem_head_neumann_fno_loss_balance_and_best_val_selection(
         sub_eq, _, _ = ds_eq._slice_sub_canvas_f16(img_f16, gen_eq)
         assert float(sub_eq.max().item()) < 10.0, "Equirectangular crop sampled distorted polar band!"
 
-    # Verify HDR/SDR val files interleave rather than putting all HDRs ahead of all SDRs.
-    from PIL import Image
+    # Verify HDR/SDR val files interleave rather than putting all HDRs ahead of all SDRs (zero-PIL).
+    import glint.train as gtrain
 
     mix_dir = tmp_path / "mix_val"
     mix_dir.mkdir()
-    for i in range(4):
-        write_radiance_hdr(mix_dir / f"h_{i}.hdr", np.full((32, 32, 3), 0.5, dtype=np.float32), rle=False)
-        Image.fromarray(np.full((32, 32, 3), 128, dtype=np.uint8)).save(mix_dir / f"s_{i}.png")
+    fake_hdrs = [mix_dir / f"h_{i}.hdr" for i in range(4)]
+    fake_sdrs = [mix_dir / f"s_{i}.hdr" for i in range(4)]
+    for p_i in fake_hdrs + fake_sdrs:
+        write_radiance_hdr(p_i, np.full((32, 32, 3), 0.5, dtype=np.float32), rle=False)
+    monkeypatch.setattr(gtrain, "discover_image_files", lambda *_a, **_kw: (list(fake_hdrs), list(fake_sdrs)))
     _, val_seqs_mix, stats_mix, _ = _split_image_train_val(
         [mix_dir],
         None,
@@ -2517,7 +2519,6 @@ def test_phase1_mem_head_neumann_fno_loss_balance_and_best_val_selection(
     assert stats_mix["val_files"] == 2 and len(val_seqs_mix) == 2
 
     # Verify best-val checkpoint selection restores earlier step when final step regresses.
-    import glint.train as gtrain
 
     eval_seq = [
         {"val_log_mse_init": 0.10, "val_log_mse_pred": 0.05, "val_gain_pct": 50.0, "val_max_obs_err": 0.0, "val_rel_hdr_ewa_err": 0.0},
