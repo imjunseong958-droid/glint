@@ -69,7 +69,7 @@ def _stream_c(continuity: str, paired_refs: list[dict] | None = None) -> dict:
 
 
 def test_posterior_v2_http_session_slabs_paired_refs_and_batch(tmp_path: Path) -> None:
-    adapter = GlintPosteriorAdapter(cfg=GlintConfig.nano(), device="cpu")
+    adapter = GlintPosteriorAdapter(cfg=GlintConfig.research(), device="cpu")
     httpd = make_http_server(tmp_path / "srv", "127.0.0.1:0", adapter, api_key="test-key")
     host, port = httpd.server_address[:2]
     base_url = f"http://{host}:{port}"
@@ -198,7 +198,7 @@ def test_posterior_v2_security_failfast_and_f32_footage_hardening(tmp_path: Path
         GlintPosteriorAdapter(kmdl_path=tmp_path / "does_not_exist.kmdl", device="cpu")
 
     # 2. f32 footage_rgb hard-lock must work cleanly without assuming f16 wire dtype
-    adapter = GlintPosteriorAdapter(cfg=GlintConfig.nano(), device="cpu")
+    adapter = GlintPosteriorAdapter(cfg=GlintConfig.research(), device="cpu")
     w, h = 16, 16
     direct = np.full((1, h, w, 3), 0.25, dtype=np.float16)
     footage_f32 = np.full((1, h, w, 3), 1.5, dtype=np.float32)
@@ -265,7 +265,7 @@ def test_posterior_v2_batch_holdout_anisotropy_normalization_and_noise_flush(tmp
     and GlintPosteriorAdapter tracks and flushes Lagrangian `raw_noise` cleanly on `cut`."""
     from glint.serve import PosteriorService
 
-    adapter = GlintPosteriorAdapter(cfg=GlintConfig.nano(), device="cpu")
+    adapter = GlintPosteriorAdapter(cfg=GlintConfig.research(), device="cpu")
     service = PosteriorService(tmp_path / "srv_holdout", adapter)
     w, h = 18, 12
     w1, w2 = w // 3, (2 * w) // 3
@@ -337,7 +337,7 @@ def test_served_frames_get_the_input_the_net_is_trained_on(monkeypatch, mode) ->
     from glint.spec import MODE_TO_ID
     from glint.train import _prepare_step_inputs
 
-    adapter = GlintPosteriorAdapter(cfg=GlintConfig.nano(), device="cpu")
+    adapter = GlintPosteriorAdapter(cfg=GlintConfig.research(), device="cpu")
     # A net that changes nothing is not held to the footage after it, as a trained one is.
     with torch.no_grad():
         adapter.matcher.net.out_proj.weight.fill_(1e-4)
@@ -432,7 +432,7 @@ def test_a_frame_of_kerf_moves_the_memory_and_a_cut_is_not_all_uncovered(monkeyp
         "warp_feature_backward",
         lambda mem, by, new: (warps.append((by, new)), warp(mem, by, new))[1],
     )
-    adapter = GlintPosteriorAdapter(cfg=GlintConfig.nano(), device="cpu")
+    adapter = GlintPosteriorAdapter(cfg=GlintConfig.research(), device="cpu")
     state = adapter.new_state()
     for t, continuity in enumerate(("seek", "continuous")):
         frame = {
@@ -467,7 +467,7 @@ def test_only_what_was_filmed_is_kept_at_the_least_precision_kerf_can_ask(least:
         )
     }
     stream_c = {"policy": {"mode": "forward", "preserve_observed_min_precision": least}}
-    adapter = GlintPosteriorAdapter(cfg=GlintConfig.nano(), device="cpu")
+    adapter = GlintPosteriorAdapter(cfg=GlintConfig.research(), device="cpu")
     made, _, said = adapter.step(adapter.new_state(), stream_c, "cut", (w, h), tensors)
     assert said["glint"]["preserved_pixels"] == h * w // 2
     rgb = np.frombuffer(made[0]["data"], "<f2").reshape(1, h, w, 3)

@@ -9,7 +9,7 @@ Directly compares:
 4. Sunlit HDR (`0.05 <-> 500.0`) Nyquist passband: GLINT 0001 vs GLINT 0002 (Strang-Fix EWA +
    Fisher-Exposure Dual Woodbury).
 5. Large-step nonlinear Gauss-Newton manifold retraction drift reduction.
-6. Actual parameter counts and FP16 footprints for `Nano / Base / Pro`.
+6. Actual parameter counts and FP16 footprints of the research model and the scaled one.
 """
 
 from __future__ import annotations
@@ -221,9 +221,8 @@ def benchmark_gauss_newton_retraction(size: int = 32) -> dict[str, float]:
 def benchmark_model_lineup() -> dict[str, dict[str, float | int]]:
     out: dict[str, dict[str, float | int]] = {}
     for name, cfg in (
-        ("nano", GlintConfig.nano()),
-        ("base", GlintConfig.base()),
-        ("pro", GlintConfig.pro()),
+        ("research", GlintConfig.research()),
+        ("scaled", GlintConfig.scaled()),
     ):
         net = GlintFlowMatcher(cfg).net
         params = net.num_parameters()

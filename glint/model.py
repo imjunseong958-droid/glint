@@ -415,6 +415,24 @@ class GlintVelocityNet(nn.Module):
         self.up0_proj = nn.Conv2d(d1 + d0, d0, kernel_size=1)
         self.dec0 = MetricAdaResBlock(d0, td)
 
+        # Blocks past the first of each level, by its name; none at a depth of 1.
+        self.deeper = nn.ModuleDict(
+            {
+                name: nn.ModuleList(MetricAdaResBlock(d, td) for _ in range(cfg.depth - 1))
+                for name, d in (
+                    ("enc0", d0),
+                    ("enc1", d1),
+                    ("enc2", d2),
+                    ("mid2", d3),
+                    ("dec2", d2),
+                    ("dec1", d1),
+                    ("dec0", d0),
+                )
+            }
+            if cfg.depth > 1
+            else {}
+        )
+
         self.mem_head = nn.Conv2d(d0, cfg.mem_dim, kernel_size=3, padding=1, padding_mode="replicate")
         self.out_proj = nn.Conv2d(d0, 3, kernel_size=3, padding=1, padding_mode="replicate")
         # Exact zero-init homotopy: step 0 produces identically zero residual velocity and zero temporal memory
@@ -473,6 +491,14 @@ class GlintVelocityNet(nn.Module):
     def footprint_bytes_fp16(self) -> int:
         return self.num_parameters() * 2
 
+    def _level(self, name: str, h: torch.Tensor, c_emb: torch.Tensor) -> torch.Tensor:
+        """The blocks of one level, in turn."""
+        h = getattr(self, name)(h, c_emb)
+        if name in self.deeper:
+            for block in self.deeper[name]:
+                h = block(h, c_emb)
+        return h
+
     def _encode_stem_to_l2(
         self,
         inp: torch.Tensor,
@@ -480,9 +506,9 @@ class GlintVelocityNet(nn.Module):
         mode_idx: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         c_emb = self.time_mlp(t) + self.mode_emb(mode_idx)
-        h0 = self.enc0(self.stem(inp), c_emb)
-        h1 = self.enc1(self.down1(h0), c_emb)
-        h2 = self.enc2(self.down2(h1), c_emb)
+        h0 = self._level("enc0", self.stem(inp), c_emb)
+        h1 = self._level("enc1", self.down1(h0), c_emb)
+        h2 = self._level("enc2", self.down2(h1), c_emb)
         return h0, h1, h2, c_emb
 
     def _decode_from_l3(
@@ -493,14 +519,14 @@ class GlintVelocityNet(nn.Module):
         h0: torch.Tensor,
         c_emb: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        h3 = self.mid2(h3, c_emb)
+        h3 = self._level("mid2", h3, c_emb)
 
         u2 = F.interpolate(h3, size=h2.shape[-2:], mode="bilinear", align_corners=False)
-        u2 = self.dec2(self.up2_proj(torch.cat([u2, h2], dim=1)), c_emb)
+        u2 = self._level("dec2", self.up2_proj(torch.cat([u2, h2], dim=1)), c_emb)
         u1 = F.interpolate(u2, size=h1.shape[-2:], mode="bilinear", align_corners=False)
-        u1 = self.dec1(self.up1_proj(torch.cat([u1, h1], dim=1)), c_emb)
+        u1 = self._level("dec1", self.up1_proj(torch.cat([u1, h1], dim=1)), c_emb)
         u0 = F.interpolate(u1, size=h0.shape[-2:], mode="bilinear", align_corners=False)
-        u0 = self.dec0(self.up0_proj(torch.cat([u0, h0], dim=1)), c_emb)
+        u0 = self._level("dec0", self.up0_proj(torch.cat([u0, h0], dim=1)), c_emb)
 
         raw_v = self.out_proj(u0)
         next_mem = torch.tanh(self.mem_head(u0))

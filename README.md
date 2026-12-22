@@ -23,11 +23,18 @@ In Industrial Kerf's 3-layer stack, Layer 1 (`ZeroModel + Radiance Cascades`) an
 
 ## Model Family (`GLINT 0002`)
 
-| Tier | Config `(base_dim, mem_dim, ref_dim, F-FNO modes)` | Parameters | FP16 Size | vs. 14B Video DiT |
+GLINT has one shape in two sizes. An idea is tried and measured on the **research** model, which trains in minutes. The **scaled** model is the same net grown wider and deeper: the steps it samples in, its projector and its spectral modes stay as they are, so what holds on the small one is worth trying on the large one.
+
+| Model | `width x depth` | Parameters | FP16 size | Work at 1080p, one evaluation |
 |---|---|---:|---:|---:|
-| `GLINT 0002 Nano` | `(24, 12, 24, 8)` | `880,264` | `1.68 MB` | `~15,900×` lighter |
-| `GLINT 0002 Base` | `(96, 32, 64, 16)` | `14,081,796` | `26.86 MB` | `~994×` lighter |
-| `GLINT 0002 Pro` | `(192, 48, 96, 20)` | `57,173,492` | `109.05 MB` | `~245×` lighter |
+| `research` | `24x1` | 880,264 | 1.68 MB | 167 GMAC |
+| `scaled` | `96x2` | 21,824,788 | 41.63 MB | 4,336 GMAC |
+
+Any other size is `--preset <width>x<depth>`. The size of `scaled` is a starting point, not a measured best: no GPU run has chosen it yet. `glint study` is how to choose it. It trains each size on the same files for as long, scores each on scenes it was not trained on, and says what share of the error twice the parameters take off:
+
+```bash
+glint study --sizes research,48x1,96x1,96x2 --kpb2-dir ./kerf_kpb2 --held-dir ./held_rooms --held-dir ./held_open --stage1 20000 --batch-size 16 --device cuda --out study.json
+```
 
 ## Quick Start & Kaggle `GPU T4 x2` Training
 
@@ -49,16 +56,16 @@ kerf posterior dataset rooms/* --each 8 --scale 0.5 --target across=2,paths=64 -
 glint fetch-data --out-dir ./hdris --sources polyhaven_hdris,ambientcg_hdris,polyhaven_textures
 
 # Train on both, 7 batches of 10 from Kerf
-glint train --preset base --kpb2-dir ./kerf_kpb2 --image-dir ./hdris --kpb2-mix 0.7 --height 256 --width 256 --batch-size 4 --stage1 400 --stage2 120 --stage3 120 --device cuda --out glint_base.kmdl
+glint train --preset scaled --kpb2-dir ./kerf_kpb2 --image-dir ./hdris --kpb2-mix 0.7 --height 256 --width 256 --batch-size 4 --stage1 400 --stage2 120 --stage3 120 --device cuda --out glint_scaled.kmdl
 
 # Go on from a checkpoint (.kmdl/.pt) with more Kerf files
-glint train --preset base --init-checkpoint glint_base.kmdl --kpb2-dir ./kerf_kpb2 --image-dir ./hdris --kpb2-mix 0.7 --lr 1e-4 --height 256 --width 256 --batch-size 4 --device cuda --out glint_base_ft.kmdl
+glint train --preset scaled --init-checkpoint glint_scaled.kmdl --kpb2-dir ./kerf_kpb2 --image-dir ./hdris --kpb2-mix 0.7 --lr 1e-4 --height 256 --width 256 --batch-size 4 --device cuda --out glint_scaled_ft.kmdl
 
 # Serve Posterior v2 (/v2) for Industrial Kerf (`protocol: "posterior-v2"`)
-glint serve --data /tmp/glint-data --listen 127.0.0.1:8191 --preset base --kmdl glint_base.kmdl
+glint serve --data /tmp/glint-data --listen 127.0.0.1:8191 --preset scaled --kmdl glint_scaled.kmdl
 ```
 
-**What to train on.** Pictures teach texture, not light. A picture is its own target and its own light, cut out of a panorama, so the net never sees a scene's reflected light, normals, depth or materials. Mean error against a path-traced target, as a share of its light, on 10 Kerf rooms no net was trained on (Nano, 400 stage-1 steps, 128×72, CPU, two seeds):
+**What to train on.** Pictures teach texture, not light. A picture is its own target and its own light, cut out of a panorama, so the net never sees a scene's reflected light, normals, depth or materials. Mean error against a path-traced target, as a share of its light, on 10 Kerf rooms no net was trained on (the research model, 400 stage-1 steps, 128×72, CPU, two seeds):
 
 | Trained on | Error |
 |---|---|
@@ -69,7 +76,7 @@ glint serve --data /tmp/glint-data --listen 127.0.0.1:8191 --preset base --kmdl 
 
 This is a short run of a small net on plain rooms without footage: it says which data to use, not how good a trained model is.
 
-For dual-GPU cloud training, upload [`notebooks/glint_kaggle_suite.ipynb`](notebooks/glint_kaggle_suite.ipynb) to Kaggle with **Accelerator: GPU T4 x2**, **Internet: ON**, and a read-only GitHub PAT stored in Kaggle Secrets as `GITHUB_TOKEN`. Attach a dataset of Kerf's `.kpb2` files with **Add Input**: it is what teaches the net light. When nothing is attached under `/kaggle/input`, the notebook still runs, on pictures alone: Cell 1 fetches CC0 linear HDRIs and photoscanned PBR albedo textures via keyless public APIs (**Powered by [Poly Haven](https://polyhaven.com)**, **[ambientCG](https://ambientcg.com)**, and optional Hugging Face `leodriesch/open-hdri-1k` / Openverse CC0) into `/tmp/glint_open_data`, trains `GLINT 0002 Base` on `cuda:0` and `GLINT 0002 Nano` on `cuda:1` in parallel at `256×256`, runs held-out HDR benchmarks, and exports verified FP16 `.kmdl` capsules. Any `.kpb2` bundles, local HDR/SDR folders, or Phase-1 `glint_{tier}.{pt,kmdl}` fine-tuning checkpoints attached under `/kaggle/input` are still auto-discovered automatically.
+For dual-GPU cloud training, upload [`notebooks/glint_kaggle_suite.ipynb`](notebooks/glint_kaggle_suite.ipynb) to Kaggle with **Accelerator: GPU T4 x2**, **Internet: ON**, and a read-only GitHub PAT stored in Kaggle Secrets as `GITHUB_TOKEN`. Attach a dataset of Kerf's `.kpb2` files with **Add Input**: it is what teaches the net light. When nothing is attached under `/kaggle/input`, the notebook still runs, on pictures alone: Cell 1 fetches CC0 linear HDRIs and photoscanned PBR albedo textures via keyless public APIs (**Powered by [Poly Haven](https://polyhaven.com)**, **[ambientCG](https://ambientcg.com)**, and optional Hugging Face `leodriesch/open-hdri-1k` / Openverse CC0) into `/tmp/glint_open_data`, trains the research model on both GPUs at `256×256` (`TRAIN_SIZES` adds the scaled one), runs held-out HDR benchmarks, and exports verified FP16 `.kmdl` capsules. Any `.kpb2` bundles, local HDR/SDR folders, or Phase-1 `glint_{size}.{pt,kmdl}` fine-tuning checkpoints attached under `/kaggle/input` are still auto-discovered automatically.
 
 > **Open Asset Credits**: Live API pretraining data uses CC0 1.0 assets powered by [Poly Haven](https://polyhaven.com) (free and CC0 thanks to donations: https://polyhaven.com/support-us) and [ambientCG](https://ambientcg.com).
 

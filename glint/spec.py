@@ -79,6 +79,7 @@ class GlintConfig:
 
     # Multi-scale pixel-preserving U-Net widths (1x, 1/2x, 1/4x, 1/8x)
     base_dim: int = 32
+    depth: int = 1  # Residual blocks at each level, on the way down and up
     mem_dim: int = 16
     time_dim: int = 64
     ref_dim: int = 32
@@ -111,13 +112,21 @@ class GlintConfig:
     use_fno_bottleneck: bool = True
 
     @classmethod
-    def nano(cls) -> "GlintConfig":
-        """Ultra-compact (~0.6M params) preset for CPU tests, CI invariants, and ablations."""
+    def sized(cls, width: int, depth: int = 1) -> "GlintConfig":
+        """The one shape GLINT has, at any size: every width in it follows from `width`.
+
+        What is not a size (how many steps it samples in, how it is projected, how far across a
+        frame its bottleneck mixes) is the same at each, so what is found out on a small one is
+        true of a large one.
+        """
+        if width < 8 or width % 8 or depth < 1:
+            raise ValueError(f"a width is a multiple of 8 and a depth 1 or more, not {width} and {depth}")
         return cls(
-            base_dim=24,
-            mem_dim=12,
-            time_dim=48,
-            ref_dim=24,
+            base_dim=width,
+            depth=depth,
+            mem_dim=width // 2,
+            time_dim=2 * width,
+            ref_dim=width,
             fno_modes=8,
             max_ref_tokens=64,
             nfe_steps=2,
@@ -125,43 +134,30 @@ class GlintConfig:
         )
 
     @classmethod
-    def base(cls) -> "GlintConfig":
-        """Studio real-time 1080p preset (~18M params, 2-4 NFEs, zero spatial VAE)."""
-        return cls(
-            base_dim=96,
-            mem_dim=32,
-            time_dim=128,
-            ref_dim=64,
-            fno_modes=16,
-            max_ref_tokens=256,
-            nfe_steps=4,
-            proj_cg_iters=8,
-        )
+    def research(cls) -> "GlintConfig":
+        """Small and quick to train: what every idea is tried and measured on first."""
+        return cls.sized(24)
 
     @classmethod
-    def pro(cls) -> "GlintConfig":
-        """4K cinema mastering preset (~70M params, ~200x lighter than 14B video DiTs)."""
-        return cls(
-            base_dim=192,
-            mem_dim=48,
-            time_dim=256,
-            ref_dim=96,
-            fno_modes=20,
-            max_ref_tokens=384,
-            nfe_steps=4,
-            proj_cg_iters=10,
-        )
+    def scaled(cls) -> "GlintConfig":
+        """The one to ship: the research model grown as far as it still gains (`glint study`)."""
+        return cls.sized(96, 2)
 
     @classmethod
     def preset(cls, name: str) -> "GlintConfig":
+        """`research`, `scaled`, or any other size as `<width>x<depth>`."""
         key = name.strip().lower()
-        if key in ("nano", "tiny"):
-            return cls.nano()
-        if key == "base":
-            return cls.base()
-        if key == "pro":
-            return cls.pro()
-        raise ValueError(f"unknown GLINT preset `{name}` (expected nano, base, or pro)")
+        if key == "research":
+            return cls.research()
+        if key == "scaled":
+            return cls.scaled()
+        width, _, depth = key.partition("x")
+        if width.isdigit() and depth.isdigit():
+            return cls.sized(int(width), int(depth))
+        raise ValueError(
+            f"unknown GLINT size `{name}`: `research`, `scaled` or `<width>x<depth>`, as `48x1` "
+            "(`nano` was `research`; a trained `base` or `pro` is loaded by its own file)"
+        )
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)

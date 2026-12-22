@@ -108,7 +108,7 @@ class GlintPosteriorAdapter:
                 )
             self.checkpoint_loaded = True
         else:
-            preset = os.environ.get("GLINT_PRESET", "nano")
+            preset = os.environ.get("GLINT_PRESET", "research")
             self.cfg = cfg or GlintConfig.preset(preset)
             self.matcher = GlintFlowMatcher(self.cfg).to(self.device)
         self.matcher.eval()
@@ -809,13 +809,16 @@ def cli_main(argv: list[str] | None = None) -> int:
     srv = sub.add_parser("serve", help="Run the GLINT Posterior v2 HTTP server")
     srv.add_argument("--data", required=True, help="Server slab/work directory")
     srv.add_argument("--listen", default="127.0.0.1:8191", help="host:port (port 0 for ephemeral)")
-    srv.add_argument("--preset", default="nano", choices=["nano", "base", "pro"])
+    sizes = "`research`, `scaled` or `<width>x<depth>`"
+    srv.add_argument("--preset", default="research", help=f"The size of an untrained model: {sizes}")
     srv.add_argument("--kmdl", default=None, help="Optional trained .kmdl capsule path")
     srv.add_argument("--device", default=None, help="cpu or cuda")
     srv.add_argument("--key", default=None, help="Optional Bearer API key")
 
     tr = sub.add_parser("train", help="Run 3-stage GLINT curriculum training")
-    tr.add_argument("--preset", default="nano", choices=["nano", "base", "pro"])
+    tr.add_argument(
+        "--preset", default=None, help=f"Its size: {sizes}; when absent, the checkpoint's, else `research`"
+    )
     tr.add_argument("--stage1", type=int, default=50)
     tr.add_argument("--stage2", type=int, default=20)
     tr.add_argument("--stage3", type=int, default=20)
@@ -842,7 +845,7 @@ def cli_main(argv: list[str] | None = None) -> int:
     tr.add_argument("--log-every", type=int, default=0, help="Print training telemetry every N optimizer steps")
     tr.add_argument("--val-every", type=int, default=0, help="Run cached batched validation every N optimizer steps")
     tr.add_argument("--ddp", action="store_true", help="Enable multi-GPU NCCL DDP (launch via torchrun)")
-    tr.add_argument("--out", default="glint_nano.kmdl")
+    tr.add_argument("--out", default="glint_research.kmdl")
     tr.add_argument("--out-pt", default=None, help="Optional FP32 EMA PyTorch checkpoint output path (.pt)")
     tr.add_argument("--report-json", default=None, help="Optional JSON training report output path")
     tr.add_argument("--device", default="cpu")
@@ -851,7 +854,7 @@ def cli_main(argv: list[str] | None = None) -> int:
     bm.add_argument("--size", type=int, default=64)
 
     exp = sub.add_parser("export", help="Export a fresh preset .kmdl v2 capsule")
-    exp.add_argument("--preset", default="nano", choices=["nano", "base", "pro"])
+    exp.add_argument("--preset", default="research", help=f"Its size: {sizes}")
     exp.add_argument("--dtype", default="f16", choices=["f16", "f32"])
     exp.add_argument("--out", required=True)
 
@@ -887,7 +890,48 @@ def cli_main(argv: list[str] | None = None) -> int:
     mr.add_argument("--height", type=int, default=144)
     mr.add_argument("--open-share", type=float, default=0.25, help="The share without walls, under a sun")
 
+    st = sub.add_parser(
+        "study", help="Train sizes of the model on the same files for as long, and score each alike"
+    )
+    st.add_argument("--sizes", default="research", help=f"Comma-separated, each {sizes}")
+    st.add_argument("--kpb2-dir", action="append", required=True, help="Folder to train on (repeatable)")
+    st.add_argument(
+        "--held-dir", action="append", required=True, help="Folder to score on, by its name (repeatable)"
+    )
+    st.add_argument("--seeds", default="1,2", help="Each size is trained from each; one run says little")
+    st.add_argument("--stage1", type=int, default=800)
+    st.add_argument("--stage2", type=int, default=0)
+    st.add_argument("--stage3", type=int, default=0)
+    st.add_argument("--batch-size", type=int, default=4)
+    st.add_argument("--lr", type=float, default=6e-4)
+    st.add_argument("--device", default="cpu")
+    st.add_argument("--out", default=None, help="Where the whole study is written, as JSON")
+
     args = parser.parse_args(argv)
+    if args.cmd == "study":
+        from glint.study import study
+        from glint.train import TrainConfig
+
+        said = study(
+            [size for size in args.sizes.split(",") if size],
+            TrainConfig(
+                stage1_steps=args.stage1,
+                stage2_steps=args.stage2,
+                stage3_steps=args.stage3,
+                batch_size=args.batch_size,
+                lr=args.lr,
+                device=args.device,
+            ),
+            sorted({p for folder in args.kpb2_dir for p in Path(folder).rglob("*.kpb2")}),
+            {Path(folder).name: sorted(Path(folder).rglob("*.kpb2")) for folder in args.held_dir},
+            seeds=[int(seed) for seed in args.seeds.split(",")],
+            told=lambda run: print(json.dumps(run), flush=True),
+        )
+        if args.out:
+            Path(args.out).write_text(json.dumps(said, indent=2), encoding="utf-8")
+        for row in said["sizes"]:
+            print(json.dumps(row), flush=True)
+        return 0
     if args.cmd == "serve":
         adapter = GlintPosteriorAdapter(
             cfg=GlintConfig.preset(args.preset), kmdl_path=args.kmdl, device=args.device
@@ -960,7 +1004,7 @@ def cli_main(argv: list[str] | None = None) -> int:
                 pt_path.parent.mkdir(parents=True, exist_ok=True)
                 torch.save(
                     {
-                        "preset": args.preset,
+                        "preset": report["preset"],
                         "version": report["version"],
                         "config": ema_matcher.cfg.to_dict(),
                         "state_dict": {

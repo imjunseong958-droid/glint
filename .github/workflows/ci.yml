@@ -32,7 +32,7 @@ jobs:
           assert 'torch' not in sys.modules
           assert 'polyhaven_hdris' in OPEN_SOURCE_CATALOG
           assert OpenFetchConfig().hdri_format == 'hdr'
-          for name in ('nano', 'base', 'pro'):
+          for name in ('research', 'scaled', '48x1'):
               cfg = GlintConfig.preset(name)
               assert GlintConfig.from_dict(cfg.to_dict()) == cfg
           arr = np.ones((1, 4, 4, 3), dtype=np.float16)
@@ -71,4 +71,4 @@ jobs:
         env:
           OMP_NUM_THREADS: "2"
           MKL_NUM_THREADS: "2"
-        run: pytest -v --tb=short tests/test_glint_invariants.py tests/test_posterior_server.py tests/test_open_datasets.py tests/test_rooms.py
+        run: pytest -v --tb=short tests/test_glint_invariants.py tests/test_posterior_server.py tests/test_open_datasets.py tests/test_rooms.py tests/test_sizes.py

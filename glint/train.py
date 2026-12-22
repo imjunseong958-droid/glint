@@ -25,7 +25,7 @@ import tempfile
 import time
 from collections import deque
 from concurrent.futures import Future, ThreadPoolExecutor
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Callable
 
@@ -175,7 +175,8 @@ def configure_kaggle_runtime(*, num_workers: int = 1) -> dict[str, Any]:
 
 @dataclass
 class TrainConfig:
-    preset: str = "nano"
+    # `research`, `scaled` or `<width>x<depth>`; when None, what `init_checkpoint` is, else `research`.
+    preset: str | None = None
     stage1_steps: int = 200
     stage2_steps: int = 100
     stage3_steps: int = 60
@@ -718,6 +719,7 @@ def evaluate_matcher(
     mse_pred = 0.0
     max_obs_err = 0.0
     rel_hdr_ewa_err = 0.0
+    off_init = off_pred = light = 0.0
     count = 0
 
     cache = (
@@ -809,6 +811,10 @@ def evaluate_matcher(
                     )
                 )
 
+            on = active.expand_as(target)
+            off_init += float((l_init - target).abs()[on].sum().item())
+            off_pred += float((pred - target).abs()[on].sum().item())
+            light += float(target[on].sum().item())
             b_val = l_init.shape[0]
             for bi in range(b_val):
                 act_i = active[bi : bi + 1]
@@ -881,6 +887,9 @@ def evaluate_matcher(
                     active3 = active.expand_as(u_tgt)
                     mse_init += float(((u_init - u_tgt)[active3] ** 2).mean().item())
                     mse_pred += float(((u_pred - u_tgt)[active3] ** 2).mean().item())
+                    off_init += float((l_init - target).abs()[active3].sum().item())
+                    off_pred += float((pred - target).abs()[active3].sum().item())
+                    light += float(target[active3].sum().item())
                 hard_lock = gates["hard_lock"]
                 if bool(hard_lock.any()):
                     obs_diff = (pred - l_init).abs()[hard_lock.expand_as(pred)].max().item()
@@ -908,6 +917,9 @@ def evaluate_matcher(
         "val_log_mse_init": avg_init,
         "val_log_mse_pred": avg_pred,
         "val_improvement_pct": gain_pct,
+        # How far from the target the engine's own picture and the model's are, as a share of its light.
+        "val_engine_err_pct": 100.0 * off_init / max(light, 1e-12),
+        "val_model_err_pct": 100.0 * off_pred / max(light, 1e-12),
         "val_max_obs_err": max_obs_err,
         "val_subnyquist_rel_hdr_err": rel_hdr_ewa_err / denom,
     }
@@ -1056,6 +1068,7 @@ def _split_image_train_val(
 
 _ARCH_COMPAT_FIELDS: tuple[str, ...] = (
     "base_dim",
+    "depth",
     "mem_dim",
     "ref_dim",
     "fno_modes",
@@ -1080,6 +1093,20 @@ def _check_checkpoint_arch_compat(
             f"Checkpoint `{ckpt_path}` architecture does not match target preset: "
             + ", ".join(mismatches)
         )
+
+
+def _checkpoint_config(checkpoint_path: str | Path) -> GlintConfig:
+    """What a `.kmdl` or `.pt` checkpoint says it is."""
+    p = Path(checkpoint_path)
+    if not p.is_file():
+        raise FileNotFoundError(f"init_checkpoint not found: `{p}`")
+    if p.suffix.lower() == ".kmdl":
+        return load_glint_from_kmdl(p)[0]
+    payload = torch.load(p, map_location="cpu", weights_only=True)
+    said = payload.get("config") if isinstance(payload, dict) else None
+    if not isinstance(said, dict):
+        raise ValueError(f"Checkpoint `{p}` does not say its size: give it as `--preset`")
+    return GlintConfig.from_dict(said)
 
 
 def _load_init_checkpoint(
@@ -1185,7 +1212,11 @@ def train_glint(
             torch.cuda.manual_seed(tcfg.seed)
             torch.cuda.reset_peak_memory_stats(device)
 
-        mcfg = GlintConfig.preset(tcfg.preset)
+        if tcfg.preset is None and tcfg.init_checkpoint:
+            mcfg = _checkpoint_config(tcfg.init_checkpoint)
+        else:
+            mcfg = GlintConfig.preset(tcfg.preset or "research")
+        tcfg = replace(tcfg, preset=tcfg.preset or f"{mcfg.base_dim}x{mcfg.depth}")
         matcher = GlintFlowMatcher(mcfg).to(device)
         init_info: dict[str, Any] | None = None
         if tcfg.init_checkpoint:

@@ -118,7 +118,7 @@ def test_perturb_and_map_covariance_matches_h_inverse() -> None:
 
 def test_zero_init_homotopy_and_fno_gradients_at_high_resolution() -> None:
     """Step-0 GLINT collapses bit-for-bit to L_init, AND FNO bottleneck receives non-zero grad even at 128x128."""
-    cfg = GlintConfig.nano()
+    cfg = GlintConfig.research()
     matcher = GlintFlowMatcher(cfg)
     seq = make_synthetic_sequence(num_frames=2, height=32, width=32, seed=5, projector=matcher.projector)
     sample = seq[0]
@@ -195,7 +195,7 @@ def test_zero_init_homotopy_and_fno_gradients_at_high_resolution() -> None:
 
 
 def test_kmdl_export_and_reload_exact_parity(tmp_path: Path) -> None:
-    cfg = GlintConfig.nano()
+    cfg = GlintConfig.research()
     m1 = GlintFlowMatcher(cfg)
     with torch.no_grad():
         m1.net.out_proj.weight.normal_(0.0, 0.02)
@@ -226,7 +226,7 @@ def test_three_stage_training_improves_over_l_init_with_zero_obs_error(tmp_path:
     kmdl_out = tmp_path / "trained_nano.kmdl"
     _, report = train_glint(
         TrainConfig(
-            preset="nano",
+            preset="research",
             stage1_steps=35,
             stage2_steps=8,
             stage3_steps=6,
@@ -369,7 +369,7 @@ def test_batched_cg_per_sample_masking_and_rich_hdr_batch_training() -> None:
     # Batched rich_hdr 3-stage training with val_every dividing total_steps (no duplicate final val)
     _, rep = train_glint(
         TrainConfig(
-            preset="nano",
+            preset="research",
             stage1_steps=4,
             stage2_steps=2,
             stage3_steps=2,
@@ -390,7 +390,7 @@ def test_batched_cg_per_sample_masking_and_rich_hdr_batch_training() -> None:
 
 def test_stage3_reflow_respects_y_obs_already_filtered_flag(monkeypatch: pytest.MonkeyPatch) -> None:
     """Stage 3 ReFlow distillation must forward y_obs_already_filtered so synthetic footage is not double-blurred."""
-    cfg = GlintConfig.nano()
+    cfg = GlintConfig.research()
     student = GlintFlowMatcher(cfg)
     teacher = GlintFlowMatcher(cfg).eval()
     seq = make_synthetic_sequence(num_frames=1, height=24, width=24, seed=3, projector=student.projector)
@@ -478,7 +478,7 @@ def test_collate_high_u32_entity_ids_no_collision_and_exact_ref_fusion() -> None
 
 def test_odd_non_power_of_two_resolution_forward_backward_and_ode() -> None:
     """Verify arbitrary odd resolutions (e.g. 25x37, matching 1080p's odd 135 1/8x bottleneck) work cleanly."""
-    cfg = GlintConfig.nano()
+    cfg = GlintConfig.research()
     matcher = GlintFlowMatcher(cfg)
     with torch.no_grad():
         matcher.net.out_proj.weight.normal_(0.0, 0.01)
@@ -563,7 +563,7 @@ def test_safe_optimizer_step_kmdl_corruption_and_kaggle_notebook_contract(tmp_pa
     assert not torch.equal(p.detach(), p_orig) and bool(torch.isfinite(p).all().item())
 
     # 2. .kmdl SHA-256 and truncation rejection
-    cfg = GlintConfig.nano()
+    cfg = GlintConfig.research()
     m = GlintFlowMatcher(cfg)
     good = tmp_path / "nano.kmdl"
     export_glint_to_kmdl(m.net, cfg, good, dtype="f16")
@@ -661,7 +661,7 @@ def test_kaggle_t4_vectorized_ewa_self_adjoint_proj_and_batched_stage2():
             assert torch.equal(seq_full[t_idx][k], one[0][k])
 
     # Shared solve_ctx parity & self-adjoint gradient sanity
-    matcher = GlintFlowMatcher(GlintConfig.preset("nano"))
+    matcher = GlintFlowMatcher(GlintConfig.preset("research"))
     batch = collate_frame_batch([seq_full[0], seq_full[1]])
     l_init, target, cond_phys, gates = _prepare_step_inputs(matcher, batch, torch.device("cpu"))
     x0 = LogRadianceCodec.encode(l_init)
@@ -691,7 +691,7 @@ def test_kaggle_t4_vectorized_ewa_self_adjoint_proj_and_batched_stage2():
     # Full 3-stage batched smoke run including batched Stage 2
     _, rep = train_glint(
         TrainConfig(
-            preset="nano",
+            preset="research",
             stage1_steps=2,
             stage2_steps=2,
             stage3_steps=2,
@@ -718,7 +718,7 @@ def test_stochastic_x1_residual_homotopy_multimodal_diversity_and_coupled_reflow
     """
     from glint.flow import _compute_texture_losses
 
-    cfg = GlintConfig.nano()
+    cfg = GlintConfig.research()
     assert cfg.residual_x1_param is True and cfg.init_noise_sigma > 0.0
     matcher = GlintFlowMatcher(cfg)
     seq = make_synthetic_sequence(num_frames=1, height=24, width=24, seed=13, projector=matcher.projector)
@@ -974,7 +974,7 @@ def test_kpb2_holdout_anisotropy_normalization_caching_and_zero_val_leakage(
     # 4. End-to-end training on Kerf holdout .kpb2 files runs cleanly with zero obs error.
     _, rep = train_glint(
         TrainConfig(
-            preset="nano",
+            preset="research",
             stage1_steps=3,
             stage2_steps=2,
             stage3_steps=2,
@@ -993,8 +993,8 @@ def test_fno_full_mode_gradient_coverage_and_resolution_warning() -> None:
     """Verify all SpectralFnoBlock2d modes train at sufficient resolution (128x128 for Nano / 256x256 for Base)
     and train_glint warns clearly when resolution under-samples configured FNO modes."""
     # Nano has fno_modes=8 -> at 128x128, bottleneck is 16x16 (rfft=9 >= 8), so ALL 8 modes get grad!
-    cfg_nano = GlintConfig.nano()
-    matcher = GlintFlowMatcher(cfg_nano)
+    cfg_research = GlintConfig.research()
+    matcher = GlintFlowMatcher(cfg_research)
     with torch.no_grad():
         matcher.net.out_proj.weight.normal_(0.0, 0.02)
 
@@ -1007,20 +1007,20 @@ def test_fno_full_mode_gradient_coverage_and_resolution_warning() -> None:
 
     gx_per_mode = matcher.net.mid_fno.w_x.grad.abs().sum(dim=(0, 1, 2, 4))
     gy_per_mode = matcher.net.mid_fno.w_y.grad.abs().sum(dim=(0, 1, 2, 4))
-    assert gx_per_mode.shape[0] == cfg_nano.fno_modes
+    assert gx_per_mode.shape[0] == cfg_research.fno_modes
     assert bool((gx_per_mode > 0.0).all().item()), f"Dead w_x FNO modes at 128x128: {gx_per_mode}"
     assert bool((gy_per_mode > 0.0).all().item()), f"Dead w_y FNO modes at 128x128: {gy_per_mode}"
 
-    # Base has fno_modes=16 -> 256x256 gives 32x32 bottleneck (rfft=17 >= 16) -> 100% mode coverage.
-    cfg_base = GlintConfig.base()
-    assert (256 // 8) // 2 + 1 >= cfg_base.fno_modes
+    # Every size mixes the same modes, all of which 128x128 gives a gradient, and so 256x256.
+    assert GlintConfig.scaled().fno_modes == cfg_research.fno_modes
+    assert (256 // 8) // 2 + 1 >= cfg_research.fno_modes
 
     # At 24x24, train_glint must report active FNO modes and emit a clear warning.
     _, rep = train_glint(
-        TrainConfig(preset="nano", stage1_steps=1, stage2_steps=0, stage3_steps=0, height=24, width=24)
+        TrainConfig(preset="research", stage1_steps=1, stage2_steps=0, stage3_steps=0, height=24, width=24)
     )
-    assert rep["fno_total_modes"] == cfg_nano.fno_modes
-    assert rep["fno_active_modes"][0] < cfg_nano.fno_modes
+    assert rep["fno_total_modes"] == cfg_research.fno_modes
+    assert rep["fno_active_modes"][0] < cfg_research.fno_modes
     assert any("SpectralFnoBlock2d" in w for w in rep["warnings"])
 
 
@@ -1341,7 +1341,7 @@ def test_real_hdr_selfsup_dataset_training_mixed_kpb2_and_cli(tmp_path: Path) ->
     hdr_kmdl = tmp_path / "glint_real_hdr.kmdl"
     _, rep = train_glint(
         TrainConfig(
-            preset="nano",
+            preset="research",
             stage1_steps=3,
             stage2_steps=2,
             stage3_steps=2,
@@ -1403,7 +1403,7 @@ def test_real_hdr_selfsup_dataset_training_mixed_kpb2_and_cli(tmp_path: Path) ->
     )
     _, rep_mix = train_glint(
         TrainConfig(
-            preset="nano",
+            preset="research",
             stage1_steps=2,
             stage2_steps=1,
             stage3_steps=1,
@@ -1429,7 +1429,7 @@ def test_real_hdr_selfsup_dataset_training_mixed_kpb2_and_cli(tmp_path: Path) ->
         [
             "train",
             "--preset",
-            "nano",
+            "research",
             "--image-dir",
             str(img_dir),
             "--stage1",
@@ -1461,7 +1461,7 @@ def test_checkpoint_resume_finetune_kmdl_pt_and_cli(tmp_path: Path) -> None:
     # 1. Stage-1 pretrain and export both FP16 .kmdl and FP32 .pt checkpoints.
     ema_p1, rep_p1 = train_glint(
         TrainConfig(
-            preset="nano",
+            preset="research",
             stage1_steps=3,
             stage2_steps=0,
             stage3_steps=0,
@@ -1477,7 +1477,7 @@ def test_checkpoint_resume_finetune_kmdl_pt_and_cli(tmp_path: Path) -> None:
     assert rep_p1["init_checkpoint"] is None and kmdl_p1.is_file()
     torch.save(
         {
-            "preset": "nano",
+            "preset": "research",
             "version": rep_p1["version"],
             "config": ema_p1.cfg.to_dict(),
             "state_dict": {k: v.detach().cpu() for k, v in ema_p1.net.state_dict().items()},
@@ -1488,7 +1488,7 @@ def test_checkpoint_resume_finetune_kmdl_pt_and_cli(tmp_path: Path) -> None:
     # 2. Zero-step resume from FP32 .pt must preserve weights bit-identically; .kmdl within FP16 quantization.
     ema_pt0, rep_pt0 = train_glint(
         TrainConfig(
-            preset="nano",
+            preset="research",
             stage1_steps=0,
             stage2_steps=0,
             stage3_steps=0,
@@ -1506,7 +1506,7 @@ def test_checkpoint_resume_finetune_kmdl_pt_and_cli(tmp_path: Path) -> None:
 
     ema_km0, rep_km0 = train_glint(
         TrainConfig(
-            preset="nano",
+            preset="research",
             stage1_steps=0,
             stage2_steps=0,
             stage3_steps=0,
@@ -1522,11 +1522,24 @@ def test_checkpoint_resume_finetune_kmdl_pt_and_cli(tmp_path: Path) -> None:
         max_diff = float((v1.cpu() - ema_km0.net.state_dict()[k].cpu()).abs().max().item())
         assert max_diff < 2e-3, f".kmdl FP16 resume drift on `{k}`: {max_diff:.3e}"
 
-    # 3. Loading a Nano checkpoint into Base preset must fail loudly with ValueError.
+    # With no size said, a checkpoint is trained on at its own.
+    ema_own, rep_own = train_glint(
+        TrainConfig(
+            stage1_steps=0,
+            stage2_steps=0,
+            stage3_steps=0,
+            height=24,
+            width=24,
+            init_checkpoint=str(pt_p1),
+        )
+    )
+    assert ema_own.cfg == ema_p1.cfg and rep_own["preset"] == "24x1"
+
+    # 3. Loading a checkpoint of one size into another must fail loudly with ValueError.
     with pytest.raises(ValueError, match="architecture does not match"):
         train_glint(
             TrainConfig(
-                preset="base",
+                preset="48x1",
                 stage1_steps=0,
                 stage2_steps=0,
                 stage3_steps=0,
@@ -1542,7 +1555,7 @@ def test_checkpoint_resume_finetune_kmdl_pt_and_cli(tmp_path: Path) -> None:
         [
             "train",
             "--preset",
-            "nano",
+            "research",
             "--init-checkpoint",
             str(kmdl_p1),
             "--kpb2-mix",
@@ -1849,7 +1862,7 @@ def test_phase_abc_sync_free_canonical_ref_batched_gpu_synth_and_perf_trainer(tm
     out_kmdl = tmp_path / "opt_nano.kmdl"
     _, rep = train_glint(
         TrainConfig(
-            preset="nano",
+            preset="research",
             stage1_steps=2,
             stage2_steps=2,
             stage3_steps=2,
@@ -1882,7 +1895,7 @@ def test_phase_abc_sync_free_canonical_ref_batched_gpu_synth_and_perf_trainer(tm
     rc = cli_main(
         [
             "train",
-            "--preset", "nano",
+            "--preset", "research",
             "--image-dir", str(img_dir),
             "--stage1", "2",
             "--stage2", "1",
@@ -1917,7 +1930,7 @@ def test_channels_last_4d_fno_autocast_and_triton_fallback(
     from glint import triton_ops
     from glint.model import SpectralFnoBlock2d, apply_channels_last_4d
 
-    cfg = GlintConfig.nano()
+    cfg = GlintConfig.research()
     matcher = GlintFlowMatcher(cfg)
     with torch.no_grad():
         matcher.net.out_proj.weight.normal_(0.0, 0.02)
@@ -1999,7 +2012,7 @@ def _ddp_subgraph_compile_worker(rank: int, world_size: int, port: int, results_
     torch.distributed.init_process_group(backend="gloo", rank=rank, world_size=world_size)
     try:
         torch.manual_seed(77)
-        cfg = GlintConfig.nano()
+        cfg = GlintConfig.research()
         raw_net = GlintVelocityNet(cfg)
         with torch.no_grad():
             raw_net.out_proj.weight.normal_(0.0, 0.02)
@@ -2093,7 +2106,7 @@ def test_subgraph_compile_zero_recompiles_sm_gate_and_torch_caches(
 
     # 1. Zero-graph-break, zero-recompilation subgraph compilation + numerical/gradient parity.
     torch.manual_seed(42)
-    cfg = GlintConfig.nano()
+    cfg = GlintConfig.research()
     net_eager = GlintVelocityNet(cfg)
     with torch.no_grad():
         net_eager.out_proj.weight.normal_(0.0, 0.02)
@@ -2257,7 +2270,7 @@ def test_subgraph_compile_zero_recompiles_sm_gate_and_torch_caches(
     capsys.readouterr()
     _, rep_log = train_glint(
         TrainConfig(
-            preset="nano",
+            preset="research",
             stage1_steps=2,
             stage2_steps=0,
             stage3_steps=0,
@@ -2284,7 +2297,7 @@ def _ddp_stage2_mem_head_worker(rank: int, world_size: int, port: int, results_q
     torch.distributed.init_process_group(backend="gloo", rank=rank, world_size=world_size)
     try:
         torch.manual_seed(123)
-        cfg = GlintConfig.nano()
+        cfg = GlintConfig.research()
         matcher = GlintFlowMatcher(cfg)
         with torch.no_grad():
             matcher.net.out_proj.weight.normal_(0.0, 0.02)
@@ -2357,7 +2370,7 @@ def test_phase1_mem_head_neumann_fno_loss_balance_and_best_val_selection(
     from glint.train import _split_image_train_val
 
     torch.manual_seed(99)
-    cfg = GlintConfig.nano()
+    cfg = GlintConfig.research()
     assert cfg.init_noise_sigma <= 0.10
     assert cfg.wavelet_loss_weight <= 0.05
 
@@ -2543,7 +2556,7 @@ def test_phase1_mem_head_neumann_fno_loss_balance_and_best_val_selection(
     monkeypatch.setattr(gtrain, "evaluate_matcher", fake_eval)
     _, rep_best = train_glint(
         TrainConfig(
-            preset="nano",
+            preset="research",
             stage1_steps=4,
             stage2_steps=0,
             stage3_steps=0,
