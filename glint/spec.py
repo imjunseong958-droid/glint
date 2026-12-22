@@ -102,10 +102,10 @@ class GlintConfig:
     # Residual Schrödinger Bridge / Rectified Flow parameters
     nfe_steps: int = 2
     bridge_sigma: float = 0.08
-    init_noise_sigma: float = 0.20  # Stochastic null-space initial noise std in H(x_0)^{-1}
+    init_noise_sigma: float = 0.06  # Stochastic null-space initial noise std in H(x_0)^{-1}
     residual_x1_param: bool = True  # Predict clean residual in Range(Pi) -> exact zero-init homotopy + multimodal sampling
-    logit_normal_time: bool = True  # Logit-Normal(0, 1) training time sampling concentrating on mid-t
-    wavelet_loss_weight: float = 0.10  # Exposure-adaptive multi-scale Haar detail + local energy loss weight
+    logit_normal_time: bool = True  # Logit-Normal(0, 1) + t=0 endpoint training time sampling
+    wavelet_loss_weight: float = 0.04  # Exposure-adaptive multi-scale Haar detail + local energy loss weight
     sampler_method: str = "heun"
     use_canonical_refs: bool = True
     use_fno_bottleneck: bool = True

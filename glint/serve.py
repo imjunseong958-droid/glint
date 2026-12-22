@@ -267,6 +267,7 @@ class GlintPosteriorAdapter:
             use_nyquist=use_nyquist,
         )
 
+        obs_filtered = bool(policy.get("y_obs_already_filtered", False))
         l_init_t, conf_t, base_info = compute_metric_nyquist_base(
             direct_t,
             indirect_diffuse=ind_diff_t,
@@ -282,6 +283,7 @@ class GlintPosteriorAdapter:
             harmonize_delta_on_observed=harmonize_obs,
             prev_rgb=state["prev_rgb"],
             speed_ratio=speed_ratio,
+            y_obs_already_filtered=obs_filtered,
         )
 
         cond_phys = pack_conditioning_tensors(
@@ -313,7 +315,6 @@ class GlintPosteriorAdapter:
 
         paired_refs = self._resolve_paired_refs(stream_c, slab_reader)
         retract_obs = footage_t if (footage_t is not None and not (mode == "harmonize" and harmonize_obs)) else None
-        obs_filtered = bool(policy.get("y_obs_already_filtered", False))
         out_rgb_t, next_mem, next_raw_noise = self.matcher.sample_ode(
             l_init_t,
             cond_phys,

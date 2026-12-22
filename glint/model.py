@@ -50,12 +50,18 @@ def warp_feature_backward(
     disocclusion: torch.Tensor | None,
 ) -> torch.Tensor:
     """Causal backward warp `prev_feat(x + motion_bwd(x)) * (1 - disocclusion)`."""
+    dt = prev_feat.dtype
+    if dt in (torch.float16, torch.bfloat16):
+        # Compute normalized grid coordinates in FP32 to avoid sub-pixel quantization and dtype mismatch under AMP.
+        return warp_feature_backward(prev_feat.float(), motion_bwd, disocclusion).to(dtype=dt)
     _, _, h, w = prev_feat.shape
     if motion_bwd is None:
         warped = prev_feat
     else:
-        gy, gx = _get_warp_grid(h, w, prev_feat.device, prev_feat.dtype)
-        flow = torch.nan_to_num(motion_bwd, nan=0.0, posinf=0.0, neginf=0.0)
+        gy, gx = _get_warp_grid(h, w, prev_feat.device, dt)
+        flow = torch.nan_to_num(
+            motion_bwd.to(device=prev_feat.device, dtype=dt), nan=0.0, posinf=0.0, neginf=0.0
+        )
         src_x = gx.unsqueeze(0) + flow[:, 0]
         src_y = gy.unsqueeze(0) + flow[:, 1]
         norm_x = (2.0 * (src_x + 0.5) / max(1, w)) - 1.0
@@ -69,7 +75,9 @@ def warp_feature_backward(
             align_corners=False,
         )
     if disocclusion is not None:
-        dis = torch.clamp(torch.nan_to_num(disocclusion, nan=1.0), 0.0, 1.0)
+        dis = torch.clamp(
+            torch.nan_to_num(disocclusion.to(device=prev_feat.device, dtype=dt), nan=1.0), 0.0, 1.0
+        )
         warped = warped * (1.0 - dis)
     return warped
 
@@ -157,10 +165,10 @@ class MetricAdaResBlock(nn.Module):
         while groups > 1 and channels % groups != 0:
             groups -= 1
         self.norm1 = nn.GroupNorm(groups, channels)
-        self.conv1 = nn.Conv2d(channels, channels, kernel_size=3, padding=1)
+        self.conv1 = nn.Conv2d(channels, channels, kernel_size=3, padding=1, padding_mode="replicate")
         self.ada = nn.Linear(cond_dim, channels * 2)
         self.norm2 = nn.GroupNorm(groups, channels)
-        self.conv2 = nn.Conv2d(channels, channels, kernel_size=3, padding=1)
+        self.conv2 = nn.Conv2d(channels, channels, kernel_size=3, padding=1, padding_mode="replicate")
 
     def forward(self, x: torch.Tensor, c_emb: torch.Tensor) -> torch.Tensor:
         h = self.conv1(F.silu(self.norm1(x)))
@@ -196,9 +204,10 @@ class SpectralFnoBlock2d(nn.Module):
     """Resolution-agnostic Factorized Group-AFNO global mixing block (Tran et al. ICLR 2023).
 
     Splits 2D global mixing into group-diagonal 1D real FFT along X and 1D real FFT along Y
-    in `O(HW log(H + W))` across arbitrary resolutions (`64^2` to `4K`), cutting spectral
-    parameters by ~100x relative to dense 2D FNO while storing pure real/imag float tensors
-    for `.kmdl` FP16/FP32 portability.
+    using even-symmetric Neumann mirror extension (`[x, flip(x)]`) so non-periodic image
+    borders have exact C^0 continuity with zero periodic wrap-around Gibbs ringing, running
+    in `O(HW log(H + W))` across arbitrary resolutions (`64^2` to `4K`) while storing pure
+    real/imag float tensors for `.kmdl` FP16/FP32 portability.
     """
 
     def __init__(self, channels: int, modes: int = 12, groups: int = 8) -> None:
@@ -244,8 +253,9 @@ class SpectralFnoBlock2d(nn.Module):
             # `.reshape` safely handles `channels_last` (NHWC) feature maps without stride errors.
             xg = x_norm.float().reshape(b, g, cg, h, w)
 
-            # 1D spectral mixing along width (X)
-            fx = torch.fft.rfft(xg, dim=-1, norm="ortho")
+            # Even-symmetric Neumann mirror extension along width (X) prevents periodic Gibbs ringing.
+            xg_x = torch.cat([xg, xg.flip(-1)], dim=-1)
+            fx = torch.fft.rfft(xg_x, dim=-1, norm="ortho")
             mx = min(self.modes, fx.shape[-1])
             mixed_x = self._cmul_1d(fx[..., :mx], self.w_x[:, :, :, :mx])
             if mx < fx.shape[-1]:
@@ -253,10 +263,12 @@ class SpectralFnoBlock2d(nn.Module):
                 out_fx = torch.cat([mixed_x, pad_x], dim=-1)
             else:
                 out_fx = mixed_x
-            spec_x = torch.fft.irfft(out_fx, n=w, dim=-1, norm="ortho")
+            spec_x = torch.fft.irfft(out_fx, n=2 * w, dim=-1, norm="ortho")[..., :w]
 
-            # 1D spectral mixing along height (Y)
-            fy = torch.fft.rfft(xg.transpose(-2, -1), dim=-1, norm="ortho")
+            # Even-symmetric Neumann mirror extension along height (Y).
+            xg_t = xg.transpose(-2, -1)
+            xg_y = torch.cat([xg_t, xg_t.flip(-1)], dim=-1)
+            fy = torch.fft.rfft(xg_y, dim=-1, norm="ortho")
             my = min(self.modes, fy.shape[-1])
             mixed_y = self._cmul_1d(fy[..., :my], self.w_y[:, :, :, :my])
             if my < fy.shape[-1]:
@@ -264,7 +276,7 @@ class SpectralFnoBlock2d(nn.Module):
                 out_fy = torch.cat([mixed_y, pad_y], dim=-1)
             else:
                 out_fy = mixed_y
-            spec_y = torch.fft.irfft(out_fy, n=h, dim=-1, norm="ortho").transpose(-2, -1)
+            spec_y = torch.fft.irfft(out_fy, n=2 * h, dim=-1, norm="ortho")[..., :h].transpose(-2, -1)
 
             return (spec_x + spec_y).reshape(b, c, h, w)
 
@@ -369,15 +381,17 @@ class GlintVelocityNet(nn.Module):
         self.mode_emb = nn.Embedding(len(GLINT_MODES), td)
 
         # Level 0 (1x)
-        self.stem = nn.Conv2d(self.IN_PHYS_CHANNELS + cfg.mem_dim, d0, kernel_size=3, padding=1)
+        self.stem = nn.Conv2d(
+            self.IN_PHYS_CHANNELS + cfg.mem_dim, d0, kernel_size=3, padding=1, padding_mode="replicate"
+        )
         self.enc0 = MetricAdaResBlock(d0, td)
 
         # Level 1 (1/2x)
-        self.down1 = nn.Conv2d(d0, d1, kernel_size=3, stride=2, padding=1)
+        self.down1 = nn.Conv2d(d0, d1, kernel_size=3, stride=2, padding=1, padding_mode="replicate")
         self.enc1 = MetricAdaResBlock(d1, td)
 
         # Level 2 (1/4x) + Canonical-Space 3D Reference Cross-Attention
-        self.down2 = nn.Conv2d(d1, d2, kernel_size=3, stride=2, padding=1)
+        self.down2 = nn.Conv2d(d1, d2, kernel_size=3, stride=2, padding=1, padding_mode="replicate")
         self.enc2 = MetricAdaResBlock(d2, td)
         self.ref_fusion = (
             CanonicalRefFusion(d2, ref_dim=cfg.ref_dim, max_tokens=cfg.max_ref_tokens)
@@ -386,7 +400,7 @@ class GlintVelocityNet(nn.Module):
         )
 
         # Level 3 (1/8x) + Resolution-Agnostic Spectral Global Bottleneck (FNO-2D)
-        self.down3 = nn.Conv2d(d2, d3, kernel_size=3, stride=2, padding=1)
+        self.down3 = nn.Conv2d(d2, d3, kernel_size=3, stride=2, padding=1, padding_mode="replicate")
         self.mid1 = MetricAdaResBlock(d3, td)
         self.mid_fno = (
             SpectralFnoBlock2d(d3, modes=cfg.fno_modes) if cfg.use_fno_bottleneck else None
@@ -401,9 +415,12 @@ class GlintVelocityNet(nn.Module):
         self.up0_proj = nn.Conv2d(d1 + d0, d0, kernel_size=1)
         self.dec0 = MetricAdaResBlock(d0, td)
 
-        self.mem_head = nn.Conv2d(d0, cfg.mem_dim, kernel_size=3, padding=1)
-        self.out_proj = nn.Conv2d(d0, 3, kernel_size=3, padding=1)
-        # Exact zero-init homotopy: step 0 produces identically zero residual velocity!
+        self.mem_head = nn.Conv2d(d0, cfg.mem_dim, kernel_size=3, padding=1, padding_mode="replicate")
+        self.out_proj = nn.Conv2d(d0, 3, kernel_size=3, padding=1, padding_mode="replicate")
+        # Exact zero-init homotopy: step 0 produces identically zero residual velocity and zero temporal memory
+        # so Stage 1 single-frame validation never injects untrained random memory into multi-frame rollouts.
+        nn.init.zeros_(self.mem_head.weight)
+        nn.init.zeros_(self.mem_head.bias)
         nn.init.zeros_(self.out_proj.weight)
         nn.init.zeros_(self.out_proj.bias)
         # Optional compiled pure-tensor subgraphs (kept outside `self._modules` / `state_dict`).
@@ -475,7 +492,7 @@ class GlintVelocityNet(nn.Module):
         h1: torch.Tensor,
         h0: torch.Tensor,
         c_emb: torch.Tensor,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         h3 = self.mid2(h3, c_emb)
 
         u2 = F.interpolate(h3, size=h2.shape[-2:], mode="bilinear", align_corners=False)
@@ -487,7 +504,7 @@ class GlintVelocityNet(nn.Module):
 
         raw_v = self.out_proj(u0)
         next_mem = torch.tanh(self.mem_head(u0))
-        return raw_v, next_mem
+        return raw_v, next_mem, u0
 
     def forward(
         self,
@@ -497,19 +514,42 @@ class GlintVelocityNet(nn.Module):
         mode_id: torch.Tensor,
         *,
         prev_mem: torch.Tensor | None = None,
+        prev_u0: torch.Tensor | None = None,
+        prev_motion_bwd: torch.Tensor | None = None,
+        prev_disocc: torch.Tensor | None = None,
+        prev_keep_mask: torch.Tensor | None = None,
         canonical_xyz: torch.Tensor | None = None,
         entity_id: torch.Tensor | None = None,
         paired_refs: list[PairedRefTensor] | None = None,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
+        return_u0: bool = False,
+    ) -> tuple[torch.Tensor, torch.Tensor] | tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         b, _, h, w = x_t.shape
+        use_nhwc = x_t.is_cuda and self.stem.weight.is_contiguous(memory_format=torch.channels_last)
         if prev_mem is None:
-            prev_mem = torch.zeros((b, self.cfg.mem_dim, h, w), device=x_t.device, dtype=x_t.dtype)
+            if prev_u0 is not None:
+                # 1-step-truncated differentiable temporal memory: evaluates `mem_head` on detached
+                # `u0_{t-1}` inside the current forward pass so `mem_head` receives exact gradients
+                # with 1x VRAM and zero DDP `find_unused_parameters` or compile graph issues.
+                u0_in = prev_u0.to(device=x_t.device, dtype=x_t.dtype)
+                if use_nhwc:
+                    u0_in = u0_in.to(memory_format=torch.channels_last)
+                mem_raw = torch.tanh(self.mem_head(u0_in))
+                prev_mem = warp_feature_backward(
+                    mem_raw.to(dtype=x_t.dtype), prev_motion_bwd, prev_disocc
+                )
+                if prev_keep_mask is not None:
+                    prev_mem = prev_mem * prev_keep_mask.to(
+                        device=prev_mem.device, dtype=prev_mem.dtype
+                    )
+            else:
+                prev_mem = torch.zeros(
+                    (b, self.cfg.mem_dim, h, w), device=x_t.device, dtype=x_t.dtype
+                )
 
         mode_idx = (
             mode_id if mode_id.device == x_t.device else mode_id.to(device=x_t.device, non_blocking=True)
         )
         inp = torch.cat([x_t, cond_phys, prev_mem], dim=1)
-        use_nhwc = inp.is_cuda and self.stem.weight.is_contiguous(memory_format=torch.channels_last)
         if use_nhwc:
             inp = inp.to(memory_format=torch.channels_last)
         else:
@@ -534,4 +574,7 @@ class GlintVelocityNet(nn.Module):
             h3 = h3.contiguous()
 
         dec_fn = self._compiled_decode if self._compiled_decode is not None else self._decode_from_l3
-        return dec_fn(h3, h2, h1, h0, c_emb)
+        raw_v, next_mem, u0 = dec_fn(h3, h2, h1, h0, c_emb)
+        if return_u0:
+            return raw_v, next_mem, u0.detach()
+        return raw_v, next_mem
