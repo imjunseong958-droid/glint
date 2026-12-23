@@ -1,4 +1,4 @@
-"""GLINT 0002 Flow Matcher: Stochastic Null-Space Residual Flow, Wavelet Texture Loss, ReFlow & 1–4 NFE ODE Sampler."""
+"""GLINT Flow Matcher: Stochastic Null-Space Residual Flow, Wavelet Texture Loss, ReFlow & 1–4 NFE ODE Sampler."""
 
 from __future__ import annotations
 
@@ -125,7 +125,7 @@ def _unwrap_module(mod: nn.Module) -> nn.Module:
 
 
 class GlintFlowMatcher(nn.Module):
-    """Unified GLINT 0002 trainer (Stage 1/2/3) and 1–4 NFE ODE sampler."""
+    """Unified GLINT trainer (Stage 1/2/3) and 1–4 NFE ODE sampler."""
 
     def __init__(self, cfg: GlintConfig) -> None:
         super().__init__()

@@ -1,4 +1,4 @@
-"""Strict mathematical & architectural invariant tests for GLINT 0002."""
+"""Strict mathematical & architectural invariant tests for GLINT."""
 
 from __future__ import annotations
 
@@ -2878,3 +2878,237 @@ def test_the_net_is_told_the_surface_and_one_from_before_is_not() -> None:
         base.expand(2, -1, -1, -1), **{k: both[k] for k in ("indirect_diffuse", "albedo", "pbr")}
     )
     assert torch.allclose(packed, torch.cat([bare, told]))
+
+
+def test_zero_torch_spec_and_optical_catalog_import() -> None:
+    """`glint`, `glint.spec`, and `glint.kpb2` (31 optical tensors, 6 optical modes) must remain zero-torch."""
+    import subprocess
+    import sys
+
+    code = """
+import sys
+from glint import GLINT_MODES, GLINT_MODEL_VERSION, GlintConfig, kpb2
+assert 'torch' not in sys.modules
+assert GLINT_MODEL_VERSION == '0003'
+assert len(GLINT_MODES) == 6
+assert len(kpb2.CATALOG) == 31
+assert len(kpb2.SPEC) == 31
+raw = GlintConfig.research().to_dict()
+raw['physics'] = {'modality': 'ir_thermography', 'sigma_obs': 0.08}
+raw['unknown_future_flag'] = True
+assert GlintConfig.from_dict(raw) == GlintConfig.research()
+"""
+    res = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=False)
+    assert res.returncode == 0, res.stderr
+
+
+def test_kmdl_ignores_unknown_config_keys_and_loads_legacy_capsules(tmp_path: Path) -> None:
+    """Verify `.kmdl` v2 loads legacy `0002` optical capsules and ignores unknown keys (e.g. legacy `physics` blocks)."""
+    import hashlib
+    import json
+    import struct
+
+    from glint.kmdl import HEADER_BYTES, KMDL_ALIGNMENT, KMDL_MAGIC, _align_up, _compute_kmdl_sha256
+
+    cfg = GlintConfig.sized(8)
+    matcher = GlintFlowMatcher(cfg)
+
+    # 1. Legacy 0002 optical capsule
+    p0002 = tmp_path / "optical_0002.kmdl"
+    export_glint_to_kmdl(matcher.net, cfg, p0002, version="0002", dtype="f16")
+    cfg_2, sd_2, man_2 = load_glint_from_kmdl(p0002)
+    assert cfg_2 == cfg
+    assert man_2["version"] == "0002"
+    assert len(sd_2) == sum(1 for _ in matcher.net.named_parameters())
+
+    # 2. Capsule with unknown config keys (such as a pre-purification `physics` config block)
+    raw = p0002.read_bytes()
+    m_len, flags = struct.unpack_from("<II", raw, 8)
+    m_start = HEADER_BYTES
+    m_end = m_start + m_len
+    slab_start = _align_up(m_end, KMDL_ALIGNMENT)
+    manifest = json.loads(raw[m_start:m_end].decode("utf-8"))
+    slab = raw[slab_start:]
+    manifest["version"] = GLINT_MODEL_VERSION
+    manifest["config"]["physics"] = {"modality": "ir_thermography", "sigma_obs": 0.08}
+    manifest["config"]["extra_legacy_key"] = 123
+    new_m_json = json.dumps(manifest, separators=(",", ":"), sort_keys=True).encode("utf-8")
+    digest = _compute_kmdl_sha256(new_m_json, slab)
+    pad_len = _align_up(HEADER_BYTES + len(new_m_json), KMDL_ALIGNMENT) - (HEADER_BYTES + len(new_m_json))
+    p_legacy = tmp_path / "legacy_extra_keys.kmdl"
+    p_legacy.write_bytes(KMDL_MAGIC + struct.pack("<II", len(new_m_json), flags) + digest + new_m_json + (b"\x00" * pad_len) + slab)
+
+    cfg_3, sd_3, man_3 = load_glint_from_kmdl(p_legacy)
+    assert cfg_3 == cfg
+    assert man_3["version"] == GLINT_MODEL_VERSION
+    assert set(sd_3) == set(sd_2)
+    assert hashlib.sha256(new_m_json).hexdigest()
+
+
+def test_dual_woodbury_exact_algebraic_parity_covariance_and_gn_retraction() -> None:
+    """Verify Dual Woodbury direct Cholesky == matrix-free PCG == Primal H^{-1}, Cov(eps)==H^{-1}, and GN retraction."""
+    from glint.woodbury import DualWoodburySolver, solve_spd_cholesky
+
+    torch.manual_seed(17)
+    m, n = 24, 60
+    a_mat = torch.randn((m, n), dtype=torch.float64) * 0.5
+    w_diag = torch.rand((n,), dtype=torch.float64) * 2.0 + 0.5
+    r_diag = torch.rand((m,), dtype=torch.float64) * 0.5 + 0.2
+    v = torch.randn((n,), dtype=torch.float64)
+
+    solver = DualWoodburySolver(direct_max_dim=128, cg_iters=120, cg_tol=1e-13)
+    apply_a = lambda x: a_mat @ x
+    apply_at = lambda y: a_mat.T @ y
+    apply_w = lambda x: w_diag * x
+    apply_r = lambda y: r_diag * y
+
+    # 1. Exact dense primal reference H^{-1} v where H = W^{-1} + A^T R^{-1} A
+    h_dense = torch.diag(1.0 / w_diag) + a_mat.T @ torch.diag(1.0 / r_diag) @ a_mat
+    x_exact = solve_spd_cholesky(h_dense, v)
+
+    # 2. Dual Woodbury via direct Cholesky
+    z_dir, _ = solver.solve_schur_direct(a_mat @ (w_diag * v), a_mat, w_diag=w_diag, r_diag=r_diag)
+    x_dir = w_diag * v - w_diag * (a_mat.T @ z_dir)
+
+    # 3. Dual Woodbury via matrix-free PCG
+    x_pcg = solver.project(v, apply_a, apply_at, apply_w=apply_w, apply_r=apply_r)
+
+    # 4. Primal PCG reference
+    x_primal_cg = solver.solve_primal_cg(
+        v,
+        apply_a,
+        apply_at,
+        apply_w_inv=lambda x: x / w_diag,
+        apply_r_inv=lambda y: y / r_diag,
+    )
+
+    assert torch.allclose(x_dir, x_exact, atol=1e-10, rtol=1e-10)
+    assert torch.allclose(x_pcg, x_exact, atol=1e-9, rtol=1e-9)
+    assert torch.allclose(x_primal_cg, x_exact, atol=1e-9, rtol=1e-9)
+
+    # 5. Perturb-and-MAP Monte Carlo covariance check: E[(c^T eps)^2] == c^T H^{-1} c
+    c_dir = torch.randn((n,), dtype=torch.float64)
+    c_dir = c_dir / c_dir.norm()
+    exact_var = float(torch.dot(c_dir, solve_spd_cholesky(h_dense, c_dir)).item())
+    gen = torch.Generator().manual_seed(2026)
+    samples = []
+    for _ in range(500):
+        eta1 = torch.randn((n,), generator=gen, dtype=torch.float64) * torch.sqrt(w_diag)
+        eta2 = torch.randn((m,), generator=gen, dtype=torch.float64) * torch.sqrt(r_diag)
+        eps = solver.sample_perturb_and_map(eta1, eta2, apply_a, apply_at, apply_w=apply_w, apply_r=apply_r)
+        samples.append(float(torch.dot(c_dir, eps).item()))
+    mc_var = sum(s * s for s in samples) / len(samples)
+    assert abs(mc_var - exact_var) <= 0.25 * exact_var
+
+    # 6. Nonlinear Gauss-Newton retraction onto y = A exp(u)
+    u_true = torch.randn((n,), generator=gen, dtype=torch.float64) * 0.25
+    y_target = a_mat @ torch.exp(u_true)
+    u_init = u_true + 0.35 * torch.randn((n,), generator=gen, dtype=torch.float64)
+    err_before = float((a_mat @ torch.exp(u_init) - y_target).norm().item())
+
+    def linearize(u_cur: torch.Tensor):
+        eu = torch.exp(u_cur)
+        return (
+            lambda dv: a_mat @ (eu * dv),
+            lambda dy: eu * (a_mat.T @ dy),
+            None,
+            lambda dy: 1e-6 * dy,
+            None,
+        )
+
+    u_ret = solver.gauss_newton_retract(
+        u_init,
+        y_target,
+        lambda u_cur: a_mat @ torch.exp(u_cur),
+        linearize,
+        steps=3,
+        step_clamp=1.0,
+    )
+    err_after = float((a_mat @ torch.exp(u_ret) - y_target).norm().item())
+    assert err_after < err_before * 1e-3
+
+
+def test_optical_ewa_operator_fd_jacobian_and_single_fisher_weight() -> None:
+    """Verify OpticalEwaOperator satisfies J = d forward / du via FD, exact adjointness, and single W_obs."""
+    from glint.operators import OpticalEwaOperator, verify_operator_adjoint
+
+    h, w = 12, 12
+    prec = torch.full((1, 1, h, w), 10.0, dtype=torch.float64)
+    aniso = torch.zeros((1, 3, h, w), dtype=torch.float64)
+    aniso[:, 0] = 0.22
+    aniso[:, 2] = 1.0
+
+    gen = torch.Generator().manual_seed(31)
+    u_lin = torch.rand((1, 3, h, w), generator=gen, dtype=torch.float64) * 5.0 + 0.2
+    u0 = LogRadianceCodec.encode(u_lin)
+    du = torch.randn((1, 3, h, w), generator=gen, dtype=torch.float64) * 0.1
+
+    for lin_tan in (True, False):
+        proj = MetricNyquistOrthogonalProjector(
+            radius=2, lock_stiffness=500.0, linear_hdr_tangent=lin_tan
+        )
+        gates = proj.build_gates(
+            prec, aniso, (h, w), 1, torch.device("cpu"), torch.float64, preserve_threshold=5.0
+        )
+        opt_op = OpticalEwaOperator(proj, gates, (1, 3, h, w))
+
+        # 1. Exact directional finite-difference Jacobian parity: (f(u+eps*du) - f(u-eps*du))/(2*eps) == J(u) du
+        eps = 1e-6
+        fd = (opt_op.forward(u0 + eps * du) - opt_op.forward(u0 - eps * du)) / (2.0 * eps)
+        j_du = opt_op.jacobian_apply(du, u=u0)
+        assert torch.allclose(j_du, fd, atol=1e-7, rtol=1e-6)
+
+        # 2. Exact adjointness
+        assert verify_operator_adjoint(opt_op, u=u0, seed=19, dtype=torch.float64) < 1e-12
+
+        # 3. Single Fisher precision weighting: J^T W_obs J == A^T A (no double-weighting by m_sqrt)
+        w_obs = opt_op.fisher_weight(u=u0).reshape(1, 3, h, w)
+        jt_w_j = opt_op.jacobian_adjoint(w_obs * opt_op.jacobian_apply(du, u=u0), u=u0)
+        at_a = proj.apply_observation_adjoint(
+            proj.apply_observation(du, gates, u_state=u0), gates, u_state=u0
+        )
+        # All pixels are stretched sub-Nyquist so unlocked_f == 1 everywhere.
+        assert torch.allclose(jt_w_j, at_a, atol=1e-10, rtol=1e-10)
+
+
+def test_woodbury_2d_grouped_pcg_and_cholesky_error_checking() -> None:
+    """Verify solve_spd_pcg handles 2D [B, G*Ng] with groups > 1 and solve_spd_cholesky rejects invalid matrices."""
+    from glint.woodbury import solve_spd_cholesky, solve_spd_pcg
+
+    gen = torch.Generator().manual_seed(41)
+    bs, g, ng = 2, 3, 8
+    mats = []
+    for bi in range(bs):
+        row_mats = []
+        for gi in range(g):
+            r = torch.randn((ng, ng), generator=gen, dtype=torch.float64)
+            row_mats.append(r.T @ r + 0.5 * torch.eye(ng, dtype=torch.float64))
+        mats.append(row_mats)
+
+    rhs = torch.randn((bs, g * ng), generator=gen, dtype=torch.float64)
+
+    def matvec_grouped(x: torch.Tensor) -> torch.Tensor:
+        xg = x.reshape(bs, g, ng)
+        out = torch.empty_like(xg)
+        for bi in range(bs):
+            for gi in range(g):
+                out[bi, gi] = mats[bi][gi] @ xg[bi, gi]
+        return out.reshape(bs, g * ng)
+
+    sol_pcg = solve_spd_pcg(matvec_grouped, rhs, max_iters=64, tol=1e-12, groups=g)
+    sol_ref = torch.empty((bs, g, ng), dtype=torch.float64)
+    rhs_g = rhs.reshape(bs, g, ng)
+    for bi in range(bs):
+        for gi in range(g):
+            sol_ref[bi, gi] = solve_spd_cholesky(mats[bi][gi], rhs_g[bi, gi])
+    assert torch.allclose(sol_pcg, sol_ref.reshape(bs, g * ng), atol=1e-9, rtol=1e-8)
+
+    # Indefinite matrix and non-finite matrix must raise LinAlgError cleanly after jitter retries.
+    bad_indef = torch.tensor([[-5.0, 0.0], [0.0, 1.0]], dtype=torch.float64)
+    with pytest.raises(torch.linalg.LinAlgError):
+        solve_spd_cholesky(bad_indef, torch.ones((2,), dtype=torch.float64))
+
+    bad_nan = torch.tensor([[float("nan"), 0.0], [0.0, 1.0]], dtype=torch.float64)
+    with pytest.raises(torch.linalg.LinAlgError):
+        solve_spd_cholesky(bad_nan, torch.ones((2,), dtype=torch.float64))
+

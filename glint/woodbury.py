@@ -1,8 +1,7 @@
 """Domain-agnostic Dual Woodbury Posterior Solver, Matrix-Free FP64 PCG & Gauss-Newton Retraction.
 
-Unifies the linear-algebraic posterior core shared by:
-- Optical HDR null-space projection (`GLINT 0002` / `MetricNyquistOrthogonalProjector`), and
-- Physical PDE-constrained Real2Sim inversion (`GLINT-Physics` / `PhysicsPosteriorEngine`).
+Core linear-algebraic posterior solver backing GLINT's optical HDR null-space projection
+(`MetricNyquistOrthogonalProjector`) and future residual-oracle extensions.
 
 Given prior covariance `W > 0`, observation sensitivity `A: X -> Y`, and observation noise
 covariance `R > 0`:

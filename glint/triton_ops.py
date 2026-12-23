@@ -1,4 +1,4 @@
-"""Fused OpenAI Triton CUDA kernels for GLINT 0002 Metric-Nyquist EWA & PCG ops.
+"""Fused OpenAI Triton CUDA kernels for GLINT Metric-Nyquist EWA & PCG ops.
 
 Eliminates the 25x memory-bandwidth amplification of `F.unfold`/`F.fold` (75 MiB transient
 buffers per call at 256x256 B=4), global scatter atomics in `apply_ewa_adjoint`, and

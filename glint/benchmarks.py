@@ -1,4 +1,4 @@
-"""Quantitative mathematical & architectural benchmarks for GLINT 0002.
+"""Quantitative mathematical & architectural benchmarks for GLINT.
 
 Directly compares:
 1. Old heuristic `(I - L_G)` low-frequency leakage vs GLINT's exact SPD Bayesian null-space
@@ -6,7 +6,7 @@ Directly compares:
 2. Exact adjoint consistency `<y, L_G x> == <L_G^T y, x>` and self-adjointness `<a, Pi b> == <Pi a, b>`.
 3. Linear-HDR tangent-space + 1-step GN retraction drift vs naive log-space projection across
    an HDR specular step edge.
-4. Sunlit HDR (`0.05 <-> 500.0`) Nyquist passband: GLINT 0001 vs GLINT 0002 (Strang-Fix EWA +
+4. Sunlit HDR (`0.05 <-> 500.0`) Nyquist passband: GLINT 0001 vs GLINT 0002+ (Strang-Fix EWA +
    Fisher-Exposure Dual Woodbury).
 5. Large-step nonlinear Gauss-Newton manifold retraction drift reduction.
 6. Actual parameter counts and FP16 footprints of the research model and the scaled one.
@@ -218,113 +218,6 @@ def benchmark_gauss_newton_retraction(size: int = 32) -> dict[str, float]:
     }
 
 
-def benchmark_operator_adjoints() -> dict[str, float]:
-    """Certify exact FP64 adjointness `<y, L_obs x> == <L_obs^T y, x>` across all physical sensor operators."""
-    from glint.operators import (
-        BlockAverageSensorOperator,
-        CompositeSensorOperator,
-        ForceTorqueOperator,
-        LidarRayOperator,
-        PointProbeOperator,
-        verify_operator_adjoint,
-    )
-
-    ir = BlockAverageSensorOperator((16, 16), stride_hw=4, psf_sigma=0.8)
-    coords = torch.tensor([[2.3, 4.7], [8.1, 11.4], [13.5, 3.2]], dtype=torch.float64)
-    tactile = PointProbeOperator.from_grid_coords((16, 16), coords, modality="tactile_array")
-    comp = CompositeSensorOperator([ir, tactile])
-    ft = ForceTorqueOperator(
-        num_nodes=12,
-        node_indices=torch.tensor([1, 3, 5, 9]),
-        positions=torch.randn(4, 3, dtype=torch.float64),
-    )
-    lidar = LidarRayOperator(
-        num_nodes=12,
-        indices=torch.tensor([[0, 1], [2, 3], [4, 5]]),
-        channels=3,
-    )
-    return {
-        "ir_block_avg_adjoint_err": verify_operator_adjoint(ir, seed=1),
-        "tactile_probe_adjoint_err": verify_operator_adjoint(tactile, seed=2),
-        "composite_sensor_adjoint_err": verify_operator_adjoint(comp, seed=3),
-        "force_torque_adjoint_err": verify_operator_adjoint(ft, seed=4),
-        "lidar_ray_adjoint_err": verify_operator_adjoint(lidar, seed=5),
-    }
-
-
-def benchmark_chip_ir_real2sim(size: int = 32, downsample: int = 4, noise_std: float = 0.08) -> dict[str, float]:
-    """Experiment 6: 32x32 chip hidden defect & temperature super-resolution from noisy 8x8 IR camera."""
-    import time
-
-    from glint.physics_posterior import PhysicsPosteriorEngine, make_chip_ir_real2sim_scene
-    from glint.spec import GlintPhysicsConfig
-
-    scene = make_chip_ir_real2sim_scene(size=size, downsample=downsample, noise_std=noise_std, seed=42)
-    u_true = scene["u_true"]
-    y_obs = scene["y_obs"]
-    grid_hw = scene["grid_hw"]
-
-    # Baseline 1: naive 4x nearest/block upsampling (no physics)
-    oh, ow = scene["ir_op"].obs_hw
-    u_up = (
-        y_obs.reshape(oh, 1, ow, 1)
-        .expand(oh, downsample, ow, downsample)
-        .reshape(-1)
-    )
-    rmse_up = float(torch.sqrt(torch.mean((u_up - u_true) ** 2)).item())
-    peak_err_up = float(abs(float(u_up.max().item()) - float(u_true.max().item())))
-    pde_res_up = scene["model"].pde_residual(u_up, scene["f_nom"])
-
-    # GLINT-Physics Dual Woodbury (IRLS sparse + strict passivity Q >= 0)
-    t0 = time.perf_counter()
-    engine = PhysicsPosteriorEngine(
-        GlintPhysicsConfig(
-            modality="ir_thermography",
-            sigma_obs=noise_std,
-            sigma_prior=4.0,
-            prior_kind="irls_sparse",
-            passivity_lower=0.0,
-            active_set_iters=8,
-            irls_iters=3,
-        )
-    )
-    res = engine.invert_source(scene["model"], scene["ir_op"], y_obs, scene["f_nom"], u_nom=scene["u_nom"])
-    elapsed_ms = (time.perf_counter() - t0) * 1000.0
-
-    rmse_phys = float(torch.sqrt(torch.mean((res.u_posterior - u_true) ** 2)).item())
-    peak_err_phys = float(abs(float(res.u_posterior.max().item()) - float(u_true.max().item())))
-    q_2d = res.q_posterior.reshape(grid_hw)
-    yy, xx = torch.meshgrid(
-        torch.arange(grid_hw[0], dtype=torch.float64),
-        torch.arange(grid_hw[1], dtype=torch.float64),
-        indexing="ij",
-    )
-    hot_q = q_2d > 0.25 * q_2d.max().clamp(min=1e-12)
-    q_sum = q_2d[hot_q].sum().clamp(min=1e-12)
-    est_cy = float((yy[hot_q] * q_2d[hot_q]).sum().item() / q_sum.item())
-    est_cx = float((xx[hot_q] * q_2d[hot_q]).sum().item() / q_sum.item())
-    true_yx = scene["defect_yx"]
-    loc_err_cells = float(((est_cy - true_yx[0]) ** 2 + (est_cx - true_yx[1]) ** 2) ** 0.5)
-    du_2d = (res.u_posterior - res.u_nominal).reshape(grid_hw)
-    du_arg = int(torch.argmax(du_2d).item())
-    du_yx = (du_arg // grid_hw[1], du_arg % grid_hw[1])
-    hotspot_peak_err_cells = float(((du_yx[0] - true_yx[0]) ** 2 + (du_yx[1] - true_yx[1]) ** 2) ** 0.5)
-
-    return {
-        "upsample_rmse_c": round(rmse_up, 4),
-        "upsample_peak_err_c": round(peak_err_up, 4),
-        "upsample_pde_residual": round(pde_res_up, 4),
-        "physics_rmse_c": round(rmse_phys, 4),
-        "physics_peak_err_c": round(peak_err_phys, 4),
-        "physics_obs_residual": round(res.obs_residual, 6),
-        "physics_pde_residual": res.pde_residual,
-        "defect_loc_err_cells": round(loc_err_cells, 3),
-        "hotspot_peak_err_cells": round(hotspot_peak_err_cells, 3),
-        "min_q_posterior": float(res.q_posterior.min().item()),
-        "elapsed_ms": round(elapsed_ms, 2),
-    }
-
-
 def benchmark_model_lineup() -> dict[str, dict[str, float | int]]:
     out: dict[str, dict[str, float | int]] = {}
     for name, cfg in (
@@ -341,8 +234,8 @@ def benchmark_model_lineup() -> dict[str, dict[str, float | int]]:
     return out
 
 
-def run_all_benchmarks(size: int = 48, *, include_physics: bool = True) -> dict[str, Any]:
-    out: dict[str, Any] = {
+def run_all_benchmarks(size: int = 48) -> dict[str, Any]:
+    return {
         "version": GLINT_MODEL_VERSION,
         "lineup": benchmark_model_lineup(),
         "projector": benchmark_projector_leakage(size=size),
@@ -350,7 +243,3 @@ def run_all_benchmarks(size: int = 48, *, include_physics: bool = True) -> dict[
         "sunlit_hdr_passband": benchmark_sunlit_hdr_passband(size=size),
         "gauss_newton_retraction": benchmark_gauss_newton_retraction(size=min(32, size)),
     }
-    if include_physics:
-        out["operator_adjoints"] = benchmark_operator_adjoints()
-        out["chip_ir_real2sim"] = benchmark_chip_ir_real2sim()
-    return out

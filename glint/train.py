@@ -1,4 +1,4 @@
-"""GLINT 0002 3-Stage Curriculum Trainer (Stage 1 Single-Frame, Stage 2 Causal Rollout, Stage 3 ReFlow).
+"""GLINT 3-Stage Curriculum Trainer (Stage 1 Single-Frame, Stage 2 Causal Rollout, Stage 3 ReFlow).
 
 Industry-grade Kaggle `GPU T4 x2` & multi-GPU training engine:
 - Runtime tuning (`configure_kaggle_runtime`): thread pinning, cuDNN benchmark, expandable CUDA allocator,
@@ -1263,7 +1263,7 @@ def train_glint(
     hdr_sampling_weight: float = 3.0,
     kpb2_mix_ratio: float = 0.5,
 ) -> tuple[GlintFlowMatcher, dict[str, Any]]:
-    """Run the full 3-stage GLINT 0002 curriculum (Stage 1 -> Stage 2 -> Stage 3 ReFlow).
+    """Run the full 3-stage GLINT curriculum (Stage 1 -> Stage 2 -> Stage 3 ReFlow).
 
     Accepts `.kpb2` bundles (`kpb2_paths`), real HDR/EXR/PNG/JPG folders (`image_paths`),
     or both simultaneously (mixing batches by `kpb2_mix_ratio`), with automatic disjoint
