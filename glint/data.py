@@ -1,4 +1,4 @@
-"""GLINT 0002 Datasets & Self-Supervised HDR / `.kpb2` Training Pair Generators.
+"""GLINT Datasets & Self-Supervised HDR / `.kpb2` Training Pair Generators.
 
 Supports three complementary zero-manual-label training data sources:
 1. **`Kpb2SequenceDataset`**: Reads Industrial Kerf `.kpb2` training containers (both

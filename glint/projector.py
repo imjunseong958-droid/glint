@@ -1,4 +1,4 @@
-"""GLINT 0002 Exact Metric-Nyquist Dual-Woodbury Projector, Strang-Fix EWA & Gauss-Newton Retraction.
+"""GLINT Exact Metric-Nyquist Dual-Woodbury Projector, Strang-Fix EWA & Gauss-Newton Retraction.
 
 Solves the exact Bayesian posterior covariance / orthogonal null-space operator with exposure-
 invariant Fisher normalization and zero Nyquist passband collapse:
@@ -7,7 +7,7 @@ invariant Fisher normalization and zero Nyquist passband collapse:
     H(u) = I + A(u)^T A(u)
     Pi(v) = H(u)^{-1} v_u = v_u - A(u)^T (I + A(u) A(u)^T)^{-1} A(u) v_u
 
-Key GLINT 0002 improvements over 0001:
+Key improvements over GLINT 0001:
 1. **Strang-Fix Zero-Nyquist Windowed EWA**: Applies a smooth Hann radial taper plus exact
    even/odd parity balancing along sub-Nyquist axes so `L_G` retains `sum(w) = 1`, `w >= 0`,
    exact adjoint `<y, L_G x> == <L_G^T y, x>`, and exact Nyquist zero `L_hat_G(pi) == 0`
@@ -139,7 +139,7 @@ def eigen_2x2_torch(
 
 
 class MetricNyquistOrthogonalProjector(nn.Module):
-    """Exact SPD Bayesian Null-Space Metric-Nyquist projector `Pi = H(u)^{-1}` (GLINT 0002)."""
+    """Exact SPD Bayesian Null-Space Metric-Nyquist projector `Pi = H(u)^{-1}`."""
 
     # Automatic unfold/fold threshold (~128 MB FP32): vectorized on training/SD/HD tiles,
     # automatically falls back to low-memory loop on huge 4K frames.

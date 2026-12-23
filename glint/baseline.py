@@ -1,7 +1,7 @@
 """Vectorized deterministic Layer 1+2 + Metric-Nyquist Kalman/EWA base `L_init`.
 
 Computes the exact deterministic physical initialization consumed as `x0 = phi(L_init)` by
-GLINT (`0002`/`0003`):
+GLINT:
 - Combines all 5 Stream A photometric passes (`direct_radiance` + `indirect_diffuse` +
   `indirect_specular` + `volume_radiance` + `sss_radiance`).
 - Supports Differential Radiance Cascades `harmonize` mode (adding decomposed indirect/volume/SSS

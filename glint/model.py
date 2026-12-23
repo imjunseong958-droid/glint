@@ -1,4 +1,4 @@
-"""GLINT Velocity Network (`0002`/`0003`): 4-Level Pixel-Preserving U-Net + Neumann Group-AFNO + Canonical Ref Fusion.
+"""GLINT Velocity Network: 4-Level Pixel-Preserving U-Net + Neumann Group-AFNO + Canonical Ref Fusion.
 
 Key architectural invariants:
 1. **Zero spatial VAE**: Full-resolution pixel-aligned residual stem/decoder in signed log-radiance HDR space.

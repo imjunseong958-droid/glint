@@ -1,13 +1,14 @@
-"""Pure-Python (zero-torch) GLINT 0003 (`GLINT-Physics`) architectural specification — Single Source of Truth.
+"""Pure-Python (zero-torch) GLINT 0003 architectural specification — Single Source of Truth.
 
-GLINT — Geometric Log-radiance Invariant Nyquist Transport & Universal Observation-Space Posterior.
+GLINT — Geometric Log-radiance Invariant Nyquist Transport (Null-Space Rectified Flow / Diffusion
+realism residual oracle).
 
 Versioning policy: GLINT uses 4-digit zero-padded sequential revisions (`0001`, `0002`, `0003`, ...),
 matching GEODE's model-centric versioning policy. Industrial Kerf consumes GLINT strictly
 through the Posterior v2 (`/v2`) protocol and `.kpb2` tensor contract (plus `.kmdl` v2 capsules
 for local native runtimes), keeping PyTorch/CUDA training and inference decoupled from the Rust
-engine while supporting both optical HDR cinema (`glint`, backward-compatible with `0002` capsules)
-and physical Real2Sim sensor inversion (`glint-physics`, `0003`).
+engine while remaining backward-compatible with `0001`/`0002` optical capsules. Deterministic
+physical Real2Sim inversion is owned by `ZeroModel` in Rust (`kerf-sim::sensors`).
 """
 
 from __future__ import annotations
@@ -29,24 +30,7 @@ GLINT_MODES: tuple[str, ...] = (
     "complete",
     "compose_4d",
 )
-# Physical Real2Sim & PDE-constrained posterior modes (`Mode::Real2Sim` + `Mode::Inverse`).
-GLINT_PHYSICS_MODES: tuple[str, ...] = (
-    "real2sim",
-    "inverse",
-)
-GLINT_ALL_MODES: tuple[str, ...] = GLINT_MODES + ("real2sim",)
 MODE_TO_ID: dict[str, int] = {name: idx for idx, name in enumerate(GLINT_MODES)}
-
-# Supported observation modalities for universal `ObservationOperator` (`L_obs`).
-GLINT_SENSOR_MODALITIES: tuple[str, ...] = (
-    "optical_hdr",
-    "ir_thermography",
-    "tactile_array",
-    "lidar",
-    "force_torque",
-    "acoustic_mic",
-    "composite",
-)
 
 # Exact Stream A + Stream B physical conditioning channel layout (38 channels = 3 x_t + 35 cond_phys).
 #   - x_t:              3  (current signed log-radiance state u_t)
@@ -95,34 +79,10 @@ GLINT_OPTIONAL_TENSORS: tuple[str, ...] = (
 )
 GLINT_OUTPUT_TENSORS: tuple[str, ...] = ("hdr_linear_rgb", "confidence")
 
-# Posterior v2 physical sensor tensor declarations matching `PHYSICS_CATALOG` in `glint/kpb2.py`
-# and `kerf_generate_api::posterior::CATALOG`.
-GLINT_PHYSICS_REQUIRED_TENSORS: tuple[str, ...] = ()
-GLINT_PHYSICS_OPTIONAL_TENSORS: tuple[str, ...] = (
-    "ir_temperature",
-    "tactile_normal",
-    "tactile_shear",
-    "lidar_range",
-    "force_torque",
-    "acoustic_pressure",
-    "obs_values",
-    "obs_variance",
-    "obs_mask",
-    "pde_state_nom",
-    "source_prior_var",
-)
-GLINT_PHYSICS_OUTPUT_TENSORS: tuple[str, ...] = (
-    "pde_state_posterior",
-    "pde_source_posterior",
-    "pde_uncertainty",
-    "pde_residual",
-    "confidence",
-)
-
 
 @dataclass(frozen=True)
 class GlintConfig:
-    """Architecture and physics-projection configuration for optical GLINT (`0002`/`0003`)."""
+    """Architecture and Metric-Nyquist null-space projection configuration for GLINT."""
 
     # Multi-scale pixel-preserving U-Net widths (1x, 1/2x, 1/4x, 1/8x)
     base_dim: int = 32
@@ -133,7 +93,7 @@ class GlintConfig:
     fno_modes: int = 12  # Resolution-agnostic 2D Fourier mixing modes at 1/8x bottleneck
     max_ref_tokens: int = 128
 
-    # GLINT 0002 Metric-Nyquist Orthogonal Null-Space Projector
+    # GLINT Metric-Nyquist Orthogonal Null-Space Projector
     #   H(u) = I + A(u)^T A(u),  Pi(v) = v - A^T (I + A A^T)^{-1} A v
     ewa_radius: int = 2
     prior_tau: float = 1.0
@@ -229,34 +189,4 @@ class GlintConfig:
         if "trust" in filtered:
             walled, open_sky = filtered["trust"]
             filtered["trust"] = (float(walled), float(open_sky))
-        return cls(**filtered)
-
-
-@dataclass(frozen=True)
-class GlintPhysicsConfig:
-    """Configuration for `GLINT-Physics` (`0003`) Physics-Metric Dual Woodbury & Real2Sim inversion."""
-
-    modality: str = "ir_thermography"
-    sigma_obs: float = 0.08
-    sigma_prior: float = 5.0
-    prior_kind: str = "irls_sparse"  # "isotropic", "diagonal", "spde_matern", "irls_sparse"
-    prior_corr_length: float = 1.5
-    prior_spde_power: int = 1
-    passivity_lower: float | None = 0.0
-    passivity_upper: float | None = None
-    active_set_iters: int = 8
-    irls_iters: int = 3
-    irls_eps: float = 0.02
-    gn_steps: int = 3
-    direct_schur_max_dim: int = 1024
-    cg_iters: int = 64
-    cg_tol: float = 1e-10
-
-    def to_dict(self) -> dict[str, Any]:
-        return asdict(self)
-
-    @classmethod
-    def from_dict(cls, raw: dict[str, Any]) -> "GlintPhysicsConfig":
-        known = cls().__dict__.keys()
-        filtered = {k: v for k, v in raw.items() if k in known}
         return cls(**filtered)
