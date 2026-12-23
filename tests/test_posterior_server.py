@@ -1,4 +1,4 @@
-"""End-to-end Posterior v2 (`/v2`) HTTP wire protocol tests for GLINT 0001."""
+"""End-to-end Posterior v2 (`/v2`) HTTP wire protocol tests for GLINT."""
 
 from __future__ import annotations
 

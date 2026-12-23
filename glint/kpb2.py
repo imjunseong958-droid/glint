@@ -78,7 +78,28 @@ CATALOG: list[dict[str, Any]] = [
     {"name": "hdr_linear_rgb", "stream": "output", "dtype": "f16", "channels": 3},
     {"name": "confidence", "stream": "output", "dtype": "f16", "channels": 1},
 ]
-SPEC: dict[str, dict[str, Any]] = {row["name"]: row for row in CATALOG}
+
+# Canonical GLINT-Physics Real2Sim & multi-modal sensor catalog — byte-identical to
+# `industrial-kerf/crates/core/kerf-generate-api/src/posterior/catalog.rs`.
+PHYSICS_CATALOG: list[dict[str, Any]] = [
+    {"name": "ir_temperature", "stream": "physical_sensor", "dtype": "f32", "channels": 1},
+    {"name": "tactile_normal", "stream": "physical_sensor", "dtype": "f32", "channels": 1},
+    {"name": "tactile_shear", "stream": "physical_sensor", "dtype": "f32", "channels": 2},
+    {"name": "lidar_range", "stream": "physical_sensor", "dtype": "f32", "channels": 1},
+    {"name": "force_torque", "stream": "physical_sensor", "dtype": "f32", "channels": 6},
+    {"name": "acoustic_pressure", "stream": "physical_sensor", "dtype": "f32", "channels": 1},
+    {"name": "obs_values", "stream": "physical_sensor", "dtype": "f32", "channels": 1},
+    {"name": "obs_variance", "stream": "physical_sensor", "dtype": "f32", "channels": 1},
+    {"name": "obs_mask", "stream": "physical_sensor", "dtype": "u8", "channels": 1},
+    {"name": "pde_state_nom", "stream": "physical_sensor", "dtype": "f32", "channels": 1},
+    {"name": "source_prior_var", "stream": "physical_sensor", "dtype": "f32", "channels": 1},
+    {"name": "pde_state_posterior", "stream": "output", "dtype": "f32", "channels": 1},
+    {"name": "pde_source_posterior", "stream": "output", "dtype": "f32", "channels": 1},
+    {"name": "pde_uncertainty", "stream": "output", "dtype": "f32", "channels": 1},
+    {"name": "pde_residual", "stream": "output", "dtype": "f32", "channels": 1},
+]
+ALL_CATALOG: list[dict[str, Any]] = CATALOG + PHYSICS_CATALOG
+SPEC: dict[str, dict[str, Any]] = {row["name"]: row for row in ALL_CATALOG}
 
 
 class Kpb2Error(ValueError):

@@ -45,10 +45,16 @@ from glint.spec import (
     GLINT_MODEL_VERSION,
     GLINT_OPTIONAL_TENSORS,
     GLINT_OUTPUT_TENSORS,
+    GLINT_PHYSICS_MODES,
+    GLINT_PHYSICS_OPTIONAL_TENSORS,
+    GLINT_PHYSICS_OUTPUT_TENSORS,
+    GLINT_PHYSICS_REQUIRED_TENSORS,
     GLINT_POSTERIOR_PROTOCOL_VERSION,
     GLINT_REQUIRED_TENSORS,
+    GLINT_SENSOR_MODALITIES,
     MODE_TO_ID,
     GlintConfig,
+    GlintPhysicsConfig,
 )
 
 VERSION_HEADER = "X-Kerf-Posterior-Version"
@@ -430,8 +436,247 @@ class GlintPosteriorAdapter:
         return outputs, rms, said
 
 
+class GlintPhysicsAdapter:
+    """Posterior v2 adapter hosting `GLINT-Physics` (`glint-physics`) Real2Sim inverse solver.
+
+    Accepts physical sensor packets (`ir_temperature`, `obs_values`, `tactile_normal`, `lidar_range`,
+    `acoustic_pressure`, etc.) alongside optional `pde_state_nom`, `obs_variance`, `obs_mask`, and
+    `source_prior_var`, solves the Physics-Metric Dual Woodbury inverse PDE system (`A = L_obs K^{-1}`),
+    and emits PDE-certified `pde_state_posterior`, `pde_source_posterior`, `pde_uncertainty`,
+    `pde_residual`, and `confidence`.
+    """
+
+    NAME = "glint-physics"
+    _SENSOR_TENSORS: tuple[tuple[str, str], ...] = (
+        ("ir_temperature", "ir_thermography"),
+        ("obs_values", "ir_thermography"),
+        ("tactile_normal", "tactile_array"),
+        ("lidar_range", "lidar"),
+        ("acoustic_pressure", "acoustic_mic"),
+    )
+
+    def __init__(
+        self,
+        cfg: GlintPhysicsConfig | None = None,
+        *,
+        device: str | torch.device | None = None,
+    ) -> None:
+        self.cfg = cfg or GlintPhysicsConfig()
+        dev_str = str(device) if device is not None else "cpu"
+        self.device = torch.device(dev_str)
+
+    @property
+    def capabilities(self) -> dict[str, Any]:
+        return {
+            "name": self.NAME,
+            "about": (
+                f"GLINT-Physics {GLINT_MODEL_VERSION}: Universal Observation-Space Posterior & "
+                "Real2Sim Bridge (Physics-Metric Dual Woodbury A = L_obs K^{-1}, exact PDE "
+                "conservation < 1e-10, active-set physical passivity, multi-modal sensors)"
+            ),
+            "modes": list(GLINT_PHYSICS_MODES),
+            "supported_chunk_frames": [1, 4, 8],
+            "supports_two_stage_switch": False,
+            "max_size": [4096, 4096],
+            "required": list(GLINT_PHYSICS_REQUIRED_TENSORS),
+            "optional": list(GLINT_PHYSICS_OPTIONAL_TENSORS),
+            "outputs": list(GLINT_PHYSICS_OUTPUT_TENSORS),
+            "extra": {
+                "version": GLINT_MODEL_VERSION,
+                "modalities": list(GLINT_SENSOR_MODALITIES),
+                "physics_config": self.cfg.to_dict(),
+            },
+        }
+
+    def new_state(self) -> dict[str, Any]:
+        return {"frames": 0, "prev_state": None, "bank": {}}
+
+    @staticmethod
+    def _unpack_f32(
+        tensors: dict[str, tuple[dict[str, Any], bytes]],
+        name: str,
+    ) -> np.ndarray | None:
+        if name not in tensors:
+            return None
+        entry, data = tensors[name]
+        arr = kpb2.unpack_array(entry["dtype"], data, entry["shape"])
+        return np.array(arr, dtype=np.float32, copy=True)
+
+    def step(
+        self,
+        state: dict[str, Any],
+        stream_c: dict[str, Any],
+        continuity: str,
+        size: tuple[int, int],
+        tensors: dict[str, tuple[dict[str, Any], bytes]],
+        *,
+        slab_reader: Any | None = None,
+    ) -> tuple[list[dict[str, Any]], float | None, dict[str, Any]]:
+        from glint.operators import BlockAverageSensorOperator, PointProbeOperator
+        from glint.physics_posterior import ExteriorDiffusionOperator, PhysicsPosteriorEngine
+
+        _ = slab_reader
+        width, height = int(size[0]), int(size[1])
+        flushed = continuity in ("cut", "seek")
+        if flushed:
+            state["prev_state"] = None
+            state["frames"] = 0
+
+        sensor_name: str | None = None
+        default_mod = self.cfg.modality
+        for cand_name, cand_mod in self._SENSOR_TENSORS:
+            if cand_name in tensors:
+                sensor_name = cand_name
+                default_mod = cand_mod
+                break
+        if sensor_name is None:
+            raise Refused(
+                "glint-physics frame requires at least one physical sensor tensor "
+                "(e.g. `ir_temperature`, `obs_values`, `tactile_normal`, `lidar_range`, `acoustic_pressure`)"
+            )
+
+        policy = effective_policy(stream_c)
+        phys_extra: dict[str, Any] = {}
+        if isinstance(stream_c.get("extra"), dict):
+            phys_extra.update(stream_c["extra"])
+        if isinstance(policy.get("extra"), dict):
+            phys_extra.update(policy["extra"])
+        if isinstance(phys_extra.get("physics"), dict):
+            phys_extra = {**phys_extra, **phys_extra["physics"]}
+
+        y_arr = self._unpack_f32(tensors, sensor_name)
+        assert y_arr is not None
+        _, oh, ow, oc = y_arr.shape
+        if oc != 1:
+            raise Refused(f"`{sensor_name}` expected 1 channel, got {oc}")
+
+        var_arr = self._unpack_f32(tensors, "obs_variance")
+        mask_entry = tensors.get("obs_mask")
+        mask_arr = (
+            kpb2.unpack_array(mask_entry[0]["dtype"], mask_entry[1], mask_entry[0]["shape"])
+            if mask_entry is not None
+            else None
+        )
+        nom_arr = self._unpack_f32(tensors, "pde_state_nom")
+        prior_var_arr = self._unpack_f32(tensors, "source_prior_var")
+
+        sigma_obs_cfg = float(phys_extra.get("sigma_obs", self.cfg.sigma_obs))
+        step_cfg = GlintPhysicsConfig.from_dict(
+            {
+                **self.cfg.to_dict(),
+                **{k: v for k, v in phys_extra.items() if k in self.cfg.to_dict()},
+                "modality": str(phys_extra.get("modality", default_mod)),
+                "sigma_obs": sigma_obs_cfg,
+            }
+        )
+
+        # Build Exterior-GENERIC diffusion operator `K = d0^T star1(k) d0 + star0(h)`.
+        k_val = phys_extra.get("conductivity", 1.0)
+        k_node = np.asarray(k_val, dtype=np.float64) if isinstance(k_val, (list, tuple)) else float(k_val)
+        robin_h = float(phys_extra.get("robin_h", 0.08))
+        dx = float(phys_extra.get("dx", 1.0))
+        model = ExteriorDiffusionOperator((height, width), k_node, robin_h=robin_h, dx=dx)
+
+        # Build matching `ObservationOperator` (`BlockAverageSensorOperator` or masked `PointProbeOperator`).
+        if mask_arr is not None and (oh, ow) == (height, width):
+            valid = (mask_arr.reshape(-1) > 0)
+            idx_np = np.flatnonzero(valid)
+            if idx_np.size == 0:
+                raise Refused("`obs_mask` contains zero observed elements")
+            y_vec = torch.from_numpy(y_arr.reshape(-1)[idx_np].astype(np.float64))
+            if var_arr is not None:
+                sig_vec = torch.sqrt(
+                    torch.clamp(torch.from_numpy(var_arr.reshape(-1)[idx_np].astype(np.float64)), min=1e-12)
+                )
+            else:
+                sig_vec = step_cfg.sigma_obs
+            obs_op: Any = PointProbeOperator(
+                height * width,
+                torch.from_numpy(idx_np),
+                sigma_obs=sig_vec,
+                modality=step_cfg.modality,
+            )
+        else:
+            if height % oh != 0 or width % ow != 0:
+                raise Refused(
+                    f"sensor `{sensor_name}` shape {ow}x{oh} does not evenly divide state size {width}x{height}"
+                )
+            y_vec = torch.from_numpy(y_arr.reshape(-1).astype(np.float64))
+            if var_arr is not None:
+                sig_vec = torch.sqrt(
+                    torch.clamp(torch.from_numpy(var_arr.reshape(-1).astype(np.float64)), min=1e-12)
+                )
+            else:
+                sig_vec = step_cfg.sigma_obs
+            obs_op = BlockAverageSensorOperator(
+                (height, width),
+                stride_hw=(height // oh, width // ow),
+                sigma_obs=sig_vec,
+                modality=step_cfg.modality,
+            )
+
+        if nom_arr is not None:
+            if nom_arr.shape != (1, height, width, 1):
+                raise Refused(f"`pde_state_nom` must have shape [1, {height}, {width}, 1]")
+            u_nom = torch.from_numpy(nom_arr.reshape(-1).astype(np.float64))
+            if "f_nom" in phys_extra:
+                f_nom = torch.tensor(phys_extra["f_nom"], dtype=torch.float64).reshape(-1)
+            else:
+                f_nom = model.apply_k(u_nom)
+        elif "f_nom" in phys_extra:
+            f_nom = torch.tensor(phys_extra["f_nom"], dtype=torch.float64).reshape(-1)
+            u_nom = None
+        else:
+            t_amb = float(phys_extra.get("t_ambient", 0.0))
+            f_nom = torch.full((height * width,), robin_h * t_amb, dtype=torch.float64)
+            u_nom = None
+
+        prior_var_t = (
+            torch.from_numpy(prior_var_arr.reshape(-1).astype(np.float64))
+            if prior_var_arr is not None
+            else None
+        )
+
+        engine = PhysicsPosteriorEngine(step_cfg)
+        res = engine.invert_source(model, obs_op, y_vec, f_nom, u_nom=u_nom, prior_var=prior_var_t, cfg=step_cfg)
+
+        if continuity not in ("drag_preview", "edit_delta"):
+            state["prev_state"] = res.u_posterior.detach().cpu()
+            state["frames"] += 1
+
+        u_post_np = res.u_posterior.detach().cpu().numpy().astype(np.float32).reshape(1, height, width, 1)
+        q_post_np = res.q_posterior.detach().cpu().numpy().astype(np.float32).reshape(1, height, width, 1)
+        unc_np = res.u_uncertainty.detach().cpu().numpy().astype(np.float32).reshape(1, height, width, 1)
+        res_field = (model.apply_k(res.u_posterior.to(torch.float64)) - (f_nom + res.q_posterior.to(torch.float64)))
+        res_np = res_field.detach().cpu().numpy().astype(np.float32).reshape(1, height, width, 1)
+        conf_np = res.confidence.detach().cpu().numpy().astype(np.float16).reshape(1, height, width, 1)
+
+        outputs = [
+            {"name": "pde_state_posterior", "dtype": "f32", "shape": [1, height, width, 1], "data": np.ascontiguousarray(u_post_np).tobytes()},
+            {"name": "pde_source_posterior", "dtype": "f32", "shape": [1, height, width, 1], "data": np.ascontiguousarray(q_post_np).tobytes()},
+            {"name": "pde_uncertainty", "dtype": "f32", "shape": [1, height, width, 1], "data": np.ascontiguousarray(unc_np).tobytes()},
+            {"name": "pde_residual", "dtype": "f32", "shape": [1, height, width, 1], "data": np.ascontiguousarray(res_np).tobytes()},
+            {"name": "confidence", "dtype": "f16", "shape": [1, height, width, 1], "data": np.ascontiguousarray(conf_np).tobytes()},
+        ]
+        said = {
+            "glint_physics": {
+                "version": GLINT_MODEL_VERSION,
+                "modality": step_cfg.modality,
+                "flushed": flushed,
+                "short_term_frames": state["frames"],
+                "pde_residual": res.pde_residual,
+                "obs_residual": res.obs_residual,
+                "schur_dim": res.schur_dim,
+                "active_set_iters": res.active_set_iters,
+                "solver_mode": res.solver_mode,
+                "min_source": float(res.q_posterior.min().item()),
+            }
+        }
+        return outputs, res.obs_residual, said
+
+
 class _Session:
-    def __init__(self, adapter: GlintPosteriorAdapter, opened: dict[str, Any]) -> None:
+    def __init__(self, adapter: Any, opened: dict[str, Any]) -> None:
         self.adapter = adapter
         self.opened = opened
         self.state = adapter.new_state()
@@ -441,15 +686,23 @@ class _Session:
 
 
 class PosteriorService:
-    """Standalone Posterior v2 service hosting GLINT 0002."""
+    """Standalone Posterior v2 service hosting optical GLINT (`glint`) and `GLINT-Physics` (`glint-physics`)."""
 
-    def __init__(self, data_dir: str | Path, adapter: GlintPosteriorAdapter) -> None:
+    def __init__(
+        self,
+        data_dir: str | Path,
+        adapter: GlintPosteriorAdapter,
+        *,
+        physics_adapter: GlintPhysicsAdapter | None = None,
+    ) -> None:
         self.root = Path(data_dir)
         self.slabs = self.root / "slabs"
         self.work = self.root / "work"
         self.slabs.mkdir(parents=True, exist_ok=True)
         self.work.mkdir(parents=True, exist_ok=True)
-        self.adapters = {adapter.NAME: adapter}
+        phys = physics_adapter if physics_adapter is not None else GlintPhysicsAdapter()
+        # Keep optical `glint` as models[0] and `glint-physics` as models[1].
+        self.adapters: dict[str, Any] = {adapter.NAME: adapter, phys.NAME: phys}
         self.sessions: dict[str, _Session] = {}
         self.lock = threading.Lock()
 
@@ -468,7 +721,7 @@ class PosteriorService:
         return {
             "posterior": GLINT_POSTERIOR_PROTOCOL_VERSION,
             "models": [m.capabilities for m in self.adapters.values()],
-            "tensors": list(kpb2.CATALOG),
+            "tensors": list(kpb2.ALL_CATALOG),
             "dtypes": list(kpb2.DTYPES),
             "transports": ["http_slab", "http_frames", "http_bundle"],
             "output_formats": ["kpb2_tensor"],
@@ -528,7 +781,8 @@ class PosteriorService:
     ) -> dict[str, tuple[dict[str, Any], bytes]]:
         tensors: dict[str, tuple[dict[str, Any], bytes]] = {}
         for entry in container.entries:
-            if entry["shape"][0] != 1 or entry["shape"][1:3] != [size[1], size[0]]:
+            is_phys = kpb2.SPEC.get(entry["name"], {}).get("stream") == "physical_sensor"
+            if entry["shape"][0] != 1 or (not is_phys and entry["shape"][1:3] != [size[1], size[0]]):
                 raise Refused(f"`{entry['name']}` is not one frame of {size[0]}x{size[1]}")
             if "slab" in entry:
                 data = self.read_slab(entry["slab"])
@@ -564,7 +818,8 @@ class PosteriorService:
                         raise Refused("Stream C requires `camera` and `clock`")
                     if sc["clock"].get("continuity") != container.continuity:
                         raise Refused("header and clock continuities disagree")
-                    mode = (sc.get("policy") or {}).get("mode", "forward")
+                    default_mode = session.adapter.capabilities["modes"][0]
+                    mode = (sc.get("policy") or {}).get("mode", default_mode)
                     if mode not in session.adapter.capabilities["modes"]:
                         raise Refused(f"unsupported mode `{mode}`")
                     tensors = self._frame_tensors(container, session.opened["size"])
@@ -624,8 +879,8 @@ class PosteriorService:
 
         state = adapter.new_state()
         aniso_weighted = is_precision_weighted_anisotropy(manifest)
-        rgb_chunks: list[bytes] = []
-        conf_chunks: list[bytes] = []
+        out_specs: list[tuple[str, str, list[int]]] = []
+        out_chunks: dict[str, list[bytes]] = {}
         frame_meta: list[dict[str, Any]] = []
         for t in range(n_frames):
             sc = stream_cs[t]
@@ -656,8 +911,12 @@ class PosteriorService:
                 tensors,
                 slab_reader=reader,
             )
-            rgb_chunks.append(outputs[0]["data"])
-            conf_chunks.append(outputs[1]["data"])
+            for out_t in outputs:
+                tname = str(out_t["name"])
+                if tname not in out_chunks:
+                    out_specs.append((tname, str(out_t["dtype"]), list(out_t["shape"][1:])))
+                    out_chunks[tname] = []
+                out_chunks[tname].append(out_t["data"])
             frame_meta.append(
                 {
                     "elapsed_ms": round((time.perf_counter() - started) * 1000.0, 3),
@@ -675,8 +934,13 @@ class PosteriorService:
             "file",
             out_manifest,
             [
-                {"name": "hdr_linear_rgb", "dtype": "f16", "shape": [n_frames, height, width, 3], "data": b"".join(rgb_chunks)},
-                {"name": "confidence", "dtype": "f16", "shape": [n_frames, height, width, 1], "data": b"".join(conf_chunks)},
+                {
+                    "name": tname,
+                    "dtype": dt,
+                    "shape": [n_frames, *tail_shape],
+                    "data": b"".join(out_chunks[tname]),
+                }
+                for tname, dt, tail_shape in out_specs
             ],
         )
 
@@ -687,9 +951,10 @@ def make_http_server(
     adapter: GlintPosteriorAdapter,
     *,
     api_key: str | None = None,
+    physics_adapter: GlintPhysicsAdapter | None = None,
 ) -> http.server.ThreadingHTTPServer:
-    """Create a multi-threaded HTTP/1.1 Posterior v2 server for GLINT."""
-    service = PosteriorService(data_dir, adapter)
+    """Create a multi-threaded HTTP/1.1 Posterior v2 server for optical GLINT + GLINT-Physics."""
+    service = PosteriorService(data_dir, adapter, physics_adapter=physics_adapter)
     expected_key = api_key if api_key is not None else os.environ.get("GLINT_API_KEY", "").strip()
 
     class GlintHandler(http.server.BaseHTTPRequestHandler):
