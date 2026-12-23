@@ -24,6 +24,7 @@ Guarantees:
 from __future__ import annotations
 
 from dataclasses import dataclass
+import math
 from typing import Any, Callable, Protocol, runtime_checkable
 
 import numpy as np
@@ -183,6 +184,7 @@ class ExteriorDiffusionOperator:
         self._lap_csc = (self.d0.T @ self.d0).tocsc()
         self._lu = None if self._solve_cb is not None else _spla.splu(self.k_csc)
         self._spde_cache: dict[tuple[float, int], Any] = {}
+        self._spde_prec_cache: dict[tuple[float, int], Any] = {}
 
     def verify_de_rham_exactness(self) -> float:
         """Return `||d1 @ d0||_inf` (must be identically `0.0`)."""
@@ -250,6 +252,114 @@ class ExteriorDiffusionOperator:
         out = (cur if is_1d else cur.T) * float(scale_var)
         return torch.from_numpy(np.ascontiguousarray(out)).to(device=v.device, dtype=v.dtype)
 
+    def spde_precision_csc(
+        self,
+        *,
+        corr_length: float = 1.5,
+        power: int = 1,
+        scale_var: float = 1.0,
+    ) -> Any:
+        """Return sparse CSC SPDE-Matérn precision matrix `W^{-1} = scale_var^{-1} (I + l^2 d0^T d0)^p`."""
+        key = (round(float(corr_length), 6), max(1, int(power)))
+        m_pow = self._spde_prec_cache.get(key)
+        if m_pow is None:
+            l2 = float(corr_length) ** 2
+            m1 = (_sp.eye(self.state_dim, format="csc", dtype=np.float64) + l2 * self._lap_csc).tocsc()
+            m_pow = m1
+            for _ in range(key[1] - 1):
+                m_pow = (m_pow @ m1).tocsc()
+            self._spde_prec_cache[key] = m_pow
+        return (m_pow / max(float(scale_var), 1e-18)).tocsc()
+
+    def apply_spde_precision(
+        self,
+        v: torch.Tensor,
+        *,
+        corr_length: float = 1.5,
+        power: int = 1,
+        scale_var: float = 1.0,
+    ) -> torch.Tensor:
+        """Apply exact SPDE-Matérn precision `W^{-1} v = scale_var^{-1} (I + l^2 d0^T d0)^p v`."""
+        q_csc = self.spde_precision_csc(corr_length=corr_length, power=power, scale_var=scale_var)
+        arr = v.detach().cpu().to(torch.float64).numpy()
+        out = (q_csc @ arr) if arr.ndim == 1 else (q_csc @ arr.T).T
+        return torch.from_numpy(np.ascontiguousarray(out)).to(device=v.device, dtype=v.dtype)
+
+    def make_spde_free_operators(
+        self,
+        free_mask: torch.Tensor,
+        *,
+        corr_length: float = 1.5,
+        power: int = 1,
+        scale_var: float = 1.0,
+    ) -> tuple[
+        Callable[[torch.Tensor], torch.Tensor],
+        Callable[[int, torch.Generator, torch.device], torch.Tensor],
+    ]:
+        """Build exact conditional SPDE-Matérn covariance `P_F (W^{-1})_{FF}^{-1} P_F` and exact square-root sampler."""
+        free_np = free_mask.detach().cpu().numpy().astype(bool).reshape(-1)
+        all_free = bool(free_np.all())
+        none_free = not bool(free_np.any())
+        idx_f = np.flatnonzero(free_np)
+
+        if all_free:
+            def apply_w_free(v: torch.Tensor) -> torch.Tensor:
+                return self.apply_spde_covariance(
+                    v, corr_length=corr_length, power=power, scale_var=scale_var
+                )
+        elif none_free:
+            def apply_w_free(v: torch.Tensor) -> torch.Tensor:
+                return torch.zeros_like(v)
+        else:
+            q_csc = self.spde_precision_csc(corr_length=corr_length, power=power, scale_var=scale_var)
+            q_ff = q_csc[idx_f, :][:, idx_f].tocsc()
+            lu_ff = _spla.splu(q_ff)
+
+            def apply_w_free(v: torch.Tensor) -> torch.Tensor:
+                arr = v.detach().cpu().to(torch.float64).numpy()
+                if arr.ndim == 1:
+                    sol_f = lu_ff.solve(arr[idx_f])
+                    out = np.zeros_like(arr)
+                    out[idx_f] = sol_f
+                else:
+                    sol_f = lu_ff.solve(arr[:, idx_f].T).T
+                    out = np.zeros_like(arr)
+                    out[:, idx_f] = sol_f
+                return torch.from_numpy(np.ascontiguousarray(out)).to(device=v.device, dtype=v.dtype)
+
+        def sample_w_free_sqrt(k_probes: int, gen: torch.Generator, device: torch.device) -> torch.Tensor:
+            if none_free:
+                return torch.zeros((k_probes, self.state_dim), device=device, dtype=torch.float64)
+            p = max(1, int(power))
+            half_p = p // 2
+            is_odd = (p % 2) == 1
+            l_val = float(corr_length)
+            inv_sig = 1.0 / math.sqrt(max(float(scale_var), 1e-18))
+            z0 = (
+                torch.randint(0, 2, (k_probes, self.state_dim), generator=gen, dtype=torch.int64).to(torch.float64)
+                * 2.0
+                - 1.0
+            ).numpy()
+            if is_odd:
+                z1 = (
+                    torch.randint(0, 2, (k_probes, self.d0.shape[0]), generator=gen, dtype=torch.int64).to(
+                        torch.float64
+                    )
+                    * 2.0
+                    - 1.0
+                ).numpy()
+                rhs = z0 + l_val * (self.d0.T @ z1.T).T
+            else:
+                rhs = z0
+            if half_p > 0:
+                m_half = self.spde_precision_csc(corr_length=corr_length, power=half_p, scale_var=1.0)
+                rhs = (m_half @ rhs.T).T
+            rhs = rhs * inv_sig
+            rhs_t = torch.from_numpy(np.ascontiguousarray(rhs)).to(device=device, dtype=torch.float64)
+            return apply_w_free(rhs_t)
+
+        return apply_w_free, sample_w_free_sqrt
+
     def edge_sensitivity_matrix(self, u: torch.Tensor) -> Any:
         """Assemble exact Jacobian `B(u) = d(K(k_edge) u)/d(k_edge) = d0^T diag(d0 u)` (shape `[N, |E|]`)."""
         u_np = u.detach().cpu().to(torch.float64).numpy().reshape(-1)
@@ -282,6 +392,7 @@ class ExteriorDiffusionOperator:
         op._lap_csc = self._lap_csc
         op._lu = None if op._solve_cb is not None else _spla.splu(op.k_csc)
         op._spde_cache = self._spde_cache
+        op._spde_prec_cache = self._spde_prec_cache
         return op
 
 
@@ -292,7 +403,7 @@ class PhysicsPosteriorResult:
     u_posterior: torch.Tensor  # [N] reconstructed physical state field
     q_posterior: torch.Tensor  # [N] reconstructed hidden source / defect forcing
     u_nominal: torch.Tensor  # [N] prior forward state K^{-1} f_nom
-    u_uncertainty: torch.Tensor  # [N] calibrated posterior std sqrt(diag(Cov(u|y)))
+    u_uncertainty: torch.Tensor  # [N] calibrated posterior state variance diag(Cov(u|y)) ("state units squared")
     confidence: torch.Tensor  # [N] calibrated confidence in (0, 1]
     pde_residual: float  # certified ||K u_post - (f_nom + q_post)|| / ||f_nom + q_post||
     obs_residual: float  # RMSE ||L_obs u_post - y_obs|| / sqrt(M)
@@ -347,35 +458,55 @@ class PhysicsPosteriorEngine:
     def _project_passivity_active_set(
         g_mat: torch.Tensor,  # [M, N] FP64
         r_obs: torch.Tensor,  # [M] FP64
-        w_diag: torch.Tensor,  # [N] FP64 positive prior variance
+        w_diag: torch.Tensor,  # [N] FP64 positive prior variance (used when make_free_cov is None)
         r_diag: torch.Tensor,  # [M] FP64 positive obs noise variance
         *,
         lower: float | None,
         upper: float | None,
         max_iters: int,
+        apply_prec: Callable[[torch.Tensor], torch.Tensor] | None = None,
+        make_free_cov: Callable[[torch.Tensor], Callable[[torch.Tensor], torch.Tensor]] | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, int]:
         """Exact KKT Active-Set Physics-Metric Dual Woodbury under box/passivity bounds `lower <= q <= upper`.
 
         Minimizes the strictly convex objective:
             `J(q) = 1/2 (G q - r_obs)^T R^{-1} (G q - r_obs) + 1/2 q^T W^{-1} q`
-        subject to `lower <= q <= upper`, solving only tiny `M x M` SPD Schur systems!
+        subject to `lower <= q <= upper`, solving only `M x M` SPD Schur systems!
+        When `(apply_prec, make_free_cov)` are supplied (e.g., SPDE-Matérn prior), preserves the
+        full non-diagonal prior precision `W^{-1}` via conditional free-set Schur solves
+        `Q_{FF}^{-1} = ((W^{-1})_{FF})^{-1}` and exact KKT gradients `G^T R^{-1} (G q - r_obs) + W^{-1} q`.
         Returns `(q_hat, s_mat, free_mask, iters_used)`.
         """
         n = g_mat.shape[1]
-        m = g_mat.shape[0]
         dev = g_mat.device
         w64 = torch.clamp(w_diag.to(device=dev, dtype=torch.float64), min=1e-18)
         r64 = torch.clamp(r_diag.to(device=dev, dtype=torch.float64), min=1e-18)
         r_inv = 1.0 / r64
         w_inv = 1.0 / w64
+        prec_fn = (lambda q: w_inv * q) if apply_prec is None else apply_prec
 
         def _solve_on_free(free_mask: torch.Tensor, q_fixed: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-            w_eff = torch.where(free_mask, w64, torch.zeros_like(w64))
-            r_eff = r_obs - (g_mat @ q_fixed)
-            s_mat = (g_mat * w_eff.unsqueeze(0)) @ g_mat.T + torch.diag(r64)
+            if make_free_cov is None:
+                w_eff = torch.where(free_mask, w64, torch.zeros_like(w64))
+                r_eff = r_obs - (g_mat @ q_fixed)
+                s_mat = (g_mat * w_eff.unsqueeze(0)) @ g_mat.T + torch.diag(r64)
+                alpha = solve_spd_cholesky(s_mat, r_eff)
+                q_free = w_eff * (g_mat.T @ alpha)
+                q_full = torch.where(free_mask, q_free, q_fixed)
+                return q_full, s_mat
+
+            apply_w_free = make_free_cov(free_mask)
+            if bool((q_fixed != 0.0).any()):
+                q_prior_f = -apply_w_free(prec_fn(q_fixed))
+            else:
+                q_prior_f = torch.zeros_like(q_fixed)
+            q0 = q_fixed + q_prior_f
+            r_eff = r_obs - (g_mat @ q0)
+            wg_t = apply_w_free(g_mat)  # [M, N]
+            s_mat = g_mat @ wg_t.T + torch.diag(r64)
             alpha = solve_spd_cholesky(s_mat, r_eff)
-            q_free = w_eff * (g_mat.T @ alpha)
-            q_full = torch.where(free_mask, q_free, q_fixed)
+            delta_f = apply_w_free(g_mat.T @ alpha)
+            q_full = torch.where(free_mask, q0 + delta_f, q_fixed)
             return q_full, s_mat
 
         free = torch.ones((n,), device=dev, dtype=torch.bool)
@@ -406,9 +537,9 @@ class PhysicsPosteriorEngine:
                 continue
 
             # Check KKT optimality on clamped boundary variables: grad J(q) = G^T R^{-1} (G q - r) + W^{-1} q.
-            grad = g_mat.T @ (r_inv * (g_mat @ q_cur - r_obs)) + w_inv * q_cur
-            at_lo = (~free) & (q_fixed <= lo_val + 1e-12)
-            at_hi = (~free) & (q_fixed >= hi_val - 1e-12)
+            grad = g_mat.T @ (r_inv * (g_mat @ q_cur - r_obs)) + prec_fn(q_cur)
+            at_lo = (~free) & (q_fixed <= lo_val + 1e-12) if lower is not None else torch.zeros_like(free)
+            at_hi = (~free) & (q_fixed >= hi_val - 1e-12) if upper is not None else torch.zeros_like(free)
             release_lo = at_lo & (grad < -1e-9)
             release_hi = at_hi & (grad > 1e-9)
             if not (bool(release_lo.any()) or bool(release_hi.any())):
@@ -422,6 +553,91 @@ class PhysicsPosteriorEngine:
         if upper is not None:
             q_cur = torch.clamp(q_cur, max=hi_val)
         return q_cur, s_mat, free, iters
+
+    def _project_passivity_active_set_matrix_free(
+        self,
+        apply_a: Callable[[torch.Tensor], torch.Tensor],
+        apply_at: Callable[[torch.Tensor], torch.Tensor],
+        r_obs: torch.Tensor,
+        r_diag: torch.Tensor,
+        apply_prec: Callable[[torch.Tensor], torch.Tensor],
+        make_free_cov: Callable[[torch.Tensor], Callable[[torch.Tensor], torch.Tensor]],
+        *,
+        n: int,
+        lower: float | None,
+        upper: float | None,
+        max_iters: int,
+        cg_iters: int,
+        cg_tol: float,
+        is_nondiagonal_prior: bool = False,
+    ) -> tuple[torch.Tensor, torch.Tensor, int]:
+        """Matrix-free KKT Active-Set Dual Woodbury solver supporting diagonal, IRLS, and SPDE-Matérn priors."""
+        dev = r_obs.device
+        r64 = torch.clamp(r_diag.to(device=dev, dtype=torch.float64), min=1e-18)
+        r_inv = 1.0 / r64
+        apply_r = lambda r_vec: r64 * r_vec
+
+        def _solve_on_free(free_mask: torch.Tensor, q_fixed: torch.Tensor) -> torch.Tensor:
+            apply_w_free = make_free_cov(free_mask)
+            if is_nondiagonal_prior and bool((q_fixed != 0.0).any()):
+                q_prior_f = -apply_w_free(apply_prec(q_fixed))
+            else:
+                q_prior_f = torch.zeros_like(q_fixed)
+            q0 = q_fixed + q_prior_f
+            r_eff = (r_obs - apply_a(q0)) if bool((q0 != 0.0).any()) else r_obs
+            delta_f = self.solver.map_update(
+                r_eff,
+                apply_a,
+                apply_at,
+                apply_w=apply_w_free,
+                apply_r=apply_r,
+                cg_iters=cg_iters,
+                tol=cg_tol,
+            )
+            return torch.where(free_mask, q0 + delta_f, q_fixed)
+
+        free = torch.ones((n,), device=dev, dtype=torch.bool)
+        q_fixed = torch.zeros((n,), device=dev, dtype=torch.float64)
+        q_cur = _solve_on_free(free, q_fixed)
+        if lower is None and upper is None:
+            return q_cur, free, 0
+
+        lo_val = -float("inf") if lower is None else float(lower)
+        hi_val = float("inf") if upper is None else float(upper)
+
+        iters = 0
+        for it in range(1, max(1, int(max_iters)) + 1):
+            iters = it
+            viol_lo = (q_cur < lo_val - 1e-12) & free
+            viol_hi = (q_cur > hi_val + 1e-12) & free
+            if bool(viol_lo.any()) or bool(viol_hi.any()):
+                if lower is not None:
+                    q_fixed = torch.where(viol_lo, torch.full_like(q_fixed, lo_val), q_fixed)
+                if upper is not None:
+                    q_fixed = torch.where(viol_hi, torch.full_like(q_fixed, hi_val), q_fixed)
+                free = free & (~viol_lo) & (~viol_hi)
+                if not bool(free.any()):
+                    q_cur = q_fixed.clone()
+                    break
+                q_cur = _solve_on_free(free, q_fixed)
+                continue
+
+            grad = apply_at(r_inv * (apply_a(q_cur) - r_obs)) + apply_prec(q_cur)
+            at_lo = (~free) & (q_fixed <= lo_val + 1e-12) if lower is not None else torch.zeros_like(free)
+            at_hi = (~free) & (q_fixed >= hi_val - 1e-12) if upper is not None else torch.zeros_like(free)
+            release_lo = at_lo & (grad < -1e-9)
+            release_hi = at_hi & (grad > 1e-9)
+            if not (bool(release_lo.any()) or bool(release_hi.any())):
+                break
+            free = free | release_lo | release_hi
+            q_fixed = torch.where(free, torch.zeros_like(q_fixed), q_fixed)
+            q_cur = _solve_on_free(free, q_fixed)
+
+        if lower is not None:
+            q_cur = torch.clamp(q_cur, min=lo_val)
+        if upper is not None:
+            q_cur = torch.clamp(q_cur, max=hi_val)
+        return q_cur, free, iters
 
     def invert_source(
         self,
@@ -468,52 +684,80 @@ class PhysicsPosteriorEngine:
         else:
             w_diag = torch.full((n,), sigma_q2, device=dev, dtype=torch.float64)
 
+        use_spde = (
+            c.prior_kind == "spde_matern"
+            and prior_var is None
+            and isinstance(model, ExteriorDiffusionOperator)
+        )
+
+        def _make_diag_free_ops(
+            w_vec: torch.Tensor, free_m: torch.Tensor
+        ) -> tuple[
+            Callable[[torch.Tensor], torch.Tensor],
+            Callable[[int, torch.Generator, torch.device], torch.Tensor],
+        ]:
+            w_eff = torch.where(free_m, w_vec, torch.zeros_like(w_vec))
+            sqrt_w = torch.sqrt(torch.clamp(w_eff, min=0.0))
+
+            def apply_wf(v: torch.Tensor) -> torch.Tensor:
+                return v * w_eff
+
+            def sample_wf(k_probes: int, gen: torch.Generator, device: torch.device) -> torch.Tensor:
+                xi = (
+                    torch.randint(0, 2, (k_probes, n), generator=gen, dtype=torch.int64).to(torch.float64) * 2.0 - 1.0
+                ).to(device=device)
+                return xi * sqrt_w.unsqueeze(0)
+
+            return apply_wf, sample_wf
+
         use_direct = m <= int(c.direct_schur_max_dim)
         if use_direct:
             g_mat = self._assemble_green_rows(model, obs_op, device=dev, dtype=torch.float64)  # [M, N]
-            use_spde = (
-                c.prior_kind == "spde_matern"
-                and prior_var is None
-                and isinstance(model, ExteriorDiffusionOperator)
-            )
             if use_spde:
-                # SPDE-Matérn prior W_q = sigma_q^2 (I + l^2 d0^T d0)^{-p}
-                def apply_w_cols(cols: torch.Tensor) -> torch.Tensor:
-                    # cols: [N, M] -> transpose to [M, N], apply SPDE, transpose back
-                    return model.apply_spde_covariance(
-                        cols.T,
+                assert isinstance(model, ExteriorDiffusionOperator)
+                last_spde: dict[str, Any] = {}
+
+                def spde_apply_prec(q_vec: torch.Tensor) -> torch.Tensor:
+                    return model.apply_spde_precision(
+                        q_vec,
                         corr_length=c.prior_corr_length,
                         power=c.prior_spde_power,
                         scale_var=sigma_q2,
-                    ).T
-
-                alpha, s_mat = self.solver.solve_schur_direct(
-                    r_obs, g_mat, apply_w_cols=apply_w_cols, r_diag=r_diag
-                )
-                q_hat = model.apply_spde_covariance(
-                    g_mat.T @ alpha,
-                    corr_length=c.prior_corr_length,
-                    power=c.prior_spde_power,
-                    scale_var=sigma_q2,
-                )
-                active_iters = 0
-                # If passivity bounds are violated under SPDE prior, refine via active-set with effective diagonal.
-                need_proj = (c.passivity_lower is not None and bool((q_hat < float(c.passivity_lower) - 1e-12).any())) or (
-                    c.passivity_upper is not None and bool((q_hat > float(c.passivity_upper) + 1e-12).any())
-                )
-                if need_proj:
-                    q_hat, s_mat, free_mask, active_iters = self._project_passivity_active_set(
-                        g_mat,
-                        r_obs,
-                        w_diag,
-                        r_diag,
-                        lower=c.passivity_lower,
-                        upper=c.passivity_upper,
-                        max_iters=c.active_set_iters,
                     )
+
+                def spde_make_free_cov(free_m: torch.Tensor) -> Callable[[torch.Tensor], torch.Tensor]:
+                    apply_wf, sample_wf = model.make_spde_free_operators(
+                        free_m,
+                        corr_length=c.prior_corr_length,
+                        power=c.prior_spde_power,
+                        scale_var=sigma_q2,
+                    )
+                    last_spde["mask"] = free_m.clone()
+                    last_spde["apply"] = apply_wf
+                    last_spde["sample"] = sample_wf
+                    return apply_wf
+
+                q_hat, s_mat, free_mask, active_iters = self._project_passivity_active_set(
+                    g_mat,
+                    r_obs,
+                    w_diag,
+                    r_diag,
+                    lower=c.passivity_lower,
+                    upper=c.passivity_upper,
+                    max_iters=c.active_set_iters,
+                    apply_prec=spde_apply_prec,
+                    make_free_cov=spde_make_free_cov,
+                )
+                if "mask" in last_spde and bool(torch.equal(last_spde["mask"], free_mask)):
+                    apply_w_final = last_spde["apply"]
+                    sample_w_final_sqrt = last_spde["sample"]
                 else:
-                    free_mask = torch.ones((n,), device=dev, dtype=torch.bool)
-                w_eff_for_uq = torch.where(free_mask, w_diag, torch.zeros_like(w_diag))
+                    apply_w_final, sample_w_final_sqrt = model.make_spde_free_operators(
+                        free_mask,
+                        corr_length=c.prior_corr_length,
+                        power=c.prior_spde_power,
+                        scale_var=sigma_q2,
+                    )
             elif c.prior_kind == "irls_sparse":
                 # Iteratively Reweighted Least Squares (IRLS) + KKT Active-Set for pinpoint passive defects.
                 w_cur = w_diag.clone()
@@ -539,7 +783,7 @@ class PhysicsPosteriorEngine:
                         raw_w = torch.sqrt(q_hat * q_hat + eps_q * eps_q)
                         # Normalize mean weight to preserve total prior variance scale sigma_q^2.
                         w_cur = w_diag * (raw_w / torch.clamp(raw_w.mean(), min=1e-12))
-                w_eff_for_uq = torch.where(free_mask, w_cur, torch.zeros_like(w_cur))
+                apply_w_final, sample_w_final_sqrt = _make_diag_free_ops(w_cur, free_mask)
             else:
                 q_hat, s_mat, free_mask, active_iters = self._project_passivity_active_set(
                     g_mat,
@@ -550,52 +794,185 @@ class PhysicsPosteriorEngine:
                     upper=c.passivity_upper,
                     max_iters=c.active_set_iters,
                 )
-                w_eff_for_uq = torch.where(free_mask, w_diag, torch.zeros_like(w_diag))
+                apply_w_final, sample_w_final_sqrt = _make_diag_free_ops(w_diag, free_mask)
 
-            # Calibrated posterior source variance: diag(W_eff - W_eff G^T S^{-1} G W_eff).
-            wg = g_mat * w_eff_for_uq.unsqueeze(0)  # [M, N]
-            s_inv_wg = solve_spd_cholesky(s_mat, wg)  # [M, N]
-            var_q_post = torch.clamp(w_eff_for_uq - (wg * s_inv_wg).sum(dim=0), min=0.0)
-            # Push diagonal uncertainty through K^{-1} (bounded conservative approximation via row norms
-            # or exact pushforward when N <= 2048 using a few probing columns / Green's reduction).
-            prior_var_u = torch.clamp((w_diag * (1.0 / max(float(n), 1.0))).mean(), min=1e-12)
-            # Exact observation-space variance reduction projected onto state nodes via normalized sensitivity:
-            g_col_norm2 = (g_mat * g_mat).sum(dim=0)
-            info_gain = ((wg * s_inv_wg).sum(dim=0) / torch.clamp(w_eff_for_uq, min=1e-18)).clamp(0.0, 1.0)
-            u_uncert = torch.sqrt(torch.clamp(var_q_post / torch.clamp(g_col_norm2 + 1.0, min=1.0), min=0.0))
-            conf = (0.1 + 0.9 * info_gain).clamp(0.0, 1.0)
-            _ = prior_var_u
+            # Exact propagated posterior state variance:
+            #   diag(Cov(u|y)) = diag(K^{-1} W_F K^{-T}) - diag(K^{-1} W_F G^T S^{-1} G W_F K^{-T})
+            if not bool(free_mask.any()):
+                u_uncert = torch.zeros((n,), device=dev, dtype=torch.float64)
+                conf = torch.ones((n,), device=dev, dtype=torch.float64)
+            else:
+                wg = apply_w_final(g_mat)  # [M, N], row j = W_F g_j
+                v_t = model.solve_forward(wg).to(torch.float64)  # [M, N], row j = K^{-1} W_F g_j
+                s_inv_vt = solve_spd_cholesky(s_mat, v_t)  # [M, N]
+                var_u_red = torch.clamp((v_t * s_inv_vt).sum(dim=0), min=0.0)
+
+                is_fast_direct_lu = isinstance(model, ExteriorDiffusionOperator) and model._solve_cb is None
+                if (is_fast_direct_lu and n <= 1024) or n <= 256:
+                    eye_n = torch.eye(n, device=dev, dtype=torch.float64)
+                    k_inv_rows = model.solve_adjoint(eye_n).to(torch.float64)  # [N, N], row i = K^{-T} e_i
+                    var_u_prior = torch.clamp((k_inv_rows * apply_w_final(k_inv_rows)).sum(dim=1), min=0.0)
+                else:
+                    gen = torch.Generator(device="cpu").manual_seed(0)
+                    eta1 = sample_w_final_sqrt(64, gen, dev)
+                    u_prior_s = model.solve_forward(eta1).to(torch.float64)
+                    var_u_prior = torch.maximum((u_prior_s * u_prior_s).mean(dim=0), var_u_red)
+
+                u_uncert = torch.clamp(var_u_prior - var_u_red, min=0.0)
+                info_gain = torch.where(
+                    var_u_prior > 1e-18,
+                    (var_u_red / torch.clamp(var_u_prior, min=1e-18)).clamp(0.0, 1.0),
+                    torch.ones_like(var_u_prior),
+                )
+                conf = (0.1 + 0.9 * info_gain).clamp(0.0, 1.0)
             solver_mode = "direct_cholesky"
         else:
             # Large-M matrix-free Dual Woodbury PCG path (`A = L_obs K^{-1}`, `A^T = K^{-T} L_obs^T`).
             def apply_a(q_vec: torch.Tensor) -> torch.Tensor:
-                return obs_op.jacobian_apply(model.solve_forward(q_vec), u=u0)
+                return obs_op.jacobian_apply(model.solve_forward(q_vec), u=u0).to(torch.float64)
 
             def apply_at(r_vec: torch.Tensor) -> torch.Tensor:
-                return model.solve_adjoint(obs_op.jacobian_adjoint(r_vec, u=u0))
-
-            def apply_w(q_vec: torch.Tensor) -> torch.Tensor:
-                return w_diag * q_vec
+                return model.solve_adjoint(obs_op.jacobian_adjoint(r_vec, u=u0)).to(torch.float64)
 
             def apply_r(r_vec: torch.Tensor) -> torch.Tensor:
                 return r_diag * r_vec
 
-            q_hat = self.solver.map_update(
-                r_obs,
-                apply_a,
-                apply_at,
-                apply_w=apply_w,
-                apply_r=apply_r,
-                cg_iters=c.cg_iters,
-                tol=c.cg_tol,
-            )
-            if c.passivity_lower is not None:
-                q_hat = torch.clamp(q_hat, min=float(c.passivity_lower))
-            if c.passivity_upper is not None:
-                q_hat = torch.clamp(q_hat, max=float(c.passivity_upper))
-            u_uncert = torch.sqrt(w_diag)
-            conf = torch.full((n,), 0.5, device=dev, dtype=torch.float64)
-            active_iters = 0
+            if use_spde:
+                assert isinstance(model, ExteriorDiffusionOperator)
+                last_spde_mf: dict[str, Any] = {}
+
+                def spde_prec_mf(q_vec: torch.Tensor) -> torch.Tensor:
+                    return model.apply_spde_precision(
+                        q_vec,
+                        corr_length=c.prior_corr_length,
+                        power=c.prior_spde_power,
+                        scale_var=sigma_q2,
+                    )
+
+                def spde_free_cov_mf(free_m: torch.Tensor) -> Callable[[torch.Tensor], torch.Tensor]:
+                    apply_wf, sample_wf = model.make_spde_free_operators(
+                        free_m,
+                        corr_length=c.prior_corr_length,
+                        power=c.prior_spde_power,
+                        scale_var=sigma_q2,
+                    )
+                    last_spde_mf["mask"] = free_m.clone()
+                    last_spde_mf["apply"] = apply_wf
+                    last_spde_mf["sample"] = sample_wf
+                    return apply_wf
+
+                q_hat, free_mask, active_iters = self._project_passivity_active_set_matrix_free(
+                    apply_a,
+                    apply_at,
+                    r_obs,
+                    r_diag,
+                    spde_prec_mf,
+                    spde_free_cov_mf,
+                    n=n,
+                    lower=c.passivity_lower,
+                    upper=c.passivity_upper,
+                    max_iters=c.active_set_iters,
+                    cg_iters=c.cg_iters,
+                    cg_tol=c.cg_tol,
+                    is_nondiagonal_prior=True,
+                )
+                if "mask" in last_spde_mf and bool(torch.equal(last_spde_mf["mask"], free_mask)):
+                    apply_w_final = last_spde_mf["apply"]
+                    sample_w_final_sqrt = last_spde_mf["sample"]
+                else:
+                    apply_w_final, sample_w_final_sqrt = model.make_spde_free_operators(
+                        free_mask,
+                        corr_length=c.prior_corr_length,
+                        power=c.prior_spde_power,
+                        scale_var=sigma_q2,
+                    )
+            elif c.prior_kind == "irls_sparse":
+                w_cur = w_diag.clone()
+                q_hat = torch.zeros((n,), device=dev, dtype=torch.float64)
+                free_mask = torch.ones((n,), device=dev, dtype=torch.bool)
+                active_iters = 0
+                n_irls = max(1, int(c.irls_iters))
+                for irls_it in range(n_irls):
+                    w_inv_cur = 1.0 / torch.clamp(w_cur, min=1e-18)
+                    q_hat, free_mask, it_used = self._project_passivity_active_set_matrix_free(
+                        apply_a,
+                        apply_at,
+                        r_obs,
+                        r_diag,
+                        lambda q_vec, wi=w_inv_cur: wi * q_vec,
+                        lambda fm, wc=w_cur: _make_diag_free_ops(wc, fm)[0],
+                        n=n,
+                        lower=c.passivity_lower,
+                        upper=c.passivity_upper,
+                        max_iters=c.active_set_iters,
+                        cg_iters=c.cg_iters,
+                        cg_tol=c.cg_tol,
+                        is_nondiagonal_prior=False,
+                    )
+                    active_iters += it_used
+                    if irls_it < n_irls - 1:
+                        q_scale = max(float(q_hat.abs().max().item()), 1e-6)
+                        eps_q = float(c.irls_eps) * q_scale
+                        raw_w = torch.sqrt(q_hat * q_hat + eps_q * eps_q)
+                        w_cur = w_diag * (raw_w / torch.clamp(raw_w.mean(), min=1e-12))
+                apply_w_final, sample_w_final_sqrt = _make_diag_free_ops(w_cur, free_mask)
+            else:
+                w_inv_diag = 1.0 / torch.clamp(w_diag, min=1e-18)
+                q_hat, free_mask, active_iters = self._project_passivity_active_set_matrix_free(
+                    apply_a,
+                    apply_at,
+                    r_obs,
+                    r_diag,
+                    lambda q_vec: w_inv_diag * q_vec,
+                    lambda fm: _make_diag_free_ops(w_diag, fm)[0],
+                    n=n,
+                    lower=c.passivity_lower,
+                    upper=c.passivity_upper,
+                    max_iters=c.active_set_iters,
+                    cg_iters=c.cg_iters,
+                    cg_tol=c.cg_tol,
+                    is_nondiagonal_prior=False,
+                )
+                apply_w_final, sample_w_final_sqrt = _make_diag_free_ops(w_diag, free_mask)
+
+            # Propagated posterior state variance via antithetic Papandreou-Yuille Perturb-and-MAP probing:
+            #   Cov(u_prior - d1) + Cov(d2) == K^{-1} (W_F - W_F A^T S^{-1} A W_F) K^{-T} = Cov(u|y)
+            if not bool(free_mask.any()):
+                u_uncert = torch.zeros((n,), device=dev, dtype=torch.float64)
+                conf = torch.ones((n,), device=dev, dtype=torch.float64)
+            else:
+                k_probes = 64 if (n <= 512 and m <= 256) else 32
+                gen = torch.Generator(device="cpu").manual_seed(0)
+                eta1 = sample_w_final_sqrt(k_probes, gen, dev)  # [K, N]
+                xi2 = (
+                    torch.randint(0, 2, (k_probes, m), generator=gen, dtype=torch.int64).to(torch.float64) * 2.0 - 1.0
+                ).to(device=dev)
+                eta2 = xi2 * torch.sqrt(r_diag).unsqueeze(0)  # [K, M]
+                u_prior_s = model.solve_forward(eta1).to(torch.float64)  # [K, N]
+                a_eta1 = obs_op.jacobian_apply(u_prior_s, u=u0).to(torch.float64)  # [K, M]
+                rhs_both = torch.cat([a_eta1, eta2], dim=0)  # [2K, M]
+                z_both = self.solver.solve_schur_matrix_free(
+                    rhs_both,
+                    apply_a,
+                    apply_at,
+                    apply_w=apply_w_final,
+                    apply_r=apply_r,
+                    cg_iters=c.cg_iters,
+                    tol=max(float(c.cg_tol), 1e-8),
+                )
+                d_both = model.solve_forward(apply_w_final(apply_at(z_both))).to(torch.float64)  # [2K, N]
+                d1 = d_both[:k_probes]
+                d2 = d_both[k_probes:]
+                var_u_prior = (u_prior_s * u_prior_s).mean(dim=0)
+                var_u_post_raw = ((u_prior_s - d1) ** 2 + d2 ** 2).mean(dim=0)
+                u_uncert = torch.clamp(torch.minimum(var_u_post_raw, var_u_prior), min=0.0)
+                var_u_red = torch.clamp(var_u_prior - u_uncert, min=0.0)
+                info_gain = torch.where(
+                    var_u_prior > 1e-18,
+                    (var_u_red / torch.clamp(var_u_prior, min=1e-18)).clamp(0.0, 1.0),
+                    torch.ones_like(var_u_prior),
+                )
+                conf = (0.1 + 0.9 * info_gain).clamp(0.0, 1.0)
             solver_mode = "matrix_free_pcg"
 
         # ALWAYS compute final physical state via exact forward PDE solve: K u_hat = f_nom + q_hat!

@@ -354,3 +354,259 @@ def test_nonlinear_material_conductivity_inversion_gauss_newton() -> None:
     assert res.pde_residual < 1e-12
     assert res.obs_residual < obs_err_init * 0.25
     assert state_err_post < state_err_init * 0.40
+
+
+def test_optical_ewa_operator_fd_jacobian_and_single_fisher_weight() -> None:
+    """Verify OpticalEwaOperator satisfies J = d forward / du via FD and does not double-weight W_obs."""
+    h, w = 12, 12
+    prec = torch.full((1, 1, h, w), 10.0, dtype=torch.float64)
+    aniso = torch.zeros((1, 3, h, w), dtype=torch.float64)
+    aniso[:, 0] = 0.22
+    aniso[:, 2] = 1.0
+
+    gen = torch.Generator().manual_seed(31)
+    u_lin = torch.rand((1, 3, h, w), generator=gen, dtype=torch.float64) * 5.0 + 0.2
+    u0 = LogRadianceCodec.encode(u_lin)
+    du = torch.randn((1, 3, h, w), generator=gen, dtype=torch.float64) * 0.1
+
+    for lin_tan in (True, False):
+        proj = MetricNyquistOrthogonalProjector(
+            radius=2, lock_stiffness=500.0, linear_hdr_tangent=lin_tan
+        )
+        gates = proj.build_gates(
+            prec, aniso, (h, w), 1, torch.device("cpu"), torch.float64, preserve_threshold=5.0
+        )
+        opt_op = OpticalEwaOperator(proj, gates, (1, 3, h, w))
+
+        # 1. Exact directional finite-difference Jacobian parity: (f(u+eps*du) - f(u-eps*du))/(2*eps) == J(u) du
+        eps = 1e-6
+        fd = (opt_op.forward(u0 + eps * du) - opt_op.forward(u0 - eps * du)) / (2.0 * eps)
+        j_du = opt_op.jacobian_apply(du, u=u0)
+        assert torch.allclose(j_du, fd, atol=1e-7, rtol=1e-6)
+
+        # 2. Exact adjointness
+        assert verify_operator_adjoint(opt_op, u=u0, seed=19, dtype=torch.float64) < 1e-12
+
+        # 3. Single Fisher precision weighting: J^T W_obs J == A^T A (no double-weighting by m_sqrt)
+        w_obs = opt_op.fisher_weight(u=u0).reshape(1, 3, h, w)
+        jt_w_j = opt_op.jacobian_adjoint(w_obs * opt_op.jacobian_apply(du, u=u0), u=u0)
+        at_a = proj.apply_observation_adjoint(
+            proj.apply_observation(du, gates, u_state=u0), gates, u_state=u0
+        )
+        # All pixels are stretched sub-Nyquist so unlocked_f == 1 everywhere.
+        assert torch.allclose(jt_w_j, at_a, atol=1e-10, rtol=1e-10)
+
+
+def test_woodbury_2d_grouped_pcg_and_cholesky_error_checking() -> None:
+    """Verify solve_spd_pcg handles 2D [B, G*Ng] with groups > 1 and solve_spd_cholesky rejects invalid matrices."""
+    from glint.woodbury import solve_spd_pcg
+
+    gen = torch.Generator().manual_seed(41)
+    bs, g, ng = 2, 3, 8
+    mats = []
+    for bi in range(bs):
+        row_mats = []
+        for gi in range(g):
+            r = torch.randn((ng, ng), generator=gen, dtype=torch.float64)
+            row_mats.append(r.T @ r + 0.5 * torch.eye(ng, dtype=torch.float64))
+        mats.append(row_mats)
+
+    rhs = torch.randn((bs, g * ng), generator=gen, dtype=torch.float64)
+
+    def matvec_grouped(x: torch.Tensor) -> torch.Tensor:
+        xg = x.reshape(bs, g, ng)
+        out = torch.empty_like(xg)
+        for bi in range(bs):
+            for gi in range(g):
+                out[bi, gi] = mats[bi][gi] @ xg[bi, gi]
+        return out.reshape(bs, g * ng)
+
+    sol_pcg = solve_spd_pcg(matvec_grouped, rhs, max_iters=64, tol=1e-12, groups=g)
+    sol_ref = torch.empty((bs, g, ng), dtype=torch.float64)
+    rhs_g = rhs.reshape(bs, g, ng)
+    for bi in range(bs):
+        for gi in range(g):
+            sol_ref[bi, gi] = solve_spd_cholesky(mats[bi][gi], rhs_g[bi, gi])
+    assert torch.allclose(sol_pcg, sol_ref.reshape(bs, g * ng), atol=1e-9, rtol=1e-8)
+
+    # Indefinite matrix and non-finite matrix must raise LinAlgError cleanly after jitter retries.
+    bad_indef = torch.tensor([[-5.0, 0.0], [0.0, 1.0]], dtype=torch.float64)
+    with pytest.raises(torch.linalg.LinAlgError):
+        solve_spd_cholesky(bad_indef, torch.ones((2,), dtype=torch.float64))
+
+    bad_nan = torch.tensor([[float("nan"), 0.0], [0.0, 1.0]], dtype=torch.float64)
+    with pytest.raises(torch.linalg.LinAlgError):
+        solve_spd_cholesky(bad_nan, torch.ones((2,), dtype=torch.float64))
+
+
+def test_spde_matern_passivity_preserves_covariance_and_matrix_free_kkt_parity() -> None:
+    """SPDE-Matérn + passivity_lower=0.0 must preserve W_spde (KKT optimal) on both direct and matrix-free paths."""
+    scene = make_chip_ir_real2sim_scene(size=12, downsample=4, noise_std=0.05, seed=7)
+    model = scene["model"]
+    ir_op = scene["ir_op"]
+    f_nom = scene["f_nom"]
+    y_obs = scene["y_obs"]
+
+    cfg_spde = GlintPhysicsConfig(
+        prior_kind="spde_matern",
+        prior_corr_length=2.0,
+        prior_spde_power=1,
+        sigma_obs=0.05,
+        sigma_prior=4.0,
+        passivity_lower=0.0,
+        active_set_iters=16,
+    )
+    cfg_iso = GlintPhysicsConfig(
+        prior_kind="isotropic",
+        sigma_obs=0.05,
+        sigma_prior=4.0,
+        passivity_lower=0.0,
+        active_set_iters=16,
+    )
+    res_spde = PhysicsPosteriorEngine(cfg_spde).invert_source(model, ir_op, y_obs, f_nom)
+    res_iso = PhysicsPosteriorEngine(cfg_iso).invert_source(model, ir_op, y_obs, f_nom)
+
+    assert float(res_spde.q_posterior.min().item()) >= 0.0
+    assert res_spde.pde_residual < 1e-12
+    # Must NOT have silently collapsed to diagonal isotropic solution!
+    assert not torch.allclose(res_spde.q_posterior, res_iso.q_posterior, atol=1e-3, rtol=1e-2)
+
+    # SPDE-Matérn posterior source must be spatially smoother (lower normalized Dirichlet energy ||d0 q||^2 / ||q||^2).
+    q_s_np = res_spde.q_posterior.to(torch.float64).numpy()
+    q_i_np = res_iso.q_posterior.to(torch.float64).numpy()
+    e_spde = float(np.sum((model.d0 @ q_s_np) ** 2) / max(np.sum(q_s_np**2), 1e-12))
+    e_iso = float(np.sum((model.d0 @ q_i_np) ** 2) / max(np.sum(q_i_np**2), 1e-12))
+    assert e_spde < e_iso
+
+    # Directly verify exact SPDE-Matérn KKT optimality: grad J(q) = G^T R^{-1} (G q - r) + W_spde^{-1} q.
+    g_mat = PhysicsPosteriorEngine._assemble_green_rows(model, ir_op, device=y_obs.device, dtype=torch.float64)
+    r_obs = y_obs.to(torch.float64) - ir_op.forward(scene["u_nom"]).to(torch.float64)
+    r_inv = ir_op.fisher_weight(scene["u_nom"]).to(torch.float64)
+    q64 = res_spde.q_posterior.to(torch.float64)
+    grad = g_mat.T @ (r_inv * (g_mat @ q64 - r_obs)) + model.apply_spde_precision(
+        q64, corr_length=cfg_spde.prior_corr_length, power=cfg_spde.prior_spde_power, scale_var=cfg_spde.sigma_prior**2
+    )
+    interior = q64 > 1e-8
+    clamped = q64 <= 1e-12
+    assert bool(interior.any()) and bool(clamped.any())
+    assert float(grad[interior].abs().max().item()) < 1e-7
+    assert float(grad[clamped].min().item()) >= -1e-7
+
+    # Matrix-free PCG path must match direct Cholesky for BOTH SPDE+passivity and IRLS+passivity!
+    cfg_spde_mf = GlintPhysicsConfig(
+        prior_kind="spde_matern",
+        prior_corr_length=2.0,
+        prior_spde_power=1,
+        sigma_obs=0.05,
+        sigma_prior=4.0,
+        passivity_lower=0.0,
+        active_set_iters=16,
+        direct_schur_max_dim=0,
+        cg_iters=64,
+        cg_tol=1e-12,
+    )
+    res_spde_mf = PhysicsPosteriorEngine(cfg_spde_mf).invert_source(model, ir_op, y_obs, f_nom)
+    assert res_spde_mf.solver_mode == "matrix_free_pcg"
+    assert torch.allclose(res_spde_mf.q_posterior, res_spde.q_posterior, atol=1e-5, rtol=1e-4)
+    assert torch.allclose(res_spde_mf.u_posterior, res_spde.u_posterior, atol=1e-5, rtol=1e-4)
+
+    cfg_irls_dir = GlintPhysicsConfig(
+        prior_kind="irls_sparse",
+        sigma_obs=0.05,
+        sigma_prior=4.0,
+        passivity_lower=0.0,
+        irls_iters=2,
+        active_set_iters=12,
+    )
+    cfg_irls_mf = GlintPhysicsConfig(
+        prior_kind="irls_sparse",
+        sigma_obs=0.05,
+        sigma_prior=4.0,
+        passivity_lower=0.0,
+        irls_iters=2,
+        active_set_iters=12,
+        direct_schur_max_dim=0,
+        cg_iters=64,
+        cg_tol=1e-12,
+    )
+    res_irls_dir = PhysicsPosteriorEngine(cfg_irls_dir).invert_source(model, ir_op, y_obs, f_nom)
+    res_irls_mf = PhysicsPosteriorEngine(cfg_irls_mf).invert_source(model, ir_op, y_obs, f_nom)
+    assert res_irls_mf.solver_mode == "matrix_free_pcg"
+    assert torch.allclose(res_irls_mf.q_posterior, res_irls_dir.q_posterior, atol=1e-5, rtol=1e-4)
+    assert torch.allclose(res_irls_mf.u_posterior, res_irls_dir.u_posterior, atol=1e-5, rtol=1e-4)
+
+
+def test_posterior_state_variance_calibration_direct_and_matrix_free() -> None:
+    """Verify u_uncertainty == diag(K^{-1} Cov(q|y) K^{-T}) ("state units squared") on direct and PCG paths."""
+    ny, nx = 8, 8
+    n = ny * nx
+    model = ExteriorDiffusionOperator((ny, nx), 1.5, robin_h=0.1, dx=1.0)
+    ir_op = BlockAverageSensorOperator((ny, nx), stride_hw=2, sigma_obs=0.1)
+    f_nom = torch.full((n,), 2.0, dtype=torch.float64)
+    u_nom = model.solve_forward(f_nom)
+    y_obs = ir_op.forward(u_nom) + 0.1
+
+    k_dense = torch.from_numpy(model.k_csc.toarray()).to(torch.float64)
+    k_inv = torch.linalg.inv(k_dense)
+    g_mat = PhysicsPosteriorEngine._assemble_green_rows(model, ir_op, device=torch.device("cpu"), dtype=torch.float64)
+    r_inv = ir_op.fisher_weight(u_nom).to(torch.float64)
+
+    for prior_kind in ("isotropic", "spde_matern"):
+        cfg_dir = GlintPhysicsConfig(
+            prior_kind=prior_kind,
+            prior_corr_length=1.5,
+            prior_spde_power=1,
+            sigma_obs=0.1,
+            sigma_prior=2.5,
+            passivity_lower=None,
+            direct_schur_max_dim=1024,
+        )
+        res_dir = PhysicsPosteriorEngine(cfg_dir).invert_source(model, ir_op, y_obs, f_nom, u_nom=u_nom)
+
+        if prior_kind == "isotropic":
+            q_prec = torch.eye(n, dtype=torch.float64) / (cfg_dir.sigma_prior**2)
+        else:
+            q_prec = torch.from_numpy(
+                model.spde_precision_csc(
+                    corr_length=cfg_dir.prior_corr_length,
+                    power=cfg_dir.prior_spde_power,
+                    scale_var=cfg_dir.sigma_prior**2,
+                ).toarray()
+            ).to(torch.float64)
+        h_q = q_prec + g_mat.T @ torch.diag(r_inv) @ g_mat
+        cov_q_exact = torch.linalg.inv(h_q)
+        cov_u_exact = k_inv @ cov_q_exact @ k_inv.T
+        var_u_exact = torch.diag(cov_u_exact)
+
+        # Direct Schur variance must match exact analytical diag(K^{-1} Cov(q|y) K^{-T}) to machine precision!
+        assert torch.allclose(res_dir.u_uncertainty, var_u_exact, atol=1e-10, rtol=1e-9)
+
+        # Matrix-free PCG variance estimator must closely track exact variance and emit non-constant confidence!
+        cfg_mf = GlintPhysicsConfig(
+            prior_kind=prior_kind,
+            prior_corr_length=1.5,
+            prior_spde_power=1,
+            sigma_obs=0.1,
+            sigma_prior=2.5,
+            passivity_lower=None,
+            direct_schur_max_dim=0,
+            cg_iters=64,
+            cg_tol=1e-12,
+        )
+        res_mf = PhysicsPosteriorEngine(cfg_mf).invert_source(model, ir_op, y_obs, f_nom, u_nom=u_nom)
+        assert res_mf.solver_mode == "matrix_free_pcg"
+        mean_exact = float(var_u_exact.mean().item())
+        mean_mf = float(res_mf.u_uncertainty.mean().item())
+        assert abs(mean_mf - mean_exact) <= 0.25 * mean_exact
+        assert float(res_mf.confidence.std().item()) > 1e-4
+
+    # Adding a second sensor must monotonically reduce (or preserve) exact posterior state variance everywhere!
+    probe = PointProbeOperator(n, torch.tensor([9, 18, 27, 36, 45, 54]), sigma_obs=0.05)
+    comp = CompositeSensorOperator([ir_op, probe])
+    y_comp = torch.cat([y_obs, probe.forward(u_nom)], dim=0)
+    cfg_iso = GlintPhysicsConfig(prior_kind="isotropic", sigma_obs=0.1, sigma_prior=2.5, passivity_lower=None)
+    res_single = PhysicsPosteriorEngine(cfg_iso).invert_source(model, ir_op, y_obs, f_nom, u_nom=u_nom)
+    res_joint = PhysicsPosteriorEngine(cfg_iso).invert_source(model, comp, y_comp, f_nom, u_nom=u_nom)
+    assert bool((res_joint.u_uncertainty <= res_single.u_uncertainty + 1e-10).all())
+    assert float(res_joint.u_uncertainty.mean().item()) < float(res_single.u_uncertainty.mean().item())
+
