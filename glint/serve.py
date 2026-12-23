@@ -26,6 +26,7 @@ import threading
 import time
 import urllib.parse
 import uuid
+from collections import OrderedDict
 from pathlib import Path
 from typing import Any
 
@@ -37,7 +38,7 @@ from glint.baseline import compute_metric_nyquist_base, nothing_drawn, observed_
 from glint.canonical_ref import PairedRefTensor
 from glint.data import effective_policy, is_precision_weighted_anisotropy, normalize_anisotropy_by_precision
 from glint.flow import GlintFlowMatcher
-from glint.kmdl import export_glint_to_kmdl, load_glint_from_kmdl
+from glint.kmdl import export_glint_to_kmdl, extract_physics_config, load_glint_from_kmdl
 from glint.model import pack_conditioning_tensors, warp_feature_backward, warp_unit_noise_backward
 from glint.projector import LogRadianceCodec
 from glint.spec import (
@@ -101,13 +102,15 @@ class GlintPosteriorAdapter:
         dev_str = str(device) if device is not None else ("cuda" if torch.cuda.is_available() else "cpu")
         self.device = torch.device(dev_str)
         self.checkpoint_loaded = False
+        self.physics_cfg: GlintPhysicsConfig | None = None
 
         if kmdl_path is not None and str(kmdl_path).strip() != "":
             k_path = Path(kmdl_path)
             if not k_path.is_file():
                 raise FileNotFoundError(f"GLINT .kmdl checkpoint not found: {k_path}")
-            loaded_cfg, state_dict, _ = load_glint_from_kmdl(k_path, device=self.device)
+            loaded_cfg, state_dict, manifest = load_glint_from_kmdl(k_path, device=self.device)
             self.cfg = loaded_cfg
+            self.physics_cfg = extract_physics_config(manifest)
             self.matcher = GlintFlowMatcher(self.cfg).to(self.device)
             missing, _ = self.matcher.net.load_state_dict(state_dict, strict=False)
             if missing:
@@ -439,31 +442,47 @@ class GlintPosteriorAdapter:
 class GlintPhysicsAdapter:
     """Posterior v2 adapter hosting `GLINT-Physics` (`glint-physics`) Real2Sim inverse solver.
 
-    Accepts physical sensor packets (`ir_temperature`, `obs_values`, `tactile_normal`, `lidar_range`,
-    `acoustic_pressure`, etc.) alongside optional `pde_state_nom`, `obs_variance`, `obs_mask`, and
-    `source_prior_var`, solves the Physics-Metric Dual Woodbury inverse PDE system (`A = L_obs K^{-1}`),
-    and emits PDE-certified `pde_state_posterior`, `pde_source_posterior`, `pde_uncertainty`,
-    `pde_residual`, and `confidence`.
+    Accepts physical sensor packets (`ir_temperature`, `obs_values`, `tactile_normal`, `tactile_shear`,
+    `lidar_range`, `force_torque`, `acoustic_pressure`) alongside optional `pde_state_nom`,
+    `obs_variance`, `obs_mask`, and `source_prior_var`, fuses multiple sensor tensors in the same
+    packet via `CompositeSensorOperator`, solves the Physics-Metric Dual Woodbury inverse PDE system
+    (`A = L_obs K^{-1}`), and emits PDE-certified `pde_state_posterior`, `pde_source_posterior`,
+    `pde_uncertainty` (state variance, `"state units squared"`), `pde_residual` (normalized per-node
+    relative L2 residual contribution), and `confidence`.
     """
 
     NAME = "glint-physics"
-    _SENSOR_TENSORS: tuple[tuple[str, str], ...] = (
-        ("ir_temperature", "ir_thermography"),
-        ("obs_values", "ir_thermography"),
-        ("tactile_normal", "tactile_array"),
-        ("lidar_range", "lidar"),
-        ("acoustic_pressure", "acoustic_mic"),
+    _SENSOR_TENSORS: tuple[tuple[str, str, int], ...] = (
+        ("ir_temperature", "ir_thermography", 1),
+        ("obs_values", "ir_thermography", 1),
+        ("tactile_normal", "tactile_array", 1),
+        ("tactile_shear", "tactile_array", 2),
+        ("lidar_range", "lidar", 1),
+        ("force_torque", "force_torque", 6),
+        ("acoustic_pressure", "acoustic_mic", 1),
     )
 
     def __init__(
         self,
         cfg: GlintPhysicsConfig | None = None,
         *,
+        kmdl_path: str | Path | None = None,
         device: str | torch.device | None = None,
+        max_model_cache: int = 8,
     ) -> None:
-        self.cfg = cfg or GlintPhysicsConfig()
+        loaded_phys: GlintPhysicsConfig | None = None
+        if cfg is None and kmdl_path is not None and str(kmdl_path).strip() != "":
+            k_path = Path(kmdl_path)
+            if not k_path.is_file():
+                raise FileNotFoundError(f"GLINT .kmdl checkpoint not found: {k_path}")
+            _, _, manifest = load_glint_from_kmdl(k_path, device="cpu")
+            loaded_phys = extract_physics_config(manifest)
+        self.cfg = cfg or loaded_phys or GlintPhysicsConfig()
         dev_str = str(device) if device is not None else "cpu"
         self.device = torch.device(dev_str)
+        self._model_cache: OrderedDict[tuple[Any, ...], Any] = OrderedDict()
+        self._cache_lock = threading.Lock()
+        self._max_model_cache = max(1, int(max_model_cache))
 
     @property
     def capabilities(self) -> dict[str, Any]:
@@ -502,6 +521,178 @@ class GlintPhysicsAdapter:
         arr = kpb2.unpack_array(entry["dtype"], data, entry["shape"])
         return np.array(arr, dtype=np.float32, copy=True)
 
+    def _get_or_build_model(
+        self,
+        height: int,
+        width: int,
+        k_node: np.ndarray | float,
+        robin_h: np.ndarray | float,
+        dx: float,
+    ) -> tuple[Any, bool]:
+        """Cache `ExteriorDiffusionOperator` (and its sparse LU factorization) across frames."""
+        from glint.physics_posterior import ExteriorDiffusionOperator
+
+        if isinstance(k_node, np.ndarray):
+            k_arr = np.ascontiguousarray(k_node, dtype=np.float64).reshape(height, width)
+            k_key: tuple[Any, ...] = ("arr", hashlib.blake2b(k_arr.tobytes(), digest_size=16).digest())
+            k_arg: np.ndarray | float = k_arr
+        else:
+            k_f = float(k_node)
+            k_key = ("scalar", k_f)
+            k_arg = k_f
+
+        if isinstance(robin_h, np.ndarray):
+            h_arr = np.ascontiguousarray(robin_h, dtype=np.float64).reshape(-1)
+            h_key: tuple[Any, ...] = ("arr", hashlib.blake2b(h_arr.tobytes(), digest_size=16).digest())
+            h_arg: np.ndarray | float = h_arr
+        else:
+            h_f = float(robin_h)
+            h_key = ("scalar", h_f)
+            h_arg = h_f
+
+        cache_key = (int(height), int(width), k_key, h_key, float(dx))
+        with self._cache_lock:
+            cached = self._model_cache.get(cache_key)
+            if cached is not None:
+                self._model_cache.move_to_end(cache_key)
+                return cached, True
+
+        model = ExteriorDiffusionOperator((height, width), k_arg, robin_h=h_arg, dx=float(dx))
+        with self._cache_lock:
+            self._model_cache[cache_key] = model
+            self._model_cache.move_to_end(cache_key)
+            while len(self._model_cache) > self._max_model_cache:
+                self._model_cache.popitem(last=False)
+        return model, False
+
+    @staticmethod
+    def _add_fd_x(row_mat: np.ndarray, row_idx: int, y: int, x: int, width: int, scale: float) -> None:
+        if width <= 1:
+            return
+        xp = min(x + 1, width - 1)
+        xm = max(x - 1, 0)
+        denom = float(xp - xm)
+        if denom <= 0.0:
+            return
+        w_val = scale / denom
+        row_mat[row_idx, y * width + xp] += w_val
+        row_mat[row_idx, y * width + xm] -= w_val
+
+    @staticmethod
+    def _add_fd_y(row_mat: np.ndarray, row_idx: int, y: int, x: int, height: int, width: int, scale: float) -> None:
+        if height <= 1:
+            return
+        yp = min(y + 1, height - 1)
+        ym = max(y - 1, 0)
+        denom = float(yp - ym)
+        if denom <= 0.0:
+            return
+        w_val = scale / denom
+        row_mat[row_idx, yp * width + x] += w_val
+        row_mat[row_idx, ym * width + x] -= w_val
+
+    @classmethod
+    def _build_tactile_shear_operator(
+        cls,
+        height: int,
+        width: int,
+        y_arr: np.ndarray,
+        *,
+        dx: float,
+        mask_arr: np.ndarray | None,
+        sig_vec: float | torch.Tensor,
+    ) -> tuple[Any, torch.Tensor]:
+        """Build exact 2-channel tangential gradient/shear operator `(du/dx, du/dy)` for `tactile_shear`."""
+        from glint.operators import LinearMatrixOperator
+
+        _, oh, ow, _ = y_arr.shape
+        n = height * width
+        inv_dx = 1.0 / max(float(dx), 1e-12)
+        if mask_arr is not None and mask_arr.shape[1:3] == (oh, ow) and (oh, ow) == (height, width):
+            valid_2d = mask_arr[0, :, :, 0] > 0
+            ys_idx, xs_idx = np.nonzero(valid_2d)
+            if ys_idx.size == 0:
+                raise Refused("`obs_mask` contains zero observed elements for `tactile_shear`")
+            m_taxels = int(ys_idx.size)
+            mat = np.zeros((2 * m_taxels, n), dtype=np.float64)
+            for k, (yi, xi) in enumerate(zip(ys_idx.tolist(), xs_idx.tolist())):
+                cls._add_fd_x(mat, 2 * k, yi, xi, width, inv_dx)
+                cls._add_fd_y(mat, 2 * k + 1, yi, xi, height, width, inv_dx)
+            y_vec = torch.from_numpy(y_arr[0, ys_idx, xs_idx, :].reshape(-1).astype(np.float64))
+            if isinstance(sig_vec, torch.Tensor) and sig_vec.numel() == 2 * height * width:
+                sig_2d = sig_vec.reshape(height, width, 2)
+                sig_eff: float | torch.Tensor = sig_2d[
+                    torch.from_numpy(ys_idx), torch.from_numpy(xs_idx), :
+                ].reshape(-1)
+            else:
+                sig_eff = sig_vec
+            return LinearMatrixOperator(torch.from_numpy(mat), sigma_obs=sig_eff, modality="tactile_array"), y_vec
+
+        if height % oh != 0 or width % ow != 0:
+            raise Refused(
+                f"sensor `tactile_shear` shape {ow}x{oh} does not evenly divide state size {width}x{height}"
+            )
+        sy, sx = height // oh, width // ow
+        inv_area = 1.0 / float(sy * sx)
+        mat = np.zeros((2 * oh * ow, n), dtype=np.float64)
+        for by in range(oh):
+            for bx in range(ow):
+                base = (by * ow + bx) * 2
+                for y in range(by * sy, (by + 1) * sy):
+                    for x in range(bx * sx, (bx + 1) * sx):
+                        cls._add_fd_x(mat, base, y, x, width, inv_area * inv_dx)
+                        cls._add_fd_y(mat, base + 1, y, x, height, width, inv_area * inv_dx)
+        y_vec = torch.from_numpy(y_arr.reshape(-1).astype(np.float64))
+        return LinearMatrixOperator(torch.from_numpy(mat), sigma_obs=sig_vec, modality="tactile_array"), y_vec
+
+    @classmethod
+    def _build_force_torque_operator(
+        cls,
+        height: int,
+        width: int,
+        y_arr: np.ndarray,
+        *,
+        dx: float,
+        sig_vec: float | torch.Tensor,
+    ) -> tuple[Any, torch.Tensor]:
+        """Build exact 6-axis wrench moment projection `(fx, fy, fz, tx, ty, tz)` for `force_torque`."""
+        from glint.operators import LinearMatrixOperator
+
+        _, oh, ow, _ = y_arr.shape
+        if height % oh != 0 or width % ow != 0:
+            raise Refused(
+                f"sensor `force_torque` shape {ow}x{oh} does not evenly divide state size {width}x{height}"
+            )
+        sy, sx = height // oh, width // ow
+        n = height * width
+        inv_area = 1.0 / float(sy * sx)
+        inv_dx = 1.0 / max(float(dx), 1e-12)
+        mat = np.zeros((6 * oh * ow, n), dtype=np.float64)
+        for by in range(oh):
+            y0, y1 = by * sy, (by + 1) * sy
+            cy = 0.5 * float(y0 + y1 - 1)
+            for bx in range(ow):
+                x0, x1 = bx * sx, (bx + 1) * sx
+                cx = 0.5 * float(x0 + x1 - 1)
+                base = (by * ow + bx) * 6
+                for y in range(y0, y1):
+                    ry = (float(y) - cy) * float(dx)
+                    for x in range(x0, x1):
+                        rx = (float(x) - cx) * float(dx)
+                        idx = y * width + x
+                        # fx, fy: tangential gradient resultants
+                        cls._add_fd_x(mat, base + 0, y, x, width, inv_area * inv_dx)
+                        cls._add_fd_y(mat, base + 1, y, x, height, width, inv_area * inv_dx)
+                        # fz: normal force resultant; tx, ty: roll/pitch moments r x (0, 0, fz)
+                        mat[base + 2, idx] += inv_area
+                        mat[base + 3, idx] += inv_area * ry
+                        mat[base + 4, idx] += -inv_area * rx
+                        # tz: yaw torsional moment (rx * fy - ry * fx)
+                        cls._add_fd_y(mat, base + 5, y, x, height, width, inv_area * rx * inv_dx)
+                        cls._add_fd_x(mat, base + 5, y, x, width, -inv_area * ry * inv_dx)
+        y_vec = torch.from_numpy(y_arr.reshape(-1).astype(np.float64))
+        return LinearMatrixOperator(torch.from_numpy(mat), sigma_obs=sig_vec, modality="force_torque"), y_vec
+
     def step(
         self,
         state: dict[str, Any],
@@ -512,8 +703,13 @@ class GlintPhysicsAdapter:
         *,
         slab_reader: Any | None = None,
     ) -> tuple[list[dict[str, Any]], float | None, dict[str, Any]]:
-        from glint.operators import BlockAverageSensorOperator, PointProbeOperator
-        from glint.physics_posterior import ExteriorDiffusionOperator, PhysicsPosteriorEngine
+        from glint.operators import (
+            BlockAverageSensorOperator,
+            CompositeSensorOperator,
+            LinearMatrixOperator,
+            PointProbeOperator,
+        )
+        from glint.physics_posterior import PhysicsPosteriorEngine
 
         _ = slab_reader
         width, height = int(size[0]), int(size[1])
@@ -522,17 +718,16 @@ class GlintPhysicsAdapter:
             state["prev_state"] = None
             state["frames"] = 0
 
-        sensor_name: str | None = None
-        default_mod = self.cfg.modality
-        for cand_name, cand_mod in self._SENSOR_TENSORS:
-            if cand_name in tensors:
-                sensor_name = cand_name
-                default_mod = cand_mod
-                break
-        if sensor_name is None:
+        present_sensors: list[tuple[str, str, int]] = [
+            (cand_name, cand_mod, exp_c)
+            for cand_name, cand_mod, exp_c in self._SENSOR_TENSORS
+            if cand_name in tensors
+        ]
+        if not present_sensors:
             raise Refused(
                 "glint-physics frame requires at least one physical sensor tensor "
-                "(e.g. `ir_temperature`, `obs_values`, `tactile_normal`, `lidar_range`, `acoustic_pressure`)"
+                "(e.g. `ir_temperature`, `obs_values`, `tactile_normal`, `tactile_shear`, "
+                "`lidar_range`, `force_torque`, `acoustic_pressure`)"
             )
 
         policy = effective_policy(stream_c)
@@ -544,12 +739,6 @@ class GlintPhysicsAdapter:
         if isinstance(phys_extra.get("physics"), dict):
             phys_extra = {**phys_extra, **phys_extra["physics"]}
 
-        y_arr = self._unpack_f32(tensors, sensor_name)
-        assert y_arr is not None
-        _, oh, ow, oc = y_arr.shape
-        if oc != 1:
-            raise Refused(f"`{sensor_name}` expected 1 channel, got {oc}")
-
         var_arr = self._unpack_f32(tensors, "obs_variance")
         mask_entry = tensors.get("obs_mask")
         mask_arr = (
@@ -560,6 +749,7 @@ class GlintPhysicsAdapter:
         nom_arr = self._unpack_f32(tensors, "pde_state_nom")
         prior_var_arr = self._unpack_f32(tensors, "source_prior_var")
 
+        default_mod = "composite" if len(present_sensors) > 1 else present_sensors[0][1]
         sigma_obs_cfg = float(phys_extra.get("sigma_obs", self.cfg.sigma_obs))
         step_cfg = GlintPhysicsConfig.from_dict(
             {
@@ -570,50 +760,123 @@ class GlintPhysicsAdapter:
             }
         )
 
-        # Build Exterior-GENERIC diffusion operator `K = d0^T star1(k) d0 + star0(h)`.
+        # Build or reuse cached Exterior-GENERIC diffusion operator `K = d0^T star1(k) d0 + star0(h)`.
         k_val = phys_extra.get("conductivity", 1.0)
         k_node = np.asarray(k_val, dtype=np.float64) if isinstance(k_val, (list, tuple)) else float(k_val)
-        robin_h = float(phys_extra.get("robin_h", 0.08))
+        robin_val = phys_extra.get("robin_h", 0.08)
+        robin_h: np.ndarray | float = (
+            np.asarray(robin_val, dtype=np.float64) if isinstance(robin_val, (list, tuple)) else float(robin_val)
+        )
         dx = float(phys_extra.get("dx", 1.0))
-        model = ExteriorDiffusionOperator((height, width), k_node, robin_h=robin_h, dx=dx)
+        model, cache_hit = self._get_or_build_model(height, width, k_node, robin_h, dx)
 
-        # Build matching `ObservationOperator` (`BlockAverageSensorOperator` or masked `PointProbeOperator`).
-        if mask_arr is not None and (oh, ow) == (height, width):
-            valid = (mask_arr.reshape(-1) > 0)
-            idx_np = np.flatnonzero(valid)
-            if idx_np.size == 0:
-                raise Refused("`obs_mask` contains zero observed elements")
-            y_vec = torch.from_numpy(y_arr.reshape(-1)[idx_np].astype(np.float64))
-            if var_arr is not None:
-                sig_vec = torch.sqrt(
-                    torch.clamp(torch.from_numpy(var_arr.reshape(-1)[idx_np].astype(np.float64)), min=1e-12)
+        sensor_sigmas = phys_extra.get("sensor_sigma") if isinstance(phys_extra.get("sensor_sigma"), dict) else {}
+        sensor_matrices = (
+            phys_extra.get("sensor_matrices") if isinstance(phys_extra.get("sensor_matrices"), dict) else {}
+        )
+        sensor_probe_coords = (
+            phys_extra.get("probe_coords") if isinstance(phys_extra.get("probe_coords"), dict) else {}
+        )
+        sensor_probe_indices = (
+            phys_extra.get("probe_indices") if isinstance(phys_extra.get("probe_indices"), dict) else {}
+        )
+
+        ops: list[Any] = []
+        ys: list[torch.Tensor] = []
+        sensor_names: list[str] = []
+        for sensor_name, sensor_mod, expected_c in present_sensors:
+            y_arr = self._unpack_f32(tensors, sensor_name)
+            assert y_arr is not None
+            if y_arr.ndim != 4:
+                raise Refused(f"`{sensor_name}` must be 4D [1, H, W, C], got shape {list(y_arr.shape)}")
+            _, oh, ow, oc = y_arr.shape
+            if sensor_name != "obs_values" and oc != expected_c:
+                raise Refused(f"`{sensor_name}` expected {expected_c} channel(s), got {oc}")
+
+            # Resolve per-sensor observation std: explicit sensor_sigma -> shape-matched obs_variance -> step_cfg.sigma_obs.
+            sig_vec: float | torch.Tensor
+            if sensor_name in sensor_sigmas:
+                raw_s = sensor_sigmas[sensor_name]
+                sig_vec = (
+                    torch.tensor(raw_s, dtype=torch.float64)
+                    if isinstance(raw_s, (list, tuple))
+                    else float(raw_s)
                 )
+            elif var_arr is not None and var_arr.shape == y_arr.shape:
+                sig_vec = torch.sqrt(torch.clamp(torch.from_numpy(var_arr.reshape(-1).astype(np.float64)), min=1e-12))
+            elif var_arr is not None and var_arr.shape == (1, oh, ow, 1) and oc > 1:
+                v_rep = np.repeat(var_arr, oc, axis=-1)
+                sig_vec = torch.sqrt(torch.clamp(torch.from_numpy(v_rep.reshape(-1).astype(np.float64)), min=1e-12))
             else:
                 sig_vec = step_cfg.sigma_obs
-            obs_op: Any = PointProbeOperator(
-                height * width,
-                torch.from_numpy(idx_np),
-                sigma_obs=sig_vec,
-                modality=step_cfg.modality,
-            )
+
+            if sensor_name in sensor_matrices:
+                l_mat = torch.tensor(sensor_matrices[sensor_name], dtype=torch.float64)
+                y_i = torch.from_numpy(y_arr.reshape(-1).astype(np.float64))
+                if l_mat.ndim != 2 or l_mat.shape != (y_i.numel(), height * width):
+                    raise Refused(
+                        f"`sensor_matrices[{sensor_name!r}]` must have shape [{y_i.numel()}, {height * width}]"
+                    )
+                op_i: Any = LinearMatrixOperator(l_mat, sigma_obs=sig_vec, modality=sensor_mod)
+            elif sensor_name == "tactile_shear":
+                op_i, y_i = self._build_tactile_shear_operator(
+                    height, width, y_arr, dx=dx, mask_arr=mask_arr, sig_vec=sig_vec
+                )
+            elif sensor_name == "force_torque":
+                op_i, y_i = self._build_force_torque_operator(
+                    height, width, y_arr, dx=dx, sig_vec=sig_vec
+                )
+            elif oc != 1:
+                raise Refused(f"`{sensor_name}` expected 1 channel (or explicit `sensor_matrices`), got {oc}")
+            elif mask_arr is not None and mask_arr.shape[1:3] == (oh, ow) and (oh, ow) == (height, width):
+                valid = mask_arr.reshape(-1) > 0
+                idx_np = np.flatnonzero(valid)
+                if idx_np.size == 0:
+                    raise Refused(f"`obs_mask` contains zero observed elements for `{sensor_name}`")
+                y_i = torch.from_numpy(y_arr.reshape(-1)[idx_np].astype(np.float64))
+                if isinstance(sig_vec, torch.Tensor) and sig_vec.numel() == height * width:
+                    sig_masked: float | torch.Tensor = sig_vec[torch.from_numpy(idx_np)]
+                else:
+                    sig_masked = sig_vec
+                op_i = PointProbeOperator(
+                    height * width,
+                    torch.from_numpy(idx_np),
+                    sigma_obs=sig_masked,
+                    modality=sensor_mod,
+                )
+            elif sensor_name in sensor_probe_coords:
+                coords_t = torch.tensor(sensor_probe_coords[sensor_name], dtype=torch.float64)
+                y_i = torch.from_numpy(y_arr.reshape(-1).astype(np.float64))
+                op_i = PointProbeOperator.from_grid_coords(
+                    (height, width), coords_t, sigma_obs=sig_vec, modality=sensor_mod
+                )
+            elif sensor_name in sensor_probe_indices:
+                idx_t = torch.tensor(sensor_probe_indices[sensor_name], dtype=torch.long)
+                y_i = torch.from_numpy(y_arr.reshape(-1).astype(np.float64))
+                op_i = PointProbeOperator(height * width, idx_t, sigma_obs=sig_vec, modality=sensor_mod)
+            else:
+                if height % oh != 0 or width % ow != 0:
+                    raise Refused(
+                        f"sensor `{sensor_name}` shape {ow}x{oh} does not evenly divide state size {width}x{height}"
+                    )
+                y_i = torch.from_numpy(y_arr.reshape(-1).astype(np.float64))
+                op_i = BlockAverageSensorOperator(
+                    (height, width),
+                    stride_hw=(height // oh, width // ow),
+                    sigma_obs=sig_vec,
+                    modality=sensor_mod,
+                )
+
+            ops.append(op_i)
+            ys.append(y_i)
+            sensor_names.append(sensor_name)
+
+        if len(ops) == 1:
+            obs_op: Any = ops[0]
+            y_vec = ys[0]
         else:
-            if height % oh != 0 or width % ow != 0:
-                raise Refused(
-                    f"sensor `{sensor_name}` shape {ow}x{oh} does not evenly divide state size {width}x{height}"
-                )
-            y_vec = torch.from_numpy(y_arr.reshape(-1).astype(np.float64))
-            if var_arr is not None:
-                sig_vec = torch.sqrt(
-                    torch.clamp(torch.from_numpy(var_arr.reshape(-1).astype(np.float64)), min=1e-12)
-                )
-            else:
-                sig_vec = step_cfg.sigma_obs
-            obs_op = BlockAverageSensorOperator(
-                (height, width),
-                stride_hw=(height // oh, width // ow),
-                sigma_obs=sig_vec,
-                modality=step_cfg.modality,
-            )
+            obs_op = CompositeSensorOperator(ops)
+            y_vec = torch.cat(ys, dim=0)
 
         if nom_arr is not None:
             if nom_arr.shape != (1, height, width, 1):
@@ -628,7 +891,10 @@ class GlintPhysicsAdapter:
             u_nom = None
         else:
             t_amb = float(phys_extra.get("t_ambient", 0.0))
-            f_nom = torch.full((height * width,), robin_h * t_amb, dtype=torch.float64)
+            if isinstance(robin_h, np.ndarray):
+                f_nom = torch.from_numpy((robin_h.reshape(-1) * t_amb).astype(np.float64))
+            else:
+                f_nom = torch.full((height * width,), float(robin_h) * t_amb, dtype=torch.float64)
             u_nom = None
 
         prior_var_t = (
@@ -646,8 +912,13 @@ class GlintPhysicsAdapter:
 
         u_post_np = res.u_posterior.detach().cpu().numpy().astype(np.float32).reshape(1, height, width, 1)
         q_post_np = res.q_posterior.detach().cpu().numpy().astype(np.float32).reshape(1, height, width, 1)
+        # Posterior state variance diagonal in "state units squared" (matches `catalog.rs::PHYSICS_CATALOG`).
         unc_np = res.u_uncertainty.detach().cpu().numpy().astype(np.float32).reshape(1, height, width, 1)
-        res_field = (model.apply_k(res.u_posterior.to(torch.float64)) - (f_nom + res.q_posterior.to(torch.float64)))
+        # Per-node relative L2 residual contribution: (K u_hat - (f_nom + q_hat)) / max(||f_nom + q_hat||_2, 1e-12),
+        # so ||pde_residual||_2 == res.pde_residual (matches `catalog.rs::PHYSICS_CATALOG` "relative l2 residual").
+        rhs_post = f_nom + res.q_posterior.to(torch.float64)
+        rhs_norm = max(float(torch.linalg.vector_norm(rhs_post).item()), 1e-12)
+        res_field = (model.apply_k(res.u_posterior.to(torch.float64)) - rhs_post) / rhs_norm
         res_np = res_field.detach().cpu().numpy().astype(np.float32).reshape(1, height, width, 1)
         conf_np = res.confidence.detach().cpu().numpy().astype(np.float16).reshape(1, height, width, 1)
 
@@ -662,6 +933,8 @@ class GlintPhysicsAdapter:
             "glint_physics": {
                 "version": GLINT_MODEL_VERSION,
                 "modality": step_cfg.modality,
+                "sensors": sensor_names,
+                "operator_cache_hit": cache_hit,
                 "flushed": flushed,
                 "short_term_frames": state["frames"],
                 "pde_residual": res.pde_residual,
@@ -700,7 +973,11 @@ class PosteriorService:
         self.work = self.root / "work"
         self.slabs.mkdir(parents=True, exist_ok=True)
         self.work.mkdir(parents=True, exist_ok=True)
-        phys = physics_adapter if physics_adapter is not None else GlintPhysicsAdapter()
+        phys = (
+            physics_adapter
+            if physics_adapter is not None
+            else GlintPhysicsAdapter(cfg=getattr(adapter, "physics_cfg", None))
+        )
         # Keep optical `glint` as models[0] and `glint-physics` as models[1].
         self.adapters: dict[str, Any] = {adapter.NAME: adapter, phys.NAME: phys}
         self.sessions: dict[str, _Session] = {}
@@ -1095,6 +1372,26 @@ def cli_main(argv: list[str] | None = None) -> int:
     srv.add_argument("--device", default=None, help="cpu or cuda")
     srv.add_argument("--amp", action="store_true", help="The net in half precision, on CUDA")
     srv.add_argument("--key", default=None, help="Optional Bearer API key")
+    srv.add_argument("--physics-modality", default=None, help="Default GLINT-Physics observation modality")
+    srv.add_argument(
+        "--physics-prior",
+        default=None,
+        choices=["isotropic", "diagonal", "spde_matern", "irls_sparse"],
+        help="Default GLINT-Physics source prior family",
+    )
+    srv.add_argument("--physics-sigma-obs", type=float, default=None, help="Default GLINT-Physics sensor noise std")
+    srv.add_argument("--physics-sigma-prior", type=float, default=None, help="Default GLINT-Physics source prior std")
+    srv.add_argument(
+        "--physics-passivity-lower",
+        type=float,
+        default=None,
+        help="Default GLINT-Physics lower passivity bound on q_hat",
+    )
+    srv.add_argument(
+        "--no-physics-passivity",
+        action="store_true",
+        help="Disable default GLINT-Physics lower passivity bound (passivity_lower=None)",
+    )
 
     tr = sub.add_parser("train", help="Run 3-stage GLINT curriculum training")
     tr.add_argument(
@@ -1259,7 +1556,23 @@ def cli_main(argv: list[str] | None = None) -> int:
         adapter = GlintPosteriorAdapter(
             cfg=GlintConfig.preset(args.preset), kmdl_path=args.kmdl, device=args.device, amp=args.amp
         )
-        httpd = make_http_server(args.data, args.listen, adapter, api_key=args.key)
+        phys_dict = (adapter.physics_cfg or GlintPhysicsConfig()).to_dict()
+        if args.physics_modality is not None:
+            phys_dict["modality"] = str(args.physics_modality)
+        if args.physics_prior is not None:
+            phys_dict["prior_kind"] = str(args.physics_prior)
+        if args.physics_sigma_obs is not None:
+            phys_dict["sigma_obs"] = float(args.physics_sigma_obs)
+        if args.physics_sigma_prior is not None:
+            phys_dict["sigma_prior"] = float(args.physics_sigma_prior)
+        if args.no_physics_passivity:
+            phys_dict["passivity_lower"] = None
+        elif args.physics_passivity_lower is not None:
+            phys_dict["passivity_lower"] = float(args.physics_passivity_lower)
+        phys_adapter = GlintPhysicsAdapter(cfg=GlintPhysicsConfig.from_dict(phys_dict), device=args.device)
+        httpd = make_http_server(
+            args.data, args.listen, adapter, api_key=args.key, physics_adapter=phys_adapter
+        )
         host, port = httpd.server_address[:2]
         print(f"listening on http://{host}:{port}", flush=True)
         try:

@@ -561,28 +561,50 @@ class OpticalEwaOperator:
             return vec, False
         return vec.reshape(self.shape_bchw), True
 
-    def forward(self, u: torch.Tensor) -> torch.Tensor:
+    def _decode_jac(self, u4: torch.Tensor | None) -> torch.Tensor | None:
+        if not self.projector.linear_hdr_tangent or u4 is None:
+            return None
         from glint.projector import LogRadianceCodec
 
+        jac = LogRadianceCodec.decode_jacobian(u4, max_abs_u=10.0)
+        return torch.where(torch.abs(u4) < 10.0, jac, torch.zeros_like(jac))
+
+    def forward(self, u: torch.Tensor) -> torch.Tensor:
         u4, was_flat = self._to_4d(u)
-        l_lin = LogRadianceCodec.decode(u4)
-        if self.gates["has_sub_nyquist"]:
-            y = self.projector.apply_ewa(l_lin, self.gates["ewa_weights"], self.gates["gather_indices"])
+        if self.projector.linear_hdr_tangent:
+            from glint.projector import LogRadianceCodec
+
+            x = LogRadianceCodec.decode(u4)
         else:
-            y = l_lin
+            x = u4
+        if self.gates["has_sub_nyquist"]:
+            y = self.projector.apply_ewa(x, self.gates["ewa_weights"], self.gates["gather_indices"])
+        else:
+            y = x
         return y.reshape(-1) if was_flat else y
 
     def jacobian_apply(self, du: torch.Tensor, u: torch.Tensor | None = None) -> torch.Tensor:
         du4, was_flat = self._to_4d(du)
         u4 = None if u is None else self._to_4d(u)[0]
-        out = self.projector.apply_observation(du4, self.gates, u_state=u4)
+        jac = self._decode_jac(u4)
+        v = du4 * jac if jac is not None else du4
+        if self.gates["has_sub_nyquist"]:
+            out = self.projector.apply_ewa(v, self.gates["ewa_weights"], self.gates["gather_indices"])
+        else:
+            out = v
         return out.reshape(-1) if was_flat else out
 
     def jacobian_adjoint(self, dy: torch.Tensor, u: torch.Tensor | None = None) -> torch.Tensor:
         dy4, was_flat = self._to_4d(dy)
         u4 = None if u is None else self._to_4d(u)[0]
-        out = self.projector.apply_observation_adjoint(dy4, self.gates, u_state=u4)
-        return out.reshape(-1) if was_flat else out
+        if self.gates["has_sub_nyquist"]:
+            g = self.projector.apply_ewa_adjoint(dy4, self.gates["ewa_weights"], self.gates["gather_indices"])
+        else:
+            g = dy4
+        jac = self._decode_jac(u4)
+        if jac is not None:
+            g = g * jac
+        return g.reshape(-1) if was_flat else g
 
     def fisher_weight(self, u: torch.Tensor | None = None) -> torch.Tensor:
         u4 = None if u is None else self._to_4d(u)[0]

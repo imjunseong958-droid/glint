@@ -37,8 +37,12 @@ def _dot_fp64(a: torch.Tensor, b: torch.Tensor, *, groups: int = 1) -> torch.Ten
     bs, n = a.shape[0], a.shape[1]
     g = max(1, int(groups))
     if g > 1:
-        return torch.sum(a.reshape(bs, g, n // g) * b.reshape(bs, g, n // g), dim=2, keepdim=True, dtype=torch.float64)
-    return torch.sum(a * b, dim=tuple(range(1, a.ndim)), keepdim=True, dtype=torch.float64)
+        if n % g != 0:
+            raise ValueError(f"2D feature dim {n} is not divisible by groups={g}")
+        a64 = a.reshape(bs, g, n // g).to(torch.float64)
+        b64 = b.reshape(bs, g, n // g).to(torch.float64)
+        return torch.sum(a64 * b64, dim=2, keepdim=True)
+    return torch.sum(a.to(torch.float64) * b.to(torch.float64), dim=tuple(range(1, a.ndim)), keepdim=True)
 
 
 def solve_spd_cholesky(s_mat: torch.Tensor, rhs: torch.Tensor, *, jitter: float = 1e-12) -> torch.Tensor:
@@ -46,18 +50,29 @@ def solve_spd_cholesky(s_mat: torch.Tensor, rhs: torch.Tensor, *, jitter: float 
     orig_dtype = rhs.dtype
     s64 = 0.5 * (s_mat.to(torch.float64) + s_mat.to(torch.float64).transpose(-1, -2))
     m = s64.shape[-1]
+    if m == 0:
+        return rhs.clone()
+    if not bool(torch.isfinite(s64).all().item()):
+        raise torch.linalg.LinAlgError("solve_spd_cholesky received non-finite matrix")
     eye = torch.eye(m, device=s64.device, dtype=torch.float64)
     rhs_was_1d = rhs.ndim == 1
     b64 = rhs.to(torch.float64).unsqueeze(-1) if rhs_was_1d else rhs.to(torch.float64)
 
     chol: torch.Tensor | None = None
+    last_info = -1
+    succeeded = False
     reg = float(jitter)
     for _ in range(6):
         chol, info = torch.linalg.cholesky_ex(s64 + reg * eye)
-        if int(info.max().item()) == 0:
+        last_info = int(info.max().item())
+        if last_info == 0:
+            succeeded = True
             break
         reg = max(reg * 100.0, 1e-10)
-    assert chol is not None
+    if not succeeded or chol is None:
+        raise torch.linalg.LinAlgError(
+            f"solve_spd_cholesky failed after jitter retries (last info={last_info}, final reg={reg:.3e})"
+        )
     y = torch.linalg.solve_triangular(chol, b64, upper=False)
     x = torch.linalg.solve_triangular(chol.transpose(-1, -2), y, upper=True)
     if rhs_was_1d:
@@ -78,15 +93,23 @@ def solve_spd_pcg(
 ) -> torch.Tensor:
     """Matrix-free Preconditioned Conjugate Gradient with FP64 inner products and per-sample masking.
 
-    Supports 1D `[N]`, 2D `[B, N]`, and 4D `[B, G*C, H, W]` tensors (`groups >= 1`) cleanly,
+    Supports 1D `[N]`, 2D `[B, N]` (with `groups >= 1`), and 4D `[B, G*C, H, W]` tensors cleanly,
     eliminating duplicated PCG loops across optical and physical Dual Woodbury solvers.
     """
     n_iters = max(1, int(max_iters))
     g = max(1, int(groups))
     is_4d_grouped = rhs.ndim == 4 and g > 1
+    is_2d_grouped = rhs.ndim == 2 and g > 1
     if is_4d_grouped:
         bs, ch, h, w = rhs.shape
+        if ch % g != 0:
+            raise ValueError(f"4D channel dim {ch} is not divisible by groups={g}")
         cg = ch // g
+    elif is_2d_grouped:
+        bs, n_dim = rhs.shape
+        if n_dim % g != 0:
+            raise ValueError(f"2D feature dim {n_dim} is not divisible by groups={g}")
+        ng = n_dim // g
 
     def _apply_m(v: torch.Tensor) -> torch.Tensor:
         return v if precond is None else precond(v)
@@ -94,7 +117,9 @@ def solve_spd_pcg(
     def _axpy(dst: torch.Tensor, alpha: torch.Tensor, vec: torch.Tensor, *, sign: float = 1.0) -> torch.Tensor:
         a_s = alpha * sign
         if is_4d_grouped:
-            return (dst.view(bs, g, cg, h, w) + a_s * vec.view(bs, g, cg, h, w)).reshape(bs, ch, h, w)
+            return (dst.reshape(bs, g, cg, h, w) + a_s * vec.reshape(bs, g, cg, h, w)).reshape(bs, ch, h, w)
+        if is_2d_grouped:
+            return (dst.reshape(bs, g, ng) + a_s * vec.reshape(bs, g, ng)).reshape(bs, n_dim)
         return dst + a_s * vec
 
     if x0 is None:
@@ -129,8 +154,11 @@ def solve_spd_pcg(
         rz_new = _dot_fp64(r, z, groups=g)
         beta = torch.where(step_ok, rz_new / torch.clamp(rz, min=1e-24), zeros_s).to(dtype=x.dtype)
         if is_4d_grouped:
-            p_next = z.view(bs, g, cg, h, w) + beta * p.view(bs, g, cg, h, w)
+            p_next = z.reshape(bs, g, cg, h, w) + beta * p.reshape(bs, g, cg, h, w)
             p = torch.where(step_ok, p_next, torch.zeros_like(p_next)).reshape(bs, ch, h, w)
+        elif is_2d_grouped:
+            p_next = z.reshape(bs, g, ng) + beta * p.reshape(bs, g, ng)
+            p = torch.where(step_ok, p_next, torch.zeros_like(p_next)).reshape(bs, n_dim)
         else:
             p = torch.where(step_ok, z + beta * p, torch.zeros_like(p))
         rz = torch.where(step_ok, rz_new, rz)
