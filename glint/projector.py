@@ -37,7 +37,6 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from glint.triton_ops import (
-    batched_dot_fp64,
     triton_apply_ewa,
     triton_apply_ewa_adjoint,
 )
@@ -913,48 +912,17 @@ class MetricNyquistOrthogonalProjector(nn.Module):
                 groups=g,
             )
 
-        bs, ch, h, w = rhs_obs.shape
-        cg = ch // g
-        x = torch.zeros_like(rhs_obs)
-        r = rhs_obs
-        z = apply_precond(r, groups=g)
-        p = z
-        rz = batched_dot_fp64(r, z, groups=g)
-        b_norm2 = torch.clamp(batched_dot_fp64(rhs_obs, rhs_obs, groups=g), min=1e-24)
+        from glint.woodbury import solve_spd_pcg
+
         n_iters = self.cg_iters if cg_iters is None else max(1, int(cg_iters))
-        zeros_s = torch.zeros_like(rz)
-        # Skip per-iteration host sync on CUDA for short fixed-iteration CG (step_ok masks converged items identically).
-        check_early = (not rhs_obs.is_cuda) or (n_iters > 16)
-        tol2 = tol * tol
-        for it in range(n_iters):
-            r_norm2 = b_norm2 if it == 0 else batched_dot_fp64(r, r, groups=g)
-            active = r_norm2 > tol2 * b_norm2
-            if check_early and (it == 0 or (it + 1) % 4 == 0) and not bool(active.any()):
-                break
-            ap = apply_s(p)
-            pap = batched_dot_fp64(p, ap, groups=g)
-            step_ok = active & (pap > 1e-24) & (rz > 1e-24)
-            alpha = torch.where(step_ok, rz / torch.clamp(pap, min=1e-24), zeros_s).to(dtype=x.dtype)
-            if g > 1:
-                x = (x.view(bs, g, cg, h, w) + alpha * p.view(bs, g, cg, h, w)).reshape(bs, ch, h, w)
-            else:
-                x = x + alpha * p
-            if it == n_iters - 1:
-                break
-            if g > 1:
-                r = (r.view(bs, g, cg, h, w) - alpha * ap.view(bs, g, cg, h, w)).reshape(bs, ch, h, w)
-            else:
-                r = r - alpha * ap
-            z = apply_precond(r, groups=g)
-            rz_new = batched_dot_fp64(r, z, groups=g)
-            beta = torch.where(step_ok, rz_new / torch.clamp(rz, min=1e-24), zeros_s).to(dtype=x.dtype)
-            if g > 1:
-                p_next = z.view(bs, g, cg, h, w) + beta * p.view(bs, g, cg, h, w)
-                p = torch.where(step_ok, p_next, torch.zeros_like(p_next)).reshape(bs, ch, h, w)
-            else:
-                p = torch.where(step_ok, z + beta * p, torch.zeros_like(p))
-            rz = torch.where(step_ok, rz_new, rz)
-        return x
+        return solve_spd_pcg(
+            apply_s,
+            rhs_obs,
+            precond=lambda r: apply_precond(r, groups=g),
+            max_iters=n_iters,
+            tol=tol,
+            groups=g,
+        )
 
     def _solve_h_inv(
         self,
@@ -966,7 +934,7 @@ class MetricNyquistOrthogonalProjector(nn.Module):
         tol: float = 1e-7,
         solve_ctx: dict[str, Any] | None = None,
     ) -> torch.Tensor:
-        """Solve `H(u) x = rhs_unlocked` via Dual Woodbury (default) or Primal Jacobi-PCG."""
+        """Solve `H(u) x = rhs_unlocked` via Dual Woodbury (default) or Primal Jacobi-PCG reference."""
         unlocked_f = gates["unlocked_f"]
         b_vec = rhs * unlocked_f
         if solve_ctx is not None:
@@ -1004,6 +972,9 @@ class MetricNyquistOrthogonalProjector(nn.Module):
             )
             return (b_vec - self._apply_at(z, gates, m_sqrt, jac, jac_u=jac_u)) * unlocked_f
 
+        # Reference Primal Jacobi-PCG solver (delegated to unified `DualWoodburySolver.solve_primal_cg`).
+        from glint.woodbury import DualWoodburySolver
+
         inv_diag = (
             inv_diag_cached
             if inv_diag_cached is not None
@@ -1018,45 +989,17 @@ class MetricNyquistOrthogonalProjector(nn.Module):
                 )
             )
         )
-
-        def apply_h_local(vec: torch.Tensor) -> torch.Tensor:
-            vu = vec * unlocked_f
-            return vu + self._apply_at(
-                self._apply_a(vu, gates, m_sqrt, jac, jac_u=jac_u),
-                gates,
-                m_sqrt,
-                jac,
-                jac_u=jac_u,
-            )
-
-        x = inv_diag * b_vec
-        r = b_vec - apply_h_local(x)
-        z = inv_diag * r
-        p = z
-        rz = batched_dot_fp64(r, z)
-        b_norm2 = torch.clamp(batched_dot_fp64(b_vec, b_vec), min=1e-24)
         n_iters = self.cg_iters if cg_iters is None else max(1, int(cg_iters))
-        zeros_s = torch.zeros_like(rz)
-        check_early = (not b_vec.is_cuda) or (n_iters > 16)
-        tol2 = tol * tol
-        for it in range(n_iters):
-            r_norm2 = batched_dot_fp64(r, r)
-            active = r_norm2 > tol2 * b_norm2
-            if check_early and (it == 0 or (it + 1) % 4 == 0) and not bool(active.any()):
-                break
-            ap = apply_h_local(p)
-            pap = batched_dot_fp64(p, ap)
-            step_ok = active & (pap > 1e-24) & (rz > 1e-24)
-            alpha = torch.where(step_ok, rz / torch.clamp(pap, min=1e-24), zeros_s).to(dtype=x.dtype)
-            x = x + alpha * p
-            if it == n_iters - 1:
-                break
-            r = r - alpha * ap
-            z = inv_diag * r
-            rz_new = batched_dot_fp64(r, z)
-            beta = torch.where(step_ok, rz_new / torch.clamp(rz, min=1e-24), zeros_s).to(dtype=x.dtype)
-            p = torch.where(step_ok, z + beta * p, torch.zeros_like(p))
-            rz = torch.where(step_ok, rz_new, rz)
+        x = DualWoodburySolver(cg_iters=n_iters, cg_tol=tol).solve_primal_cg(
+            b_vec,
+            lambda vu: self._apply_a(vu * unlocked_f, gates, m_sqrt, jac, jac_u=jac_u),
+            lambda z_obs: self._apply_at(z_obs, gates, m_sqrt, jac, jac_u=jac_u),
+            apply_w_inv=lambda vu: vu * unlocked_f,
+            precond=lambda r: inv_diag * r,
+            x0=inv_diag * b_vec,
+            cg_iters=n_iters,
+            tol=tol,
+        )
         return x * unlocked_f
 
     def project_velocity(

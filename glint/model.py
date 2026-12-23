@@ -1,10 +1,10 @@
-"""GLINT 0001 Velocity Network: 4-Level Pixel-Preserving U-Net + FNO Global Bottleneck + Canonical Ref Fusion.
+"""GLINT Velocity Network (`0002`/`0003`): 4-Level Pixel-Preserving U-Net + Neumann Group-AFNO + Canonical Ref Fusion.
 
-Addresses every structural flaw identified during the Kerf-Bridge codebase audit:
+Key architectural invariants:
 1. **Zero spatial VAE**: Full-resolution pixel-aligned residual stem/decoder in signed log-radiance HDR space.
 2. **Resolution-Agnostic Spectral Global Bottleneck (`SpectralFnoBlock2d`)**: Operates at `1/8` resolution
-   via 2D real FFT low-mode mixing in `O(HW log HW)` across ALL resolutions (`64^2`, `512^2`, `1080p`, `4K`) —
-   eliminating the old `bh*bw <= 1024` attention guard that killed bottleneck gradients above `128x128`.
+   via Neumann mirror-extended Factorized Group-AFNO in `O(HW log(H + W))` across ALL resolutions
+   (`64^2`, `512^2`, `1080p`, `4K`) with zero periodic wrap-around ringing.
 3. **Canonical-Space `paired_refs` Fusion**: Injects 3D rest-frame aligned reference appearance at `1/4` scale.
 4. **Causal Motion-Warped 4D Memory (`warp_feature_backward`)**: Linear `O(T)` 1-frame-latency temporal memory
    gated by `1 - disocclusion` and flushed cleanly on `cut`/`seek`.
@@ -418,7 +418,7 @@ def pack_conditioning_tensors(
 
 
 class GlintVelocityNet(nn.Module):
-    """4-Level Pixel-Preserving GLINT 0001 Velocity Network `v_theta(x_t, t, cond, refs, mem)`."""
+    """4-Level Pixel-Preserving GLINT Velocity Network `v_theta(x_t, t, cond, refs, mem)`."""
 
     def __init__(self, cfg: GlintConfig) -> None:
         super().__init__()

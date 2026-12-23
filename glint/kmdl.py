@@ -21,6 +21,7 @@ from glint.spec import (
     GLINT_MODEL_GENERATION,
     GLINT_MODEL_VERSION,
     GlintConfig,
+    GlintPhysicsConfig,
 )
 
 KMDL_MAGIC = b"KMDL\x02\x00\x00\x00"
@@ -51,6 +52,7 @@ def export_glint_to_kmdl(
     model_id: str = "kerf.glint",
     version: str = GLINT_MODEL_VERSION,
     dtype: str = "f16",
+    physics_cfg: GlintPhysicsConfig | None = None,
     extra_metadata: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     """Export a GLINT PyTorch module to a verified 64-byte-aligned `.kmdl` v2 capsule."""
@@ -88,15 +90,20 @@ def export_glint_to_kmdl(
         "generation": f"{GLINT_MODEL_GENERATION:04d}",
         "param_count": str(sum(p.numel() for p in module.parameters())),
         "dtype": dtype,
+        "modality": "unified" if physics_cfg is not None else "optical",
     }
     if extra_metadata:
         metadata.update({str(k): str(v) for k, v in extra_metadata.items()})
+
+    cfg_dict = cfg.to_dict()
+    if physics_cfg is not None:
+        cfg_dict["physics"] = physics_cfg.to_dict()
 
     manifest: dict[str, Any] = {
         "model_id": model_id,
         "version": version,
         "family": GLINT_MODEL_FAMILY,
-        "config": cfg.to_dict(),
+        "config": cfg_dict,
         "tensors": tensor_specs,
         "metadata": metadata,
     }
@@ -120,12 +127,23 @@ def export_glint_to_kmdl(
     }
 
 
+def extract_physics_config(manifest: dict[str, Any]) -> GlintPhysicsConfig | None:
+    """Extract optional `GlintPhysicsConfig` from a loaded `.kmdl` manifest (None for 0001/0002 optical capsules)."""
+    raw_cfg = manifest.get("config")
+    if isinstance(raw_cfg, dict) and isinstance(raw_cfg.get("physics"), dict):
+        return GlintPhysicsConfig.from_dict(raw_cfg["physics"])
+    return None
+
+
 def load_glint_from_kmdl(
     kmdl_path: str | Path,
     *,
     device: str | torch.device = "cpu",
 ) -> tuple[GlintConfig, dict[str, torch.Tensor], dict[str, Any]]:
-    """Verify SHA-256 and load `(GlintConfig, state_dict, manifest)` from a `.kmdl` v2 capsule."""
+    """Verify SHA-256 and load `(GlintConfig, state_dict, manifest)` from a `.kmdl` v2 capsule.
+
+    Backward-compatible with GLINT `0001`, `0002`, and `0003` (`GLINT-Physics`) capsules.
+    """
     raw = Path(kmdl_path).read_bytes()
     if len(raw) < HEADER_BYTES or raw[:8] != KMDL_MAGIC:
         raise ValueError("invalid .kmdl v2 magic header")

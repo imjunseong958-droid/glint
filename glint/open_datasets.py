@@ -55,7 +55,7 @@ import urllib.request
 import zipfile
 
 DEFAULT_USER_AGENT: str = (
-    "GLINT-Posterior/0002 "
+    "GLINT-Posterior/0003 "
     "(https://github.com/imjunseong958-droid/glint; CC0 HDR posterior pretraining)"
 )
 

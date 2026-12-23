@@ -216,73 +216,42 @@ class GlintFlowMatcher(nn.Module):
         shared_ctx = (
             solve_ctx
             if solve_ctx is not None
-            else (
-                self.projector.prepare_solve_context(gates, u_state=x0)
-                if self.cfg.frozen_tangent_bridge and not self.projects_once
-                else None
-            )
+            else (self.projector.prepare_solve_context(gates, u_state=x0) if not self.projects_once else None)
         )
 
         target_v: torch.Tensor | None = None
-        if self.cfg.residual_x1_param:
-            sigma0 = self.cfg.init_noise_sigma if init_noise_sigma is None else float(init_noise_sigma)
-            if init_noise is not None:
-                noise = init_noise.to(device=x0.device, dtype=x0.dtype)
-                z0 = x0 + sigma0 * self._but_nothing(noise, gates)
-            elif sigma0 > 0.0:
-                if self.projects_once:
-                    eps0 = self.projector.shape_noise(torch.randn_like(x0), gates, u_state=x0)
-                elif self.cfg.frozen_tangent_bridge:
-                    # Fuse `eps0` sampling + `target_v = Pi(x1 - x0)` into ONE 6-channel Dual Woodbury PCG solve!
-                    with torch.no_grad():
-                        eps0, target_v = self.projector.sample_bridge_noise_and_project(
-                            x1 - x0,
-                            gates,
-                            u_state=x0,
-                            solve_ctx=shared_ctx,
-                        )
-                else:
-                    eps0 = self.projector.sample_bridge_noise(
-                        x0.shape,
+        sigma0 = self.cfg.init_noise_sigma if init_noise_sigma is None else float(init_noise_sigma)
+        if init_noise is not None:
+            noise = init_noise.to(device=x0.device, dtype=x0.dtype)
+            z0 = x0 + sigma0 * self._but_nothing(noise, gates)
+        elif sigma0 > 0.0:
+            if self.projects_once:
+                eps0 = self.projector.shape_noise(torch.randn_like(x0), gates, u_state=x0)
+            else:
+                # Fuse `eps0` sampling + `target_v = Pi(x1 - x0)` into ONE 6-channel Dual Woodbury PCG solve!
+                with torch.no_grad():
+                    eps0, target_v = self.projector.sample_bridge_noise_and_project(
+                        x1 - x0,
                         gates,
                         u_state=x0,
-                        device=x0.device,
-                        dtype=x0.dtype,
                         solve_ctx=shared_ctx,
                     )
-                z0 = x0 + sigma0 * self._but_nothing(eps0, gates)
-            else:
-                z0 = x0
-            x_t = (1.0 - t_view) * z0 + t_view * x1
-            # Optional mid-bridge fallback noise only when init noise is disabled.
-            sigma_b = self.cfg.bridge_sigma if bridge_sigma is None else float(bridge_sigma)
-            if sigma0 == 0.0 and init_noise is None and sigma_b > 0.0:
-                eps_proj = self.projector.sample_bridge_noise(
-                    x0.shape,
-                    gates,
-                    u_state=x0 if self.cfg.frozen_tangent_bridge else x_t,
-                    device=x0.device,
-                    dtype=x0.dtype,
-                    solve_ctx=shared_ctx,
-                )
-                x_t = x_t + sigma_b * torch.sqrt(torch.clamp(t_view * (1.0 - t_view), min=0.0)) * eps_proj
+            z0 = x0 + sigma0 * self._but_nothing(eps0, gates)
         else:
-            x_bar = (1.0 - t_view) * x0 + t_view * x1
-            sigma = self.cfg.bridge_sigma if bridge_sigma is None else float(bridge_sigma)
-            u_anchor = x0 if self.cfg.frozen_tangent_bridge else x_bar
-            if sigma > 0.0:
-                eps_proj = self.projector.sample_bridge_noise(
-                    x0.shape,
-                    gates,
-                    u_state=u_anchor,
-                    device=x0.device,
-                    dtype=x0.dtype,
-                    solve_ctx=shared_ctx,
-                )
-                noise_scale = sigma * torch.sqrt(torch.clamp(t_view * (1.0 - t_view), min=0.0))
-                x_t = x_bar + noise_scale * eps_proj
-            else:
-                x_t = x_bar
+            z0 = x0
+        x_t = (1.0 - t_view) * z0 + t_view * x1
+        # Optional mid-bridge fallback noise only when init noise is disabled.
+        sigma_b = self.cfg.bridge_sigma if bridge_sigma is None else float(bridge_sigma)
+        if sigma0 == 0.0 and init_noise is None and sigma_b > 0.0:
+            eps_proj = self.projector.sample_bridge_noise(
+                x0.shape,
+                gates,
+                u_state=x0,
+                device=x0.device,
+                dtype=x0.dtype,
+                solve_ctx=shared_ctx,
+            )
+            x_t = x_t + sigma_b * torch.sqrt(torch.clamp(t_view * (1.0 - t_view), min=0.0)) * eps_proj
 
         amp_enabled = bool(use_amp) and (x0.device.type == "cuda")
         net_out: Any
@@ -314,20 +283,19 @@ class GlintFlowMatcher(nn.Module):
             pred_v = self._but_nothing(raw_v * gates["unlocked_f"], gates)
             target_v = (x1 - x0) * gates["unlocked_f"]
         else:
-            u_proj = x0 if self.cfg.frozen_tangent_bridge else x_t
             proj_ctx = (
                 shared_ctx
                 if shared_ctx is not None
-                else self.projector.prepare_solve_context(gates, u_state=u_proj)
+                else self.projector.prepare_solve_context(gates, u_state=x0)
             )
             pred_v = self._but_nothing(
-                self.projector.project_velocity(raw_v, gates, u_state=u_proj, solve_ctx=proj_ctx),
+                self.projector.project_velocity(raw_v, gates, u_state=x0, solve_ctx=proj_ctx),
                 gates,
             )
             if target_v is None:
                 with torch.no_grad():
                     target_v = self.projector.project_velocity(
-                        x1 - x0, gates, u_state=u_proj, solve_ctx=proj_ctx
+                        x1 - x0, gates, u_state=x0, solve_ctx=proj_ctx
                     )
 
         target_v = self._but_nothing(target_v, gates)
@@ -419,14 +387,10 @@ class GlintFlowMatcher(nn.Module):
             shared_ctx = (
                 solve_ctx
                 if solve_ctx is not None
-                else (
-                    self.projector.prepare_solve_context(gates, u_state=x0)
-                    if self.cfg.frozen_tangent_bridge
-                    else None
-                )
+                else self.projector.prepare_solve_context(gates, u_state=x0)
             )
             coupled_noise = None
-            if self.cfg.residual_x1_param and self.cfg.init_noise_sigma > 0.0:
+            if self.cfg.init_noise_sigma > 0.0:
                 if teacher.projects_once:
                     coupled_noise = self.projector.shape_noise(torch.randn_like(x0), gates, u_state=x0)
                 else:
@@ -512,20 +476,12 @@ class GlintFlowMatcher(nn.Module):
         shared_ctx = (
             solve_ctx
             if solve_ctx is not None
-            else (
-                self.projector.prepare_solve_context(gates, u_state=x0)
-                if self.cfg.frozen_tangent_bridge
-                else None
-            )
+            else self.projector.prepare_solve_context(gates, u_state=x0)
         )
 
-        sigma0 = (
-            (self.cfg.init_noise_sigma if self.cfg.residual_x1_param else 0.0)
-            if noise_scale is None
-            else float(noise_scale)
-        )
+        sigma0 = self.cfg.init_noise_sigma if noise_scale is None else float(noise_scale)
         used_raw_noise: tuple[torch.Tensor, torch.Tensor] | None = None
-        if self.cfg.residual_x1_param and sigma0 > 0.0:
+        if sigma0 > 0.0:
             if init_noise is not None:
                 eps0 = init_noise.to(device=x0.device, dtype=x0.dtype)
             else:
@@ -549,7 +505,7 @@ class GlintFlowMatcher(nn.Module):
 
         def _eval_step(
             x_cur: torch.Tensor, t_val: torch.Tensor, t_scalar: float
-        ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor]:
+        ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
             with torch.amp.autocast("cuda", dtype=torch.float16, enabled=amp_enabled):
                 raw_out, mem_cur = self.net(
                     x_cur,
@@ -566,16 +522,13 @@ class GlintFlowMatcher(nn.Module):
             if self.projects_once:
                 change = raw_out * gates["unlocked_f"]
             else:
-                u_p = x0 if self.cfg.frozen_tangent_bridge else x_cur
                 change = self.projector.project_velocity(
-                    raw_out, gates, u_state=u_p, solve_ctx=shared_ctx
+                    raw_out, gates, u_state=x0, solve_ctx=shared_ctx
                 )
             proj_out = self._but_nothing(change, gates)
-            if self.cfg.residual_x1_param:
-                x1_hat = x0 + proj_out
-                vel = (x1_hat - x_cur) / max(1.0 - t_scalar, 1e-5)
-                return vel, x1_hat, mem_cur
-            return proj_out, None, mem_cur
+            x1_hat = x0 + proj_out
+            vel = (x1_hat - x_cur) / max(1.0 - t_scalar, 1e-5)
+            return vel, x1_hat, mem_cur
 
         for i in range(n_steps):
             t0_f = i * dt
@@ -585,10 +538,9 @@ class GlintFlowMatcher(nn.Module):
             v0, x1_hat0, mem0 = _eval_step(x, t0, t0_f)
             mem_out = mem0
 
-            if self.cfg.residual_x1_param and is_last and solver in ("heun", "euler"):
+            if is_last and solver in ("heun", "euler"):
                 # Exact endpoint Euler step (EDM Algorithm 1): avoids t=1 singularity in 1/(1-t)
                 # and guarantees bit-exact zero-init homotopy (x1_hat0 == x0) plus exact Pi projection.
-                assert x1_hat0 is not None
                 x = x1_hat0
             elif solver == "heun" and n_steps >= 2:
                 x_pred = x + dt * v0
