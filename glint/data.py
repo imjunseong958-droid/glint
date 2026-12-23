@@ -295,6 +295,9 @@ def make_synthetic_sequence(
 
 
 LIGHT_PASSES = ("indirect_diffuse", "indirect_specular", "volume_radiance", "sss_radiance")
+# How many channels these have, and what `pack_conditioning_tensors` takes them as where a frame
+# does not say: no such light, a white surface, a material not known.
+_WHERE_UNSAID = {**{light: (3, 0.0) for light in LIGHT_PASSES}, "albedo": (3, 1.0), "pbr": (4, 0.0)}
 
 
 def _added_light(
@@ -340,6 +343,7 @@ def collate_frame_batch(samples: list[dict[str, Any]]) -> dict[str, Any]:
         "indirect_specular",
         "volume_radiance",
         "sss_radiance",
+        "albedo",
         "target_rgb",
         "footage_rgb",
         "footage_alpha",
@@ -357,11 +361,19 @@ def collate_frame_batch(samples: list[dict[str, Any]]) -> dict[str, Any]:
     for key in tensor_keys:
         if all(s.get(key) is not None for s in samples):
             out[key] = torch.cat([s[key] for s in samples], dim=0)
-        elif key in LIGHT_PASSES and any(s.get(key) is not None for s in samples):
+        elif key in _WHERE_UNSAID and any(s.get(key) is not None for s in samples):
             # A sample without the pass has none of that light. Leaving the pass out would take it
             # from the samples that have it, whose targets are lit by it.
+            channels, value = _WHERE_UNSAID[key]
             out[key] = torch.cat(
-                [torch.zeros_like(s["direct_radiance"]) if s.get(key) is None else s[key] for s in samples],
+                [
+                    s["direct_radiance"].new_full(
+                        (s["direct_radiance"].shape[0], channels, *s["direct_radiance"].shape[-2:]), value
+                    )
+                    if s.get(key) is None
+                    else s[key]
+                    for s in samples
+                ],
                 dim=0,
             )
 
@@ -627,6 +639,7 @@ class Kpb2SequenceDataset(Dataset):
             "indirect_specular": frame_tensor("indirect_specular"),
             "volume_radiance": frame_tensor("volume_radiance"),
             "sss_radiance": frame_tensor("sss_radiance"),
+            "albedo": frame_tensor("albedo"),
             "target_rgb": frame_tensor("target_rgb"),
             "footage_rgb": frame_tensor("footage_rgb"),
             "footage_alpha": frame_tensor("footage_alpha"),

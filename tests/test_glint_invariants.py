@@ -18,7 +18,12 @@ from glint.flow import GlintFlowMatcher
 from glint.kmdl import export_glint_to_kmdl, load_glint_from_kmdl
 from glint.model import pack_conditioning_tensors, warp_feature_backward
 from glint.projector import LogRadianceCodec, MetricNyquistOrthogonalProjector
-from glint.spec import GLINT_MODEL_FAMILY, GLINT_MODEL_VERSION, GlintConfig
+from glint.spec import (
+    GLINT_COND_PHYS_CHANNELS,
+    GLINT_MODEL_FAMILY,
+    GLINT_MODEL_VERSION,
+    GlintConfig,
+)
 from glint.train import TrainConfig, _safe_optimizer_step, train_glint
 
 
@@ -166,7 +171,7 @@ def test_zero_init_homotopy_and_fno_gradients_at_high_resolution() -> None:
         matcher.net.out_proj.weight.fill_(0.01)
 
     x_hi = torch.randn((1, 3, 128, 128))
-    cond_hi = torch.randn((1, 29, 128, 128))
+    cond_hi = torch.randn((1, GLINT_COND_PHYS_CHANNELS, 128, 128))
     t_hi = torch.tensor([0.5])
     mode_hi = torch.tensor([0], dtype=torch.long)
     canon_hi = torch.zeros((1, 3, 128, 128))
@@ -213,7 +218,7 @@ def test_kmdl_export_and_reload_exact_parity(tmp_path: Path) -> None:
     m2.net.load_state_dict(sd2, strict=True)
 
     x = torch.randn((1, 3, 32, 32))
-    cond = torch.randn((1, 29, 32, 32))
+    cond = torch.randn((1, GLINT_COND_PHYS_CHANNELS, 32, 32))
     t = torch.tensor([0.3])
     mid = torch.tensor([0], dtype=torch.long)
     v1, mem1 = m1.net(x, t, cond, mid)
@@ -976,7 +981,7 @@ def test_fno_full_mode_gradient_coverage_and_resolution_warning() -> None:
         matcher.net.out_proj.weight.normal_(0.0, 0.02)
 
     x = torch.randn((1, 3, 128, 128))
-    cond = torch.randn((1, 29, 128, 128))
+    cond = torch.randn((1, GLINT_COND_PHYS_CHANNELS, 128, 128))
     t = torch.tensor([0.5])
     mid = torch.tensor([0], dtype=torch.long)
     out, _ = matcher.net(x, t, cond, mid)
@@ -1928,7 +1933,7 @@ def test_channels_last_4d_fno_autocast_and_triton_fallback(
 
     # Forward + backward with channels_last inputs + autocast produce finite outputs & gradients.
     x_t = torch.randn((2, 3, 64, 64)).to(memory_format=torch.channels_last)
-    cond = torch.randn((2, 29, 64, 64)).to(memory_format=torch.channels_last)
+    cond = torch.randn((2, GLINT_COND_PHYS_CHANNELS, 64, 64)).to(memory_format=torch.channels_last)
     t = torch.tensor([0.25, 0.75])
     mode_id = torch.tensor([0, 1], dtype=torch.long)
     with torch.amp.autocast(device_type="cpu", dtype=torch.bfloat16):
@@ -2017,7 +2022,7 @@ def _ddp_subgraph_compile_worker(rank: int, world_size: int, port: int, results_
             ddp_net.zero_grad(set_to_none=True)
             g = torch.Generator().manual_seed(1000 + rank * 97 + step_i)
             x_t = torch.randn((4, 3, 32, 32), generator=g)
-            cond = torch.randn((4, 29, 32, 32), generator=g)
+            cond = torch.randn((4, GLINT_COND_PHYS_CHANNELS, 32, 32), generator=g)
             t = torch.full((4,), 0.2 + 0.15 * step_i)
             mode_id = torch.zeros((4,), dtype=torch.long)
             canon = torch.randn((4, 3, 32, 32), generator=g) * 0.2
@@ -2111,7 +2116,7 @@ def test_subgraph_compile_zero_recompiles_sm_gate_and_torch_caches(
             net_eager.zero_grad(set_to_none=True)
             net_comp.zero_grad(set_to_none=True)
             x_t = torch.randn((4, 3, 32, 32))
-            cond = torch.randn((4, 29, 32, 32))
+            cond = torch.randn((4, GLINT_COND_PHYS_CHANNELS, 32, 32))
             t = torch.linspace(0.1, 0.9, 4)
             mode_id = torch.tensor([0, 1, 0, 2], dtype=torch.long)
             canon = torch.randn((4, 3, 32, 32)) * 0.2
@@ -2357,7 +2362,7 @@ def test_phase1_mem_head_neumann_fno_loss_balance_and_best_val_selection(
     assert float(matcher.net.mem_head.bias.abs().max().item()) == 0.0
 
     x = torch.randn((2, 3, 24, 24))
-    cond = torch.randn((2, 29, 24, 24))
+    cond = torch.randn((2, GLINT_COND_PHYS_CHANNELS, 24, 24))
     t_val = torch.tensor([0.0, 0.5])
     mid = torch.zeros((2,), dtype=torch.long)
     with torch.no_grad():
@@ -2814,3 +2819,62 @@ def test_each_scored_frame_has_its_own_empty_places() -> None:
     second = _prepare_step_inputs(matcher, frame(6), torch.device("cpu"), cached_gates=first)[3]
     assert int(first["nothing"].sum()) == 48 and int(second["nothing"].sum()) == 16
     assert float(first["open"]) == 0.75 and float(second["open"]) == 0.25
+
+
+def test_an_error_of_the_light_is_one_change_across_any_texture() -> None:
+    from glint.model import light_on_surface, light_that_came
+
+    torch.manual_seed(2)
+    albedo = torch.rand(1, 3, 32, 32)
+    albedo[..., :4] = 0.0  # Some of it sends nothing on.
+    rest = torch.rand(1, 3, 32, 32)
+    came, change = 0.7, 0.3
+    really = math.expm1(math.log1p(came) + change)
+    base = LogRadianceCodec.encode(rest + albedo * came)
+    changed = light_on_surface(torch.full_like(albedo, change), base, albedo * came, albedo)
+    assert torch.allclose(base + changed, LogRadianceCodec.encode(rest + albedo * really), atol=1e-6)
+    assert float(changed[..., :4].abs().max()) == 0.0
+    # Nothing changes nothing, and what the net may say at its worst is a number.
+    assert not light_on_surface(torch.zeros_like(albedo), base, albedo * came, albedo).any()
+    white = torch.ones(1, 3, 2, 2)
+    for worst in (-1e4, 1e4):
+        said = torch.full_like(white, worst, requires_grad=True)
+        made = light_on_surface(said, LogRadianceCodec.encode(white), white, white)
+        made.sum().backward()
+        assert torch.isfinite(made).all() and torch.isfinite(said.grad).all()
+    # The light is found again through the texture, and from beside it where nothing says.
+    found = light_that_came(albedo * came, albedo)
+    assert torch.allclose(found, torch.full_like(found, came), rtol=0.02)
+
+
+def test_the_net_is_told_the_surface_and_one_from_before_is_not() -> None:
+    from dataclasses import replace
+
+    from glint.data import collate_frame_batch
+
+    torch.manual_seed(4)
+    light = torch.rand(1, 3, 16, 16)
+    albedo, pbr = torch.rand(1, 3, 16, 16), torch.rand(1, 4, 16, 16)
+    pbr[..., :2] = float("nan")  # No surface.
+    base = LogRadianceCodec.encode(2.0 * light)
+    bare = pack_conditioning_tensors(base, indirect_diffuse=light)
+    told = pack_conditioning_tensors(base, indirect_diffuse=light, albedo=albedo, pbr=pbr)
+    assert bare.shape == told.shape == (1, GLINT_COND_PHYS_CHANNELS, 16, 16) and told.isfinite().all()
+    now = GlintConfig.sized(8)
+    before = GlintConfig.from_dict({k: v for k, v in now.to_dict().items() if k != "surface_light"})
+    assert before == replace(now, surface_light=False)
+    asked = (torch.zeros(1), torch.zeros(1, dtype=torch.long))
+    for cfg, same in ((now, False), (before, True)):
+        net = GlintFlowMatcher(cfg).net
+        torch.nn.init.normal_(net.out_proj.weight, std=0.05)
+        with torch.no_grad():
+            one, two = (net(base, asked[0], cond, asked[1])[0] for cond in (bare, told))
+        assert one.shape == base.shape and torch.equal(one, two) is same
+
+    # Beside a frame that says its surfaces, one that does not is as it is alone.
+    plain = {"direct_radiance": light, "indirect_diffuse": light, "mode_id": torch.zeros(1).long()}
+    both = collate_frame_batch([plain, {**plain, "albedo": albedo, "pbr": pbr}])
+    packed = pack_conditioning_tensors(
+        base.expand(2, -1, -1, -1), **{k: both[k] for k in ("indirect_diffuse", "albedo", "pbr")}
+    )
+    assert torch.allclose(packed, torch.cat([bare, told]))

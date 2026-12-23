@@ -7,7 +7,8 @@ the camera is. A share of them has no walls: things on open ground under a sun a
 Between them they have every light Kerf sends a model, since a net does with a pass it never saw
 whatever its untrained weights do: all have a light of `kind=bounce`, without which Kerf sends no
 indirect light; some things are metal, some give off light, some are lit from inside (`subsurface`),
-and some stand in smoke (a `.kvdb` file beside the document), thin to deep.
+and some stand in smoke (a `.kvdb` file beside the document), thin to deep. Some boxes and walls
+have a pattern on them (a `.glb` file each), so that a net learns to tell a surface from its light.
 
 Over more frames than one the camera goes a little sideways, some things and lamps move, and some
 lights brighten or dim, so that a net learns when what it remembers is still true.
@@ -19,14 +20,17 @@ from __future__ import annotations
 
 from array import array
 import colorsys
+import json
 import math
 from pathlib import Path
 import random
 import struct
 import sys
+import zlib
 
 FLOOR = 0.425  # Where things stand, in frame heights below the middle; y goes down.
 GLOSS = (1, 1, 0.8, 0.5, 0.25)
+PATTERNED = 0.35  # Of the boxes and walls.
 SMOKE = "smoke.kvdb"
 SMOKE_ACROSS = 24  # Voxels along each side of a puff, three of `.kvdb`'s blocks.
 
@@ -108,6 +112,86 @@ def smoke_file(seed: int) -> bytes:
     return head + grid + b"".join(tiles)
 
 
+def _pattern(rng: random.Random, across: int = 64) -> bytes:
+    """A picture that repeats, as a PNG: checks, stripes, spots or speckle, of two colours."""
+    kind = rng.choice(("checks", "stripes", "spots", "speckle"))
+    many = rng.choice((1, 2, 4))
+    ink, ground = (bytes.fromhex(_color(rng, value=(0.03, 0.95))[1:]) for _ in range(2))
+
+    def inked(x: int, y: int) -> bool:
+        u, v = x * many / across % 1.0, y * many / across % 1.0
+        if kind == "checks":
+            return (u < 0.5) != (v < 0.5)
+        if kind == "stripes":
+            return u < 0.4
+        if kind == "spots":
+            return (u - 0.5) ** 2 + (v - 0.5) ** 2 < 0.09
+        return rng.random() < 0.4
+
+    rows = b"".join(
+        b"\0" + b"".join(ink if inked(x, y) else ground for x in range(across)) for y in range(across)
+    )
+
+    def chunk(name: bytes, data: bytes) -> bytes:
+        return struct.pack(">I", len(data)) + name + data + struct.pack(">I", zlib.crc32(name + data))
+
+    head = struct.pack(">2I5B", across, across, 8, 2, 0, 0, 0)
+    ends = (chunk(b"IHDR", head), chunk(b"IDAT", zlib.compress(rows, 9)), chunk(b"IEND", b""))
+    return b"\x89PNG\r\n\x1a\n" + b"".join(ends)
+
+
+def patterned_box(size: tuple[float, float, float], picture: bytes, tile: float) -> bytes:
+    """A box as a `.glb` file, `picture` on each side of it once every `tile` frame heights."""
+    places, normals, on_picture = (array("f") for _ in range(3))
+    corners = array("H")
+    for axis in range(3):
+        for side in (-1.0, 1.0):
+            # Three axes in this order turn the way the outside is seen to.
+            a, b = (axis + 1) % 3, (axis + 2) % 3
+            first = len(places) // 3
+            for s, t in ((-side, -1.0), (side, -1.0), (side, 1.0), (-side, 1.0)):
+                at, out = [0.0] * 3, [0.0] * 3
+                at[axis], at[a], at[b] = side * size[axis] / 2, s * size[a] / 2, t * size[b] / 2
+                out[axis] = side
+                places.extend(at)
+                normals.extend(out)
+                on_picture.extend(((s + 1) * size[a] / 2 / tile, (t + 1) * size[b] / 2 / tile))
+            corners.extend(first + corner for corner in (0, 1, 2, 0, 2, 3))
+    if sys.byteorder == "big":
+        for numbers in (places, normals, on_picture, corners):
+            numbers.byteswap()
+    parts = [places.tobytes(), normals.tobytes(), on_picture.tobytes(), corners.tobytes(), picture]
+    views, data = [], b""
+    for part in parts:
+        views.append({"buffer": 0, "byteOffset": len(data), "byteLength": len(part)})
+        data += part + b"\0" * (-len(part) % 4)
+    most = [side / 2 for side in size]
+    kinds = ((5126, 24, "VEC3"), (5126, 24, "VEC3"), (5126, 24, "VEC2"), (5123, 36, "SCALAR"))
+    numbers = [
+        {"bufferView": view, "componentType": of, "count": count, "type": kind}
+        for view, (of, count, kind) in enumerate(kinds)
+    ]
+    numbers[0] |= {"min": [-side for side in most], "max": most}
+    attributes = {"POSITION": 0, "NORMAL": 1, "TEXCOORD_0": 2}
+    said = {
+        "asset": {"version": "2.0"},
+        "scene": 0,
+        "scenes": [{"nodes": [0]}],
+        "nodes": [{"mesh": 0}],
+        "meshes": [{"primitives": [{"attributes": attributes, "indices": 3, "material": 0}]}],
+        "materials": [{"pbrMetallicRoughness": {"baseColorTexture": {"index": 0}, "metallicFactor": 0}}],
+        "textures": [{"source": 0}],
+        "images": [{"bufferView": 4, "mimeType": "image/png"}],
+        "accessors": numbers,
+        "bufferViews": views,
+        "buffers": [{"byteLength": len(data)}],
+    }
+    text = json.dumps(said).encode()
+    text += b" " * (-len(text) % 4)
+    chunks = struct.pack("<I4s", len(text), b"JSON") + text + struct.pack("<I4s", len(data), b"BIN\0") + data
+    return struct.pack("<4s2I", b"glTF", 2, 12 + len(chunks)) + chunks
+
+
 class _Scene:
     def __init__(self, seed: int, frames: int) -> None:
         self.rng = random.Random(seed)
@@ -115,6 +199,19 @@ class _Scene:
         self.changes = random.Random(f"changes {seed}")
         self.frames = frames
         self.lines: list[str] = []
+        # So are the patterns, and a room is the same room with them or without.
+        self.patterns = random.Random(f"patterns {seed}")
+        self.files: dict[str, bytes] = {}
+
+    def shape(self, name: str, size: tuple[float, float, float], color: str) -> str:
+        """A box of `color`, or now and then one with a pattern on it, which is a file."""
+        width, height, length = size
+        if self.patterns.random() >= PATTERNED:
+            return f"kind=box width={width:.3f} height={height:.3f} length={length:.3f} color={color}"
+        file = f"{name}.glb"
+        tile = self.patterns.uniform(0.1, 0.5)
+        self.files[file] = patterned_box(size, _pattern(self.patterns), tile)
+        return f'file="{file}" height={height:.3f} unlit=false'
 
     def clip(self, name: str, fx: str, settings: str) -> None:
         self.lines += [
@@ -130,13 +227,8 @@ class _Scene:
         return f"{start:.3f}"
 
     def box(self, name: str, size: tuple[float, float, float], at: str, color: str) -> None:
-        width, height, length = size
-        self.clip(
-            name,
-            "mesh",
-            f"kind=box roughness={self.rng.choice(GLOSS)} width={width:.3f} height={height:.3f} "
-            f"length={length:.3f} {at} color={color}",
-        )
+        made = self.shape(name, size, color)
+        self.clip(name, "mesh", f"{made} roughness={self.rng.choice(GLOSS)} {at}")
 
     def things(
         self, count: int, sides: tuple[float, float], x: float, z: tuple[float, float]
@@ -148,14 +240,16 @@ class _Scene:
                 height = length = width
             left = self.rng.uniform(-x, x)
             along = self.over(0.3, left, left + self.changes.uniform(-0.02, 0.02) * self.frames)
-            self.clip(
-                f"thing{i}",
-                "mesh",
-                f"kind={kind} width={width:.3f} height={height:.3f} length={length:.3f} "
+            set_down = (
                 f"x={along} y={FLOOR - height / 2:.3f} "
                 f"z={self.rng.uniform(*z):.3f} rotate_y={self.rng.uniform(0, 90):.0f} "
-                f"{_material(self.rng)} color={_color(self.rng)}",
+                f"{_material(self.rng)}"
             )
+            color, size = _color(self.rng), (width, height, length)
+            made = f"kind={kind} width={width:.3f} height={height:.3f} length={length:.3f} color={color}"
+            if kind == "box":
+                made = self.shape(f"thing{i}", size, color)
+            self.clip(f"thing{i}", "mesh", f"{made} {set_down}")
 
     def light(self, low: float, high: float) -> str:
         """How strong a light is, sometimes brightening or dimming: what is remembered grows old."""
@@ -229,6 +323,13 @@ def room_document(
     seed: int, *, frames: int = 1, size: tuple[int, int] = (256, 144), open_share: float = 0.25
 ) -> str:
     """The text of one document, `frames` frames long; with a chance of `open_share`, without walls."""
+    return _room(seed, frames, size, open_share)[0]
+
+
+def _room(
+    seed: int, frames: int, size: tuple[int, int], open_share: float
+) -> tuple[str, dict[str, bytes]]:
+    """A document, and the files it asks for beside it."""
     scene = _Scene(int(seed), max(1, int(frames)))
     if scene.rng.random() < open_share:
         _open_ground(scene)
@@ -240,7 +341,10 @@ def room_document(
         f'project name="room {int(seed)}"',
         f"sequence s1 rate=24 size={int(size[0])}x{int(size[1])} audio=48000",
     ]
-    return "\n".join(head + scene.lines) + "\n"
+    text = "\n".join(head + scene.lines) + "\n"
+    if SMOKE in text:
+        scene.files[SMOKE] = smoke_file(int(seed))
+    return text, scene.files
 
 
 def write_rooms(
@@ -257,9 +361,9 @@ def write_rooms(
     for one in range(int(seed), int(seed) + int(count)):
         path = Path(out_dir) / f"room{one:06d}" / "project.kerf"
         path.parent.mkdir(parents=True, exist_ok=True)
-        document = room_document(one, frames=frames, size=size, open_share=open_share)
+        document, files = _room(one, frames, size, open_share)
         path.write_text(document, encoding="utf-8")
-        if SMOKE in document:
-            (path.parent / SMOKE).write_bytes(smoke_file(one))
+        for name, data in files.items():
+            (path.parent / name).write_bytes(data)
         written.append(path)
     return written

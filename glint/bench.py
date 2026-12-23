@@ -332,7 +332,11 @@ def quality(
         scenes = Kpb2SequenceDataset(list(files))
         for at, file in enumerate(files):
             scene = scenes[at]
-            normals = [None if f.get("normals_cam") is None else _picture(f["normals_cam"]) for f in scene]
+            colours, normals = (
+                [None if f.get(name) is None else _picture(f[name]) for f in scene]
+                for name in ("albedo", "normals_cam")
+            )
+            surfaces = list(zip(colours, normals))
             made: dict[str, list[np.ndarray]] = {}
             for model, adapter in adapters.items():
                 kept = _made_by(adapter, scene)
@@ -340,12 +344,12 @@ def quality(
                 made[model] = kept["model"]
             target = kept["target"]
             if oidn:
-                made["Engine + OIDN"] = [metrics.denoised(f, None, n) for f, n in zip(made["Engine"], normals)]
+                made["Engine + OIDN"] = [metrics.denoised(f, *of) for f, of in zip(made["Engine"], surfaces)]
             for few, by_name in (traced or {}).items():
                 noisy = [_picture(f["target_rgb"]) for f in Kpb2SequenceDataset([by_name[Path(file).name]])[0]]
                 made[few] = noisy
                 if oidn:
-                    made[f"{few} + OIDN"] = [metrics.denoised(f, None, n) for f, n in zip(noisy, normals)]
+                    made[f"{few} + OIDN"] = [metrics.denoised(f, *of) for f, of in zip(noisy, surfaces)]
             for method, pictures in made.items():
                 scores[method].append(metrics.compare_sequence(target, pictures))
             frames.append({"Target": target[:1], **{method: pictures[:1] for method, pictures in made.items()}})

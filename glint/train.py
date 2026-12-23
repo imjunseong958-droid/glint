@@ -513,6 +513,7 @@ def _prepare_step_inputs(
         indirect_specular=opt("indirect_specular"),
         volume_radiance=opt("volume_radiance"),
         sss_radiance=opt("sss_radiance"),
+        albedo=opt("albedo"),
         normals_cam=opt("normals_cam"),
         depth=opt("depth"),
         pbr=opt("pbr"),

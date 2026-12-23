@@ -232,6 +232,7 @@ class GlintPosteriorAdapter:
         ind_spec_t = self._decode_tensor(tensors, "indirect_specular", height, width, 3)
         vol_t = self._decode_tensor(tensors, "volume_radiance", height, width, 3)
         sss_t = self._decode_tensor(tensors, "sss_radiance", height, width, 3)
+        albedo_t = self._decode_tensor(tensors, "albedo", height, width, 3)
         footage_t = self._decode_tensor(tensors, "footage_rgb", height, width, 3)
         alpha_t = self._decode_tensor(tensors, "footage_alpha", height, width, 1)
         normals_t = self._decode_tensor(tensors, "normals_cam", height, width, 3)
@@ -301,6 +302,7 @@ class GlintPosteriorAdapter:
             indirect_specular=ind_spec_t,
             volume_radiance=vol_t,
             sss_radiance=sss_t,
+            albedo=albedo_t,
             normals_cam=normals_t,
             depth=depth_t,
             pbr=pbr_t,
