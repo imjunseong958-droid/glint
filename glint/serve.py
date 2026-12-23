@@ -33,7 +33,7 @@ import numpy as np
 import torch
 
 from glint import kpb2
-from glint.baseline import compute_metric_nyquist_base, nothing_drawn, observed_with_light
+from glint.baseline import compute_metric_nyquist_base, nothing_drawn, observed_with_light, open_share
 from glint.canonical_ref import PairedRefTensor
 from glint.data import effective_policy, is_precision_weighted_anisotropy, normalize_anisotropy_by_precision
 from glint.flow import GlintFlowMatcher
@@ -143,6 +143,7 @@ class GlintPosteriorAdapter:
                 "dual_woodbury_proj": self.cfg.dual_woodbury_proj,
                 "frozen_tangent_bridge": self.cfg.frozen_tangent_bridge,
                 "gn_retract_steps": self.cfg.gn_retract_steps,
+                "trust": list(self.cfg.trust),
             },
         }
 
@@ -231,6 +232,7 @@ class GlintPosteriorAdapter:
         ind_spec_t = self._decode_tensor(tensors, "indirect_specular", height, width, 3)
         vol_t = self._decode_tensor(tensors, "volume_radiance", height, width, 3)
         sss_t = self._decode_tensor(tensors, "sss_radiance", height, width, 3)
+        albedo_t = self._decode_tensor(tensors, "albedo", height, width, 3)
         footage_t = self._decode_tensor(tensors, "footage_rgb", height, width, 3)
         alpha_t = self._decode_tensor(tensors, "footage_alpha", height, width, 1)
         normals_t = self._decode_tensor(tensors, "normals_cam", height, width, 3)
@@ -284,6 +286,7 @@ class GlintPosteriorAdapter:
             harmonize_delta_on_observed=harmonize_obs,
             y_obs_already_filtered=obs_filtered,
         )
+        gates["open"] = open_share(depth_t)
         gates["nothing"] = nothing_drawn(
             l_init_t,
             depth_t,
@@ -299,6 +302,7 @@ class GlintPosteriorAdapter:
             indirect_specular=ind_spec_t,
             volume_radiance=vol_t,
             sss_radiance=sss_t,
+            albedo=albedo_t,
             normals_cam=normals_t,
             depth=depth_t,
             pbr=pbr_t,

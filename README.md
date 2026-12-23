@@ -16,6 +16,11 @@ In Industrial Kerf's 3-layer stack, Layer 1 (`ZeroModel + Radiance Cascades`) an
 2. **Stochastic Null-Space $x_1$-Residual Flow + Lagrangian Noise Transport + 1-Step Gauss–Newton Retraction**:
    - Initializes $z_0 = x_0 + \sigma_0 \varepsilon_0$ from the Frozen-Tangent Perturb-and-MAP Dual sampler $\varepsilon_0 = \tilde{\eta}_1 - A^\top S^{-1}(A \tilde{\eta}_1 - \eta_2)$ ($\operatorname{Cov}(\varepsilon_0) = H(x_0)^{-1}$) and predicts the projected clean residual $\hat{\Delta}_\theta \in \operatorname{Range}(\Pi)$ with induced ODE velocity $v_\theta = (x_0 + \hat{\Delta}_\theta - x_t)/(1 - t)$ — preserving bit-exact step-0 homotopy ($\hat{\Delta}_\theta \equiv 0 \Rightarrow x(1) = x_0$) while enabling multimodal high-frequency synthesis in $\ker(L_G)$ with Logit-Normal time sampling, active-masked multi-scale Haar wavelet detail/energy loss, coupled ReFlow distillation, and variance-preserving Lagrangian motion-warped noise across video frames.
    - Applies a single post-ODE Gauss–Newton retraction $\Delta u = -A^\top S(u_{\text{pred}})^{-1} r$ onto the nonlinear linear-HDR observation manifold $L_G \phi^{-1}(u) = y_{\text{obs}}$, eliminating 2nd-order curvature drift while staying strictly orthogonal to the high-frequency sub-Nyquist detail subspace.
+   - **Trains without a solve.** $\Pi$ is linear and, held at $x_0$, a function of what the net is given, so $\Pi\,\mathbb{E}[x_1 - x_0 \mid \cdot] = \mathbb{E}[\Pi (x_1 - x_0) \mid \cdot]$: the net learns $x_1 - x_0$ itself, and only what is served is projected, once, however many steps it is sampled in. Its noise is then $\tilde{\eta} - c\,L_G \tilde{\eta}$, one smoothing: a flow may start from any law, if it is sampled from the one it was trained from.
+   - **Learns the mean of the light.** The loss is $e^d - d - 1$ of the log light $d$ a target has over what was made, the Itakura–Saito divergence of $1 + L$. A path-traced target is right in its mean; the square of $d$ is least at the mean of the logarithm, which is darker the noisier the target. This holds in full where the net sees no part of the target ($t = 0$), and up to light $e^2$ times what is made.
+   - **Corrects the light, not the paint.** A pixel is $L = \rho E + S$: the light $E$ that came to a surface, by the share $\rho$ it sends on every way (Kerf's `albedo`), and the rest. The net is shown $\log(1 + E)$, which no texture is in, and says two changes: $d$ of that light, and one of all else. The first changes the picture by exactly $\log(1 + g(e^d - 1))$ with $g = (\rho + \rho E)/(1 + L) \in [0, 1]$, where $\rho E$ is `indirect_diffuse` and `sss_radiance`, so nothing is divided by a colour that may be black. A wrong light on a checkered wall is then one smooth $d$, where before it was a change as fine as the checks. A surface whose colour nobody said is taken as white.
+   - **Is trusted as far as it was right.** At the end of training, how much of the net's change to serve is solved for by least squares on the held-out scenes, once for what is all surfaces and once for what is all open sky, each from 0 (the engine's own picture) to 1. The squared error is convex, so on those scenes it is no more than the engine's or the net's; it is kept if the light that is off is less too. On other scenes nothing is promised. `trust` in the report and the file.
+   - A file from before these says so and is served as it was trained.
 3. **Canonical-Space 3D Reference Cross-Attention + Resolution-Agnostic Factorized Group-AFNO**:
    Consumes Posterior v2 `paired_refs` (`ref_rgb`, `ref_canonical_xyz`, `ref_mask`) at `1/4` scale in $O(HW \cdot M)$, mixes global context at `1/8` scale via Factorized Group-AFNO in $O(HW \log(H + W))$ across arbitrary resolutions (`64²` to `4K`, trained at `256×256` on CUDA so all 16 Base spectral modes receive full gradients), and zero-initializes `out_proj` for bit-exact step-0 homotopy (`E_obs = 0`).
 
@@ -27,8 +32,8 @@ GLINT has one shape in two sizes. An idea is tried and measured on the **researc
 
 | Model | `width x depth` | Parameters | FP16 size | Work at 1080p, one evaluation |
 |---|---|---:|---:|---:|
-| `research` | `24x1` | 880,264 | 1.68 MB | 167 GMAC |
-| `scaled` | `96x2` | 21,824,788 | 41.63 MB | 4,336 GMAC |
+| `research` | `24x1` | 882,211 | 1.68 MB | 171 GMAC |
+| `scaled` | `96x2` | 21,832,567 | 41.64 MB | 4,352 GMAC |
 
 Any other size is `--preset <width>x<depth>`. The size of `scaled` is a starting point, not a measured best: no GPU run has chosen it yet. `glint study` is how to choose it. It trains each size on the same files for as long, scores each on scenes it was not trained on, and says what share of the error twice the parameters take off:
 
@@ -68,13 +73,13 @@ pytest -v
 # Run quantitative mathematical, sunlit HDR passband, & GN retraction benchmarks
 glint benchmark --size 48
 
-# Random rooms with every light Kerf sends, a quarter of them open ground under a sun; projects of
-# your own can go beside them
+# Random rooms with every light Kerf sends, a quarter of them open ground under a sun, and patterns
+# on some of the walls and boxes; projects of your own can go beside them
 glint make-rooms --out-dir ./rooms --count 400 --frames 8
 
 # The data to train on: what a live Kerf session sends the model, and a path-traced target beside
 # it. The Kerf that makes it is to be the one the model will serve:
-# files from before industrial-kerf#880 have no motion_bwd, and are to be made again
+# files from before it sent `albedo` and `pbr` teach nothing of surfaces, and are to be made again
 kerf posterior dataset rooms/* --each 8 --scale 0.5 --target across=2,paths=16 -o kerf_kpb2
 
 # Pictures, for texture and footage: CC0 linear HDRIs + PBR albedo textures via keyless public APIs
@@ -90,7 +95,7 @@ glint serve --data /tmp/glint-data --listen 127.0.0.1:8191 --kmdl glint_research
 
 Once the research model says the data is right, `--preset scaled` trains the large one the same way.
 
-**What to train on.** Kerf's files teach light. Pictures teach texture and footage, not light: a picture is its own target and its own light, cut out of a panorama, so the net never sees a scene's reflected light, normals, depth or materials. Mean error against a path-traced target, as a share of its light, on Kerf scenes no net was trained on (the research model, 800 stage-1 steps in all, one frame a scene, 128×72, CPU; two numbers are two seeds):
+**What to train on.** Kerf's files teach light. Pictures teach texture and footage, not light: a picture is its own target and its own light, cut out of a panorama, so the net never sees a scene's reflected light, normals, depth or materials. These numbers are from before the net knew surfaces (`surface_light`), on rooms without patterns. Mean error against a path-traced target, as a share of its light, on Kerf scenes no net was trained on (the research model, 800 stage-1 steps in all, one frame a scene, 128×72, CPU; two numbers are two seeds):
 
 | Trained on | 24 rooms | 40 with every light | 10 under a sky |
 |---|---|---|---|
@@ -103,7 +108,7 @@ Once the research model says the data is right, `--preset scaled` trains the lar
 | Both at once, 7 batches of 10 from Kerf's 440 | 3.84%, 3.88% | 3.53%, 3.59% | 3.12%, 3.21% |
 
 - **Pictures first, not both at once.** Mixed in, they spoil the light most. Before Kerf's files they cost little, and nothing where there are few of those. For light alone, leave them out.
-- **Targets have to be clean: `paths=16`, not `paths=4`.** In 800 steps they teach alike. In 2,400 a net learns the noise of `paths=4` as if it were texture, and makes some of its own: 160 rooms at `paths=4` then leave it at 3.90% and 3.92% as served, against 3.52% and 3.51% at `paths=16`. The table was scored without the noise a served model starts from, which hides this; `glint study` and `glint bench` score with it.
+- **Targets have to be clean: `paths=16`, not `paths=4`.** In 800 steps they teach alike. In 2,400 a net learns the noise of `paths=4` as if it were texture, and makes some of its own: 160 rooms at `paths=4` then leave it at 3.90% and 3.92% as served, against 3.52% and 3.51% at `paths=16`. This was measured with the loss from before `mean_light_loss`. The table was scored without the noise a served model starts from, which hides this; `glint study` and `glint bench` score with it.
 - **Every light has to be there.** Trained on rooms without smoke or skin, a net is worse than the engine where those are: 4.46% and 4.52% of the light there, against the engine's 4.13%. With them it is 3.70% and 4.11%.
 - **Size does not show in so short a run.** 0.4, 0.9 and 3.5 million parameters came within 0.1% of each other.
 

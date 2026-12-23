@@ -30,7 +30,7 @@ GLINT_MODES: tuple[str, ...] = (
 )
 MODE_TO_ID: dict[str, int] = {name: idx for idx, name in enumerate(GLINT_MODES)}
 
-# Exact Stream A + Stream B physical conditioning channel layout (32 channels = 3 x_t + 29 cond_phys).
+# Exact Stream A + Stream B physical conditioning channel layout (38 channels = 3 x_t + 35 cond_phys).
 #   - x_t:              3  (current signed log-radiance state u_t)
 #   - base_log_rgb:     3  (deterministic physical + Metric-Nyquist Kalman base phi(L_init))
 #   - indirect_diffuse: 3  (Layer 1 Split RC diffuse GI in log-radiance)
@@ -39,15 +39,19 @@ MODE_TO_ID: dict[str, int] = {name: idx for idx, name in enumerate(GLINT_MODES)}
 #   - sss_radiance:     3  (Layer 2 GEODE Screened-Poisson Mesh SSS in log-radiance)
 #   - normals_cam:      3  (unit camera-space surface normals)
 #   - depth_log:        1  (log1p(depth_m), 0 where infinite/invalid)
-#   - pbr:              4  (roughness, metallic, ao, emissive)
+#   - pbr:              4  (roughness, metallic, ao, log1p(emissive))
 #   - disocclusion:     1  ([0, 1] newly uncovered mask)
 #   - m_obs:            1  (free-generation weight tau / (Lambda + tau), 0 on hard-locked pixels)
 #   - log_lam_max:      1  (log1p(lambda_max) of pullback metric G = J^T J)
 #   - log_lam_min:      1  (log1p(lambda_min) of pullback metric G = J^T J)
 #   - orient_cos2t:     1  (rotation-invariant cos(2*theta) of principal eigenvector u_max)
 #   - orient_sin2t:     1  (rotation-invariant sin(2*theta) of principal eigenvector u_max)
-GLINT_COND_PHYS_CHANNELS = 29
-GLINT_IN_PHYS_CHANNELS = 3 + GLINT_COND_PHYS_CHANNELS  # 32
+#   - albedo:           3  (diffuse reflectance, 1 where nobody said)
+#   - light_log:        3  (log1p of the diffuse light that came to the surface: no texture is in it)
+# A net without `surface_light` has the first 29 alone, and no pbr in them.
+GLINT_COND_PHYS_CHANNELS = 35
+GLINT_COND_BEFORE_SURFACES = 29
+GLINT_IN_PHYS_CHANNELS = 3 + GLINT_COND_PHYS_CHANNELS  # 38
 
 # Posterior v2 tensor requirements matching `kerf_generate_api::posterior::CATALOG`.
 GLINT_REQUIRED_TENSORS: tuple[str, ...] = ("direct_radiance",)
@@ -56,6 +60,7 @@ GLINT_OPTIONAL_TENSORS: tuple[str, ...] = (
     "indirect_specular",
     "volume_radiance",
     "sss_radiance",
+    "albedo",
     "footage_rgb",
     "footage_alpha",
     "normals_cam",
@@ -106,6 +111,16 @@ class GlintConfig:
     init_noise_sigma: float = 0.06  # Stochastic null-space initial noise std in H(x_0)^{-1}
     residual_x1_param: bool = True  # Predict clean residual in Range(Pi) -> exact zero-init homotopy + multimodal sampling
     logit_normal_time: bool = True  # Logit-Normal(0, 1) + t=0 endpoint training time sampling
+    # Train on the correction itself and project once, on what is served. False in files from before.
+    project_once: bool = False
+    # Seek the mean of the light, not of its logarithm. False in files from before.
+    mean_light_loss: bool = False
+    # Know the surface's colour and material, and change the light on it apart from it
+    # (`glint.model.light_on_surface`). False in files from before.
+    surface_light: bool = False
+    # How much of the net's change is served: where the frame is all surfaces, and where it is all
+    # open sky. Between the two it is between them (`glint.train.trust_in`).
+    trust: tuple[float, float] = (1.0, 1.0)
     wavelet_loss_weight: float = 0.04  # Exposure-adaptive multi-scale Haar detail + local energy loss weight
     sampler_method: str = "heun"
     use_canonical_refs: bool = True
@@ -131,6 +146,9 @@ class GlintConfig:
             max_ref_tokens=64,
             nfe_steps=2,
             proj_cg_iters=8,
+            project_once=True,
+            mean_light_loss=True,
+            surface_light=True,
         )
 
     @classmethod
@@ -166,4 +184,7 @@ class GlintConfig:
     def from_dict(cls, raw: dict[str, Any]) -> "GlintConfig":
         known = cls().__dict__.keys()
         filtered = {k: v for k, v in raw.items() if k in known}
+        if "trust" in filtered:
+            walled, open_sky = filtered["trust"]
+            filtered["trust"] = (float(walled), float(open_sky))
         return cls(**filtered)

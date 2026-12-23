@@ -23,7 +23,12 @@ import torch.nn.functional as F
 
 from glint.canonical_ref import CanonicalRefFusion, PairedRefTensor
 from glint.projector import LogRadianceCodec
-from glint.spec import GLINT_IN_PHYS_CHANNELS, GLINT_MODES, GlintConfig
+from glint.spec import (
+    GLINT_COND_BEFORE_SURFACES,
+    GLINT_COND_PHYS_CHANNELS,
+    GLINT_MODES,
+    GlintConfig,
+)
 
 
 _WARP_GRID_CACHE: dict[tuple[int, int, torch.device, torch.dtype], tuple[torch.Tensor, torch.Tensor]] = {}
@@ -287,6 +292,44 @@ class SpectralFnoBlock2d(nn.Module):
         return x + F.silu(spec + bypass_out)
 
 
+# Where a surface sends on less than about this much, its light is told by those around it.
+_DARK = 0.02
+_BASE, _DIFFUSE, _INSIDE, _PBR = slice(0, 3), slice(3, 6), slice(12, 15), slice(19, 23)
+_ALBEDO = slice(GLINT_COND_BEFORE_SURFACES, GLINT_COND_BEFORE_SURFACES + 3)
+
+
+def light_that_came(sent: torch.Tensor, albedo: torch.Tensor) -> torch.Tensor:
+    """The light that came to each pixel's surfaces, of what they `sent` on every way.
+
+    That is `sent` over `albedo`: `indirect_diffuse`, and `sss_radiance` of those lit from inside.
+
+    A black surface does not say what came to it. The nearer a surface is to black, the more it is
+    given the light of the 9x9 pixels about it: all they sent on over all they would send on.
+    """
+    sent = torch.clamp(torch.nan_to_num(sent, nan=0.0, posinf=1e4, neginf=0.0), min=0.0)
+    around = F.avg_pool2d(torch.cat([sent, albedo], dim=1), 9, stride=1, padding=4)
+    near = around[:, :3] / (around[:, 3:] + 1e-4)
+    return (sent + _DARK * near) / (albedo + _DARK)
+
+
+def light_on_surface(
+    change: torch.Tensor, base: torch.Tensor, sent: torch.Tensor, albedo: torch.Tensor
+) -> torch.Tensor:
+    """What `change` of the light that came to a surface does to the picture, both in `log1p`.
+
+    A pixel is `L = r E + S`: the light `E` that came to it by the share `r` it sends on every way
+    (`albedo`), and the rest. Changing `log1p(E)` by `d` changes `log1p(L)` by exactly
+
+        log1p(g (e^d - 1)),   g = r (1 + E) / (1 + L) = (r + r E) / (1 + L),
+
+    where `r E` is what it `sent`, so nothing is divided by a colour that may be black. `g` is
+    from 0 to 1. An error of the light is then one smooth `d` across any texture, and no texture
+    can be blurred by it. `base` is `log1p` of `L`.
+    """
+    share = torch.clamp((albedo + sent) * torch.exp(-base.abs()), 0.0, 1.0)
+    return torch.log1p(share * torch.expm1(torch.clamp(change, -10.0, 20.0)))
+
+
 def pack_conditioning_tensors(
     base_log_rgb: torch.Tensor,
     *,
@@ -294,13 +337,17 @@ def pack_conditioning_tensors(
     indirect_specular: torch.Tensor | None = None,
     volume_radiance: torch.Tensor | None = None,
     sss_radiance: torch.Tensor | None = None,
+    albedo: torch.Tensor | None = None,
     normals_cam: torch.Tensor | None = None,
     depth: torch.Tensor | None = None,
     pbr: torch.Tensor | None = None,
     disocclusion: torch.Tensor | None = None,
     gates: dict[str, Any] | None = None,
 ) -> torch.Tensor:
-    """Pack physical Stream A + B tensors into the 29-channel `cond_phys` tensor."""
+    """Pack physical Stream A + B tensors into the 35-channel `cond_phys` tensor.
+
+    A surface whose colour nobody said is taken as white.
+    """
     b, _, h, w = base_log_rgb.shape
     dev, dt = base_log_rgb.device, base_log_rgb.dtype
 
@@ -320,7 +367,17 @@ def pack_conditioning_tensors(
         d_log = torch.log1p(torch.clamp(d_clean, 0.0, 1e4))
     else:
         d_log = zero(1)
-    pbr_t = torch.nan_to_num(pbr, nan=0.0) if pbr is not None else zero(4)
+    if pbr is not None:
+        pbr_t = torch.nan_to_num(pbr, nan=0.0)
+        pbr_t = torch.cat([pbr_t[:, :3], torch.log1p(torch.clamp(pbr_t[:, 3:4], 0.0, 1e4))], dim=1)
+    else:
+        pbr_t = zero(4)
+    if albedo is not None:
+        colour = torch.clamp(torch.nan_to_num(albedo, nan=0.0), 0.0, 1.0)
+    else:
+        colour = torch.ones((b, 3, h, w), device=dev, dtype=dt)
+    sent = [torch.nan_to_num(t, nan=0.0) for t in (indirect_diffuse, sss_radiance) if t is not None]
+    came = torch.log1p(light_that_came(sum(sent), colour)) if sent else zero(3)
     dis_t = (
         torch.clamp(torch.nan_to_num(disocclusion, nan=0.0), 0.0, 1.0)
         if disocclusion is not None
@@ -353,6 +410,8 @@ def pack_conditioning_tensors(
             lmin,
             cos2t,
             sin2t,
+            colour,
+            came,
         ],
         dim=1,
     )
@@ -360,8 +419,6 @@ def pack_conditioning_tensors(
 
 class GlintVelocityNet(nn.Module):
     """4-Level Pixel-Preserving GLINT 0001 Velocity Network `v_theta(x_t, t, cond, refs, mem)`."""
-
-    IN_PHYS_CHANNELS = GLINT_IN_PHYS_CHANNELS
 
     def __init__(self, cfg: GlintConfig) -> None:
         super().__init__()
@@ -381,8 +438,9 @@ class GlintVelocityNet(nn.Module):
         self.mode_emb = nn.Embedding(len(GLINT_MODES), td)
 
         # Level 0 (1x)
+        told = GLINT_COND_PHYS_CHANNELS if cfg.surface_light else GLINT_COND_BEFORE_SURFACES
         self.stem = nn.Conv2d(
-            self.IN_PHYS_CHANNELS + cfg.mem_dim, d0, kernel_size=3, padding=1, padding_mode="replicate"
+            3 + told + cfg.mem_dim, d0, kernel_size=3, padding=1, padding_mode="replicate"
         )
         self.enc0 = MetricAdaResBlock(d0, td)
 
@@ -434,7 +492,8 @@ class GlintVelocityNet(nn.Module):
         )
 
         self.mem_head = nn.Conv2d(d0, cfg.mem_dim, kernel_size=3, padding=1, padding_mode="replicate")
-        self.out_proj = nn.Conv2d(d0, 3, kernel_size=3, padding=1, padding_mode="replicate")
+        # The change of the light on the surface, then that of all else.
+        self.out_proj = nn.Conv2d(d0, 6 if cfg.surface_light else 3, kernel_size=3, padding=1, padding_mode="replicate")
         # Exact zero-init homotopy: step 0 produces identically zero residual velocity and zero temporal memory
         # so Stage 1 single-frame validation never injects untrained random memory into multi-frame rollouts.
         nn.init.zeros_(self.mem_head.weight)
@@ -575,7 +634,13 @@ class GlintVelocityNet(nn.Module):
         mode_idx = (
             mode_id if mode_id.device == x_t.device else mode_id.to(device=x_t.device, non_blocking=True)
         )
-        inp = torch.cat([x_t, cond_phys, prev_mem], dim=1)
+        if self.cfg.surface_light:
+            told = cond_phys
+        else:
+            # Such a net was trained on files of Kerf's from when it said nothing of materials.
+            told = cond_phys[:, :GLINT_COND_BEFORE_SURFACES].clone()
+            told[:, _PBR] = 0.0
+        inp = torch.cat([x_t, told, prev_mem], dim=1)
         if use_nhwc:
             inp = inp.to(memory_format=torch.channels_last)
         else:
@@ -601,6 +666,11 @@ class GlintVelocityNet(nn.Module):
 
         dec_fn = self._compiled_decode if self._compiled_decode is not None else self._decode_from_l3
         raw_v, next_mem, u0 = dec_fn(h3, h2, h1, h0, c_emb)
+        if self.cfg.surface_light:
+            with torch.autocast(raw_v.device.type, enabled=False):
+                both, said = raw_v.to(x_t.dtype), cond_phys.to(x_t.dtype)
+                sent = torch.expm1(said[:, _DIFFUSE]) + torch.expm1(said[:, _INSIDE])
+                raw_v = both[:, 3:] + light_on_surface(both[:, :3], said[:, _BASE], sent, said[:, _ALBEDO])
         if return_u0:
             return raw_v, next_mem, u0.detach()
         return raw_v, next_mem

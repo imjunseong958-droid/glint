@@ -2,11 +2,16 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
+import random
 import re
 import struct
 
-from glint.rooms import room_document, smoke_file, write_rooms
+import numpy as np
+import pytest
+
+from glint.rooms import _pattern, patterned_box, room_document, smoke_file, write_rooms
 from glint.serve import cli_main
 
 
@@ -22,7 +27,7 @@ def test_a_seed_is_one_room_and_every_room_has_what_the_net_is_to_learn() -> Non
         clips = re.findall(r"clip (\S+) ", room)
         assert len(set(clips)) == len(clips)
     # Each kind of light Kerf sends is in some and not in others.
-    for light in ("subsurface=", "metallic=1", "emissive=", "kind=sh ", "smoke.kvdb"):
+    for light in ("subsurface=", "metallic=1", "emissive=", "kind=sh ", "smoke.kvdb", ".glb"):
         assert 0 < sum(light in room for room in rooms) < len(rooms), light
     walled = ["clip ceiling" in room for room in rooms]
     assert any(walled) and not all(walled)
@@ -48,6 +53,31 @@ def test_a_longer_room_moves_its_camera_and_the_command_writes_projects(tmp_path
         "room000007",
     ]
     assert write_rooms(tmp_path, 1, seed=5)[0].read_text() == room_document(5)
+
+
+def test_a_pattern_is_on_a_box_of_the_size_it_stands_for(tmp_path: Path) -> None:
+    for path in write_rooms(tmp_path, 12, seed=0):
+        beside = {file.name for file in path.parent.glob("*.glb")}
+        assert beside == set(re.findall(r'file="(\S+\.glb)"', path.read_text()))
+    size = (0.3, 0.2, 0.5)
+    picture = _pattern(random.Random(4))
+    data = patterned_box(size, picture, 0.1)
+    magic, version, length = struct.unpack_from("<4s2I", data)
+    assert (magic, version, length) == (b"glTF", 2, len(data))
+    said_long, _ = struct.unpack_from("<I4s", data, 12)
+    said = json.loads(data[20 : 20 + said_long])
+    held = data[28 + said_long :]
+    assert held[said["bufferViews"][4]["byteOffset"] :].startswith(picture)
+    numbers = np.frombuffer(held, "<f4", 24 * 8)
+    places, normals, uv = numbers[:72].reshape(-1, 3), numbers[72:144].reshape(-1, 3), numbers[144:]
+    assert np.allclose(places.max(0), np.array(size) / 2) and np.allclose(places.min(0), -np.array(size) / 2)
+    assert uv.max() == pytest.approx(5.0)
+    # Every triangle turns the way its side looks, which is outward.
+    corners = np.frombuffer(held, "<u2", 36, said["bufferViews"][3]["byteOffset"]).reshape(-1, 3)
+    a, b, c = (places[corners[:, i]] for i in range(3))
+    turned = np.cross(b - a, c - a)
+    assert np.allclose(turned / np.linalg.norm(turned, axis=1, keepdims=True), normals[corners[:, 0]])
+    assert ((a + b + c) * normals[corners[:, 0]]).sum(1).min() > 0
 
 
 def test_smoke_is_written_beside_the_rooms_that_have_it(tmp_path: Path) -> None:

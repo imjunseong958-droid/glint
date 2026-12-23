@@ -1096,6 +1096,7 @@ class MetricNyquistOrthogonalProjector(nn.Module):
         eta2: torch.Tensor | None = None,
         generator: torch.Generator | None = None,
         return_raw_noise: bool = False,
+        solve: bool = True,
     ) -> torch.Tensor | tuple[torch.Tensor, tuple[torch.Tensor, torch.Tensor]]:
         """Papandreou-Yuille Perturb-and-MAP exact sampler for `N(0, H(u)^{-1})`.
 
@@ -1103,7 +1104,8 @@ class MetricNyquistOrthogonalProjector(nn.Module):
         `H(u)^{-1} (eta1_u + A^T eta2)` algebraically with exact `Cov(eps) = H^{-1}` while
         preserving full unit variance on high-frequency sub-Nyquist modes at low CG iterations.
         Accepts optional pre-sampled/warped unit-variance `(eta1, eta2)` for Lagrangian video
-        noise transport and optional seeded `generator` for reproducible draws.
+        noise transport and optional seeded `generator` for reproducible draws. Without `solve` it
+        is `shape_noise` of `eta1`.
         """
         dev = torch.device(device) if device is not None else gates["prec"].device
         dt = dtype or gates["prec"].dtype
@@ -1115,6 +1117,9 @@ class MetricNyquistOrthogonalProjector(nn.Module):
 
         raw_eta1 = eta1.to(device=dev, dtype=dt) if eta1 is not None else _randn_like_shape()
         raw_eta2 = eta2.to(device=dev, dtype=dt) if eta2 is not None else _randn_like_shape()
+        if not solve:
+            eps = self.shape_noise(raw_eta1, gates, u_state=u_state)
+            return (eps, (raw_eta1, raw_eta2)) if return_raw_noise else eps
         eta1_u = raw_eta1 * gates["unlocked_f"]
         if solve_ctx is not None:
             m_sqrt = solve_ctx["m_sqrt"]
@@ -1145,6 +1150,29 @@ class MetricNyquistOrthogonalProjector(nn.Module):
         if return_raw_noise:
             return eps, (raw_eta1, raw_eta2)
         return eps
+
+    @torch.no_grad()
+    def shape_noise(
+        self,
+        eta: torch.Tensor,
+        gates: dict[str, Any],
+        *,
+        u_state: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """Unit noise `eta` made small where the frame was observed, by one smoothing and no solve.
+
+        `eta - c L_G(eta)` with `1 - c = (1 + gamma)^(-1/2)`. It has the deviation of
+        `N(0, H^{-1})` where a pixel is not stretched (`L_G = I`) and leaves what `L_G` does not
+        see. In between it is another law, which a flow may start from as well as from any: what
+        has to be the same is the law it is trained from and the one it is sampled from.
+        """
+        eta_u = eta * gates["unlocked_f"]
+        m_sqrt, jac = self._compute_obs_weight_sqrt(gates, u_state)
+        gamma = m_sqrt * m_sqrt if jac is None else (m_sqrt * jac) ** 2
+        seen = eta_u
+        if gates["has_sub_nyquist"]:
+            seen = self.apply_ewa(eta_u, gates["ewa_weights"], gates["gather_indices"])
+        return (eta_u - (1.0 - torch.rsqrt(1.0 + gamma)) * seen) * gates["unlocked_f"]
 
     @torch.no_grad()
     def sample_bridge_noise_and_project(

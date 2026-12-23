@@ -295,6 +295,9 @@ def make_synthetic_sequence(
 
 
 LIGHT_PASSES = ("indirect_diffuse", "indirect_specular", "volume_radiance", "sss_radiance")
+# How many channels these have, and what `pack_conditioning_tensors` takes them as where a frame
+# does not say: no such light, a white surface, a material not known.
+_WHERE_UNSAID = {**{light: (3, 0.0) for light in LIGHT_PASSES}, "albedo": (3, 1.0), "pbr": (4, 0.0)}
 
 
 def _added_light(
@@ -340,6 +343,7 @@ def collate_frame_batch(samples: list[dict[str, Any]]) -> dict[str, Any]:
         "indirect_specular",
         "volume_radiance",
         "sss_radiance",
+        "albedo",
         "target_rgb",
         "footage_rgb",
         "footage_alpha",
@@ -357,11 +361,19 @@ def collate_frame_batch(samples: list[dict[str, Any]]) -> dict[str, Any]:
     for key in tensor_keys:
         if all(s.get(key) is not None for s in samples):
             out[key] = torch.cat([s[key] for s in samples], dim=0)
-        elif key in LIGHT_PASSES and any(s.get(key) is not None for s in samples):
+        elif key in _WHERE_UNSAID and any(s.get(key) is not None for s in samples):
             # A sample without the pass has none of that light. Leaving the pass out would take it
             # from the samples that have it, whose targets are lit by it.
+            channels, value = _WHERE_UNSAID[key]
             out[key] = torch.cat(
-                [torch.zeros_like(s["direct_radiance"]) if s.get(key) is None else s[key] for s in samples],
+                [
+                    s["direct_radiance"].new_full(
+                        (s["direct_radiance"].shape[0], channels, *s["direct_radiance"].shape[-2:]), value
+                    )
+                    if s.get(key) is None
+                    else s[key]
+                    for s in samples
+                ],
                 dim=0,
             )
 
@@ -456,10 +468,16 @@ class Kpb2SequenceDataset(Dataset):
     tracks per-frame `role` (`target` vs `anchor`).
     """
 
-    def __init__(self, paths: list[str | Path], *, max_cached_files: int = 32) -> None:
+    def __init__(
+        self, paths: list[str | Path], *, max_cached_files: int = 32, max_cache_bytes: int = 0
+    ) -> None:
+        """Keeps the last `max_cached_files` in memory, and more while they fit in `max_cache_bytes`."""
         self.paths = [Path(p) for p in paths]
         self.max_cached_files = max(1, int(max_cached_files))
+        self.max_cache_bytes = max(0, int(max_cache_bytes))
         self._cache: OrderedDict[int, dict[str, Any]] = OrderedDict()
+        self._cache_bytes = 0
+        self._frames: dict[int, tuple[int, list[int]]] = {}
         self._verified: set[int] = set()
         self._lock = threading.Lock()
 
@@ -536,14 +554,6 @@ class Kpb2SequenceDataset(Dataset):
                 refs_t.append(cached_ref)
             frame_paired_refs.append(refs_t)
 
-        target_indices = [
-            t
-            for t in range(n_frames)
-            if str((stream_cs[t].get("extra") or {}).get("role", "target")).lower() != "anchor"
-        ]
-        if not target_indices:
-            target_indices = list(range(n_frames))
-
         entry = {
             "manifest": manifest,
             "n_frames": n_frames,
@@ -554,20 +564,40 @@ class Kpb2SequenceDataset(Dataset):
             "loaded_arrays": loaded_arrays,
             "frame_paired_refs": frame_paired_refs,
             "max_entity_id": max_entity_id,
-            "target_indices": target_indices,
+            "bytes": len(raw),
         }
         with self._lock:
             self._verified.add(idx)
+            if idx not in self._cache:
+                self._cache_bytes += entry["bytes"]
             self._cache[idx] = entry
-            while len(self._cache) > self.max_cached_files:
-                self._cache.popitem(last=False)
+            while len(self._cache) > self.max_cached_files and self._cache_bytes > self.max_cache_bytes:
+                self._cache_bytes -= self._cache.popitem(last=False)[1]["bytes"]
         return entry
 
+    def _frames_of(self, idx: int) -> tuple[int, list[int]]:
+        """How many frames a file has and which are targets, from its manifest and read once.
+
+        A run draws tens of thousands of frames before its first step, too many to read the tensors
+        for each.
+        """
+        known = self._frames.get(idx)
+        if known is None:
+            manifest = kpb2.read_manifest(self.paths[idx])
+            n_frames, said = int(manifest["frames"]), manifest["stream_c"]
+            targets = [
+                t
+                for t in range(n_frames)
+                if str((said[t].get("extra") or {}).get("role", "target")).lower() != "anchor"
+            ]
+            known = self._frames[idx] = (n_frames, targets or list(range(n_frames)))
+        return known
+
     def num_frames(self, idx: int) -> int:
-        return int(self._load_file(idx)["n_frames"])
+        return self._frames_of(idx)[0]
 
     def target_frame_indices(self, idx: int) -> list[int]:
-        return list(self._load_file(idx)["target_indices"])
+        return list(self._frames_of(idx)[1])
 
     def get_frame(self, idx: int, t: int) -> dict[str, Any]:
         info = self._load_file(idx)
@@ -609,6 +639,7 @@ class Kpb2SequenceDataset(Dataset):
             "indirect_specular": frame_tensor("indirect_specular"),
             "volume_radiance": frame_tensor("volume_radiance"),
             "sss_radiance": frame_tensor("sss_radiance"),
+            "albedo": frame_tensor("albedo"),
             "target_rgb": frame_tensor("target_rgb"),
             "footage_rgb": frame_tensor("footage_rgb"),
             "footage_alpha": frame_tensor("footage_alpha"),
