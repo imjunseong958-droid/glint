@@ -8,7 +8,7 @@ version = "0.1.0"
 description = "GLINT: Geometric Log-radiance Invariant Nyquist Transport — custom residual posterior for Industrial Kerf"
 readme = "README.md"
 requires-python = ">=3.10"
-license = { text = "Apache-2.0" }
+license = { text = "PolyForm-Noncommercial-1.0.0" }
 dependencies = [
     "numpy>=1.24",
     "torch>=2.1",

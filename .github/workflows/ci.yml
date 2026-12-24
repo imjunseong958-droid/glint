@@ -22,15 +22,16 @@ jobs:
           python-version: "3.13"
       - name: Install numpy and pytest only (no PyTorch)
         run: python -m pip install --upgrade pip && pip install numpy pytest
-      - name: Verify zero-torch glint.spec, glint.export_rust_mirror, glint.kpb2, and glint.open_datasets
+      - name: Verify zero-torch glint.spec, license, glint.export_rust_mirror, glint.kpb2, and glint.open_datasets
         run: |
           PYTHONPATH=. pytest -v tests/test_rust_mirror.py
           PYTHONPATH=. python -c "
           import sys
           import numpy as np
-          from glint import GLINT_MODEL_VERSION, GlintConfig, kpb2
+          from glint import GLINT_MODEL_VERSION, GLINT_NONCOMMERCIAL_LICENSE, GlintConfig, kpb2
           from glint.open_datasets import OPEN_SOURCE_CATALOG, OpenFetchConfig
           assert 'torch' not in sys.modules
+          assert GLINT_NONCOMMERCIAL_LICENSE == 'PolyForm-Noncommercial-1.0.0'
           assert 'polyhaven_hdris' in OPEN_SOURCE_CATALOG
           assert OpenFetchConfig().hdri_format == 'hdr'
           for name in ('research', 'scaled', '48x1'):
@@ -42,6 +43,21 @@ jobs:
           assert c.array('direct_radiance').shape == (1, 4, 4, 3)
           print(f'Zero-torch GLINT {GLINT_MODEL_VERSION} spec + mirror + kpb2 + open_datasets verified!')
           "
+      - name: Verify export_rust_mirror CLI roundtrip and --check
+        run: |
+          tmpdir="$(mktemp -d)"
+          trap 'rm -rf "$tmpdir"' EXIT
+          PYTHONPATH=. python3 -m glint.export_rust_mirror --out-dir "$tmpdir"
+          PYTHONPATH=. python3 -m glint.export_rust_mirror --check --out-dir "$tmpdir"
+      - name: Verify Rust schema mirror against industrial-kerf (when present)
+        run: |
+          if [ -n "${KERF_REPO_DIR:-}" ]; then
+            PYTHONPATH=. python3 -m glint.export_rust_mirror --check
+          elif [ -f "../industrial-kerf/crates/compute/kerf-glint/src/generated/schema.rs" ]; then
+            PYTHONPATH=. python3 -m glint.export_rust_mirror --check
+          else
+            echo "Sibling industrial-kerf checkout not present; skipping cross-repo schema.rs check (set KERF_REPO_DIR to enforce)."
+          fi
 
   invariants:
     name: Invariants, Rust Mirror & Inference (Py${{ matrix.python-version }} / ${{ matrix.label }})

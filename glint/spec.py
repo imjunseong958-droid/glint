@@ -20,6 +20,7 @@ GLINT_MODEL_FAMILY = "glint"
 GLINT_MODEL_GENERATION = 3  # Bump by +1 on every GLINT revision (0001 -> 0002 -> 0003 -> ...)
 GLINT_MODEL_VERSION = f"{GLINT_MODEL_GENERATION:04d}"
 GLINT_POSTERIOR_PROTOCOL_VERSION = 2
+GLINT_NONCOMMERCIAL_LICENSE = "PolyForm-Noncommercial-1.0.0"
 
 # Canonical Posterior v2 optical conditioning modes supported by GLINT.
 GLINT_MODES: tuple[str, ...] = (
