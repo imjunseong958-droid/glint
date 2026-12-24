@@ -13,7 +13,7 @@ import pytest
 import torch
 
 from glint import bench, kpb2, metrics
-from glint.serve import cli_main
+from glint.cli import cli_main
 
 
 def _light() -> tuple[np.ndarray, np.ndarray]:

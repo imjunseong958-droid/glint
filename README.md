@@ -1,6 +1,6 @@
 # GLINT 0003 — Null-Space Rectified Flow / Diffusion Realism Residual Oracle
 
-`GLINT` is the standalone observation-space realism residual oracle for [Industrial Kerf](https://github.com/imjunseong958-droid/industrial-kerf), decoupled from the Rust engine via the **Posterior v2 (`/v2`)** protocol and `.kpb2` / `.kmdl` contracts (serving optical cinema HDR as `glint`, with a clean architecture hook for a future learned `glint-residual` non-optical residual oracle, and backward-compatible with `0001`/`0002` optical `.kmdl` capsules).
+`GLINT` is the standalone observation-space realism residual oracle for [Industrial Kerf](https://github.com/imjunseong958-droid/industrial-kerf), embedded natively inside the Rust/WGPU engine (`crates/compute/kerf-glint`) via `.kmdl` v2 capsules and `python3 -m glint.export_rust_mirror --check`, while `.kpb2` remains the offline training and benchmarking dataset format (backward-compatible with `0001`/`0002` optical `.kmdl` capsules).
 
 ## Why GLINT Exists
 
@@ -60,14 +60,16 @@ glint bench --kmdl glint_research.kmdl --kmdl glint_scaled.kmdl --held-dir held 
 
 - `glint train --val-every N` writes the two training curves as it goes, to `.curve.jsonl` beside `--out`. The bench finds them there; the notebook draws them while it trains.
 - Score on files the models were not trained on. The bench does not know what they were trained on.
-- A frame's time is from the bytes Kerf sends to the bytes it gets back, without the connection.
-- `glint serve --amp` runs the net in FP16. It is off until a bench on the GPU at hand says it is quicker and as good.
+- A frame's time is measured in-process from raw frame tensors to refined HDR output.
 
 ## Quick Start & Kaggle `GPU T4 x2` Training
 
 ```bash
 pip install -e ".[dev]"
 pytest -v
+
+# Verify Rust schema mirror stays byte-exact with Industrial Kerf (`crates/compute/kerf-glint/src/generated/schema.rs`)
+python3 -m glint.export_rust_mirror --check
 
 # Run quantitative mathematical, sunlit HDR passband, & GN retraction benchmarks
 glint benchmark --size 48
@@ -76,9 +78,9 @@ glint benchmark --size 48
 # on some of the walls and boxes; projects of your own can go beside them
 glint make-rooms --out-dir ./rooms --count 400 --frames 8
 
-# The data to train on: what a live Kerf session sends the model, and a path-traced target beside
-# it. The Kerf that makes it is to be the one the model will serve:
-# files from before it sent `albedo` and `pbr` teach nothing of surfaces, and are to be made again
+# The data to train on: what Kerf renders for the model, and a path-traced target beside
+# it. The Kerf that makes it is to be the one the model will run inside:
+# files from before it wrote `albedo` and `pbr` teach nothing of surfaces, and are to be made again
 kerf posterior dataset rooms/* --each 8 --scale 0.5 --target across=2,paths=16 -o kerf_kpb2
 
 # Pictures, for texture and footage: CC0 linear HDRIs + PBR albedo textures via keyless public APIs
@@ -88,8 +90,8 @@ glint fetch-data --out-dir ./hdris --sources polyhaven_hdris,ambientcg_hdris,pol
 glint train --preset research --image-dir ./hdris --height 256 --width 256 --batch-size 16 --stage1 400 --stage2 120 --stage3 120 --device cuda --out glint_pictures.kmdl --out-pt glint_pictures.pt
 glint train --init-checkpoint glint_pictures.pt --kpb2-dir ./kerf_kpb2 --batch-size 16 --stage1 800 --stage2 240 --stage3 240 --device cuda --out glint_research.kmdl
 
-# Serve Posterior v2 (/v2) for Industrial Kerf (`protocol: "posterior-v2"`)
-glint serve --data /tmp/glint-data --listen 127.0.0.1:8191 --kmdl glint_research.kmdl
+# Install the trained .kmdl capsule for Industrial Kerf's embedded Rust/WGPU runtime (`kerf-glint`)
+mkdir -p ~/.kerf/models && cp glint_research.kmdl ~/.kerf/models/
 ```
 
 Once the research model says the data is right, `--preset scaled` trains the large one the same way.
@@ -113,7 +115,7 @@ Once the research model says the data is right, `--preset scaled` trains the lar
 
 What this does not say: under a sky no net here beat the engine yet. Nothing here measured texture, footage, or how steady a sequence is, and so not what pictures are worth there.
 
-**On Kaggle:** [`notebooks/glint_research.ipynb`](notebooks/glint_research.ipynb) trains the research model, and only that one, on both GPUs of **GPU T4 x2**. It draws the curves as they grow, writes `glint_research.kmdl`, checks that `glint serve` answers a file of Kerf's with it, and runs `glint benchmark` and `glint bench`. All there is to change between two tries is in its first cell. It needs **Internet: On** and a read-only GitHub token as the secret `GITHUB_TOKEN`.
+**On Kaggle:** [`notebooks/glint_research.ipynb`](notebooks/glint_research.ipynb) trains the research model, and only that one, on both GPUs of **GPU T4 x2**. It draws the curves as they grow, writes `glint_research.kmdl`, verifies the `.kmdl` in-process on Kerf `.kpb2` files, and runs `glint benchmark` and `glint bench`. All there is to change between two tries is in its first cell. It needs **Internet: On** and a read-only GitHub token as the secret `GITHUB_TOKEN`.
 
 Attach the folders `kerf posterior dataset` wrote with **Add Input**. One called `held` is scored and never trained on; without it a few scenes are held out of the rest, whole. One called `1_path_a_pixel` is benched against. With no `.kpb2` files it trains on attached pictures, or on CC0 ones it fetches, which shows that everything runs and teaches no light.
 

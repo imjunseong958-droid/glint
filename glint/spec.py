@@ -4,10 +4,10 @@ GLINT — Geometric Log-radiance Invariant Nyquist Transport (Null-Space Rectifi
 realism residual oracle).
 
 Versioning policy: GLINT uses 4-digit zero-padded sequential revisions (`0001`, `0002`, `0003`, ...),
-matching GEODE's model-centric versioning policy. Industrial Kerf consumes GLINT strictly
-through the Posterior v2 (`/v2`) protocol and `.kpb2` tensor contract (plus `.kmdl` v2 capsules
-for local native runtimes), keeping PyTorch/CUDA training and inference decoupled from the Rust
-engine while remaining backward-compatible with `0001`/`0002` optical capsules. Deterministic
+matching GEODE's model-centric versioning policy. Industrial Kerf consumes GLINT natively in-process
+via `.kmdl` v2 capsules (`crates/compute/kerf-glint`), synchronized from this file via
+`python3 -m glint.export_rust_mirror --check`, while `.kpb2` remains the offline training and
+benchmarking dataset format. Backward-compatible with `0001`/`0002` optical capsules. Deterministic
 physical Real2Sim inversion is owned by `ZeroModel` in Rust (`kerf-sim::sensors`).
 """
 
