@@ -12,7 +12,7 @@ concurrency:
 
 jobs:
   zero-torch-spec:
-    name: Pure-Python Spec & KPB2 Codec (zero-torch)
+    name: Pure-Python Spec, Rust Mirror & KPB2 Codec (zero-torch)
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -20,10 +20,11 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.13"
-      - name: Install numpy only (no PyTorch)
-        run: python -m pip install --upgrade pip && pip install numpy
-      - name: Verify zero-torch glint.spec, glint.kpb2, and glint.open_datasets
+      - name: Install numpy and pytest only (no PyTorch)
+        run: python -m pip install --upgrade pip && pip install numpy pytest
+      - name: Verify zero-torch glint.spec, glint.export_rust_mirror, glint.kpb2, and glint.open_datasets
         run: |
+          PYTHONPATH=. pytest -v tests/test_rust_mirror.py
           PYTHONPATH=. python -c "
           import sys
           import numpy as np
@@ -39,11 +40,11 @@ jobs:
           blob = kpb2.encode('request', {'stream_c': {}}, [{'name': 'direct_radiance', 'dtype': 'f16', 'shape': [1, 4, 4, 3], 'data': arr}])
           c = kpb2.parse(blob, expected_kind='request')
           assert c.array('direct_radiance').shape == (1, 4, 4, 3)
-          print(f'Zero-torch GLINT {GLINT_MODEL_VERSION} spec + kpb2 + open_datasets verified!')
+          print(f'Zero-torch GLINT {GLINT_MODEL_VERSION} spec + mirror + kpb2 + open_datasets verified!')
           "
 
   invariants:
-    name: Invariants & Posterior v2 Server (Py${{ matrix.python-version }} / ${{ matrix.label }})
+    name: Invariants, Rust Mirror & Inference (Py${{ matrix.python-version }} / ${{ matrix.label }})
     runs-on: ubuntu-latest
     timeout-minutes: 15
     strategy:
@@ -67,8 +68,8 @@ jobs:
           pip install --index-url https://download.pytorch.org/whl/cpu "${{ matrix.torch-spec }}"
           pip install numpy pytest "flip-evaluator>=1.6" "pyoidn>=2.5" ipython
           pip install --no-build-isolation --no-deps -e .
-      - name: Run full GLINT invariant & Posterior v2 server suite
+      - name: Run full GLINT invariant, mirror & offline inference suite
         env:
           OMP_NUM_THREADS: "2"
           MKL_NUM_THREADS: "2"
-        run: pytest -v --tb=short tests/test_glint_invariants.py tests/test_posterior_server.py tests/test_open_datasets.py tests/test_rooms.py tests/test_sizes.py tests/test_bench.py tests/test_notebook.py
+        run: pytest -v --tb=short tests/test_rust_mirror.py tests/test_glint_invariants.py tests/test_infer.py tests/test_open_datasets.py tests/test_rooms.py tests/test_sizes.py tests/test_bench.py tests/test_notebook.py

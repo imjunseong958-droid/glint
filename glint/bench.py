@@ -24,7 +24,7 @@ import torch
 
 from glint import kpb2, metrics
 from glint.data import Kpb2SequenceDataset, make_synthetic_sequence
-from glint.serve import GlintPosteriorAdapter
+from glint.infer import GlintPosteriorAdapter
 from glint.spec import GLINT_MODEL_VERSION, GLINT_OPTIONAL_TENSORS
 from glint.study import gmacs_full_hd
 from glint.train import evaluate_matcher

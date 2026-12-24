@@ -12,7 +12,7 @@ import numpy as np
 import pytest
 
 from glint.rooms import _pattern, patterned_box, room_document, smoke_file, write_rooms
-from glint.serve import cli_main
+from glint.cli import cli_main
 
 
 def test_a_seed_is_one_room_and_every_room_has_what_the_net_is_to_learn() -> None:

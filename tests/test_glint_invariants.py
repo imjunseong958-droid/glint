@@ -1199,7 +1199,7 @@ def test_real_hdr_selfsup_dataset_training_mixed_kpb2_and_cli(tmp_path: Path) ->
 
     from glint import kpb2
     from glint.data import RealHdrSelfSupervisedDataset, write_radiance_hdr
-    from glint.serve import cli_main
+    from glint.cli import cli_main
     from glint.train import _split_image_train_val
 
     img_dir = tmp_path / "real_hdr_bank"
@@ -1435,7 +1435,7 @@ def test_real_hdr_selfsup_dataset_training_mixed_kpb2_and_cli(tmp_path: Path) ->
 
 def test_checkpoint_resume_finetune_kmdl_pt_and_cli(tmp_path: Path) -> None:
     """Verify Phase-1 -> Phase-2 fine-tuning from .kmdl and .pt checkpoints, exact weight parity, and CLI."""
-    from glint.serve import cli_main
+    from glint.cli import cli_main
 
     kmdl_p1 = tmp_path / "phase1_nano.kmdl"
     pt_p1 = tmp_path / "phase1_nano.pt"
@@ -1758,7 +1758,7 @@ def test_phase_abc_sync_free_canonical_ref_batched_gpu_synth_and_perf_trainer(tm
 
     from glint.canonical_ref import CanonicalRefFusion, PairedRefTensor
     from glint.data import RealHdrSelfSupervisedDataset, write_radiance_hdr
-    from glint.serve import cli_main
+    from glint.cli import cli_main
 
     torch.manual_seed(123)
 
@@ -2657,14 +2657,14 @@ def test_two_processes_share_the_scoring_and_score_as_one_does(tmp_path) -> None
         out = tmp_path / f"{name}.kmdl"
         asked = "train --stage1 2 --stage2 1 --stage3 1 --height 16 --width 16 --seq-frames 2 --val-every 2"
         command = [sys.executable, "-m", *launch, *asked.split(), "--out", out, "--report-json", tmp_path / name]
-        if launch[0] != "glint.serve":
+        if launch[0] != "glint.cli":
             command.append("--ddp")
         subprocess.run([str(part) for part in command], check=True, timeout=300, capture_output=True)
         points = [json.loads(line) for line in out.with_suffix(".curve.jsonl").read_text().splitlines()]
         return points, json.loads((tmp_path / name).read_text())
 
-    one, _ = curve("one", "glint.serve")
-    two, said = curve("two", "torch.distributed.run", "--standalone", "--nproc_per_node=2", "-m", "glint.serve")
+    one, _ = curve("one", "glint.cli")
+    two, said = curve("two", "torch.distributed.run", "--standalone", "--nproc_per_node=2", "-m", "glint.cli")
     assert [point["step"] for point in two] == [point["step"] for point in one] == [0, 2, 4]
     # The engine's own picture has no chance in it, so that its score says the parts make the whole.
     assert two[0]["held_engine_pct"] == pytest.approx(one[0]["held_engine_pct"], abs=1e-3)

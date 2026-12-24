@@ -29,7 +29,7 @@ vision = [
 ]
 
 [project.scripts]
-glint = "glint.serve:cli_main"
+glint = "glint.cli:cli_main"
 
 [tool.setuptools.packages.find]
 include = ["glint*"]

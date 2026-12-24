@@ -12,7 +12,7 @@ import torch
 
 from glint import kpb2
 from glint.flow import GlintFlowMatcher
-from glint.serve import cli_main
+from glint.cli import cli_main
 from glint.spec import GLINT_COND_PHYS_CHANNELS, GlintConfig
 from glint.study import gain_per_doubling, gmacs_full_hd
 
