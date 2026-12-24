@@ -5,14 +5,23 @@ from __future__ import annotations
 import cmath
 import importlib.util
 import math
+import os
 import random
+import re
 import subprocess
 import sys
 from pathlib import Path
 
 import pytest
 
-from glint.export_rust_mirror import check_rust_mirror, export_rust_mirror, main, render_rust_schema
+from glint.export_rust_mirror import (
+    KERF_SCHEMA_REL_DIR,
+    check_rust_mirror,
+    default_out_dir,
+    export_rust_mirror,
+    main,
+    render_rust_schema,
+)
 from glint.spec import (
     GLINT_COND_BEFORE_SURFACES,
     GLINT_COND_PHYS_CHANNELS,
@@ -21,9 +30,12 @@ from glint.spec import (
     GLINT_MODEL_GENERATION,
     GLINT_MODEL_VERSION,
     GLINT_MODES,
+    GLINT_NONCOMMERCIAL_LICENSE,
     GLINT_POSTERIOR_PROTOCOL_VERSION,
     GlintConfig,
 )
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
 
 
 def test_spec_constants_modes_and_presets() -> None:
@@ -31,6 +43,7 @@ def test_spec_constants_modes_and_presets() -> None:
     assert GLINT_MODEL_GENERATION == 3
     assert GLINT_MODEL_VERSION == "0003"
     assert GLINT_POSTERIOR_PROTOCOL_VERSION == 2
+    assert GLINT_NONCOMMERCIAL_LICENSE == "PolyForm-Noncommercial-1.0.0"
     assert GLINT_MODES == ("forward", "inverse", "relight", "harmonize", "complete", "compose_4d")
     assert GLINT_COND_PHYS_CHANNELS == 35
     assert GLINT_COND_BEFORE_SURFACES == 29
@@ -108,6 +121,67 @@ def test_rust_schema_mirror_consistency_and_check_flag(tmp_path: Path) -> None:
     # Verify torch was never imported when running in a zero-torch environment
     if importlib.util.find_spec("torch") is None:
         assert "torch" not in sys.modules
+
+
+def _read_pyproject_license(pyproject_path: Path) -> str:
+    text = pyproject_path.read_text(encoding="utf-8")
+    try:
+        import tomllib
+    except ModuleNotFoundError:  # Python 3.10 fallback without extra dependencies
+        match = re.search(
+            r'^\s*license\s*=\s*(?:\{\s*text\s*=\s*"([^"]+)"\s*\}|"([^"]+)")',
+            text,
+            re.MULTILINE,
+        )
+        assert match is not None, f"Could not find [project].license in {pyproject_path}"
+        return match.group(1) or match.group(2)
+    data = tomllib.loads(text)
+    license_entry = data["project"]["license"]
+    if isinstance(license_entry, dict):
+        return str(license_entry["text"])
+    return str(license_entry)
+
+
+def test_pyproject_license_matches_spec() -> None:
+    pyproject_path = REPO_ROOT / "pyproject.toml"
+    assert _read_pyproject_license(pyproject_path) == GLINT_NONCOMMERCIAL_LICENSE
+    assert "Apache-2.0" not in pyproject_path.read_text(encoding="utf-8")
+
+
+def test_kerf_repo_dir_env_override(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("KERF_REPO_DIR", str(tmp_path))
+    expected_dir = tmp_path / KERF_SCHEMA_REL_DIR
+    assert default_out_dir() == expected_dir
+
+    # Missing schema under KERF_REPO_DIR must fail --check
+    assert main(["--check"]) == 1
+
+    # Export and --check without --out-dir must honor KERF_REPO_DIR
+    assert main([]) == 0
+    schema_path = expected_dir / "schema.rs"
+    assert schema_path.is_file()
+    assert main(["--check"]) == 0
+
+    # Drift must fail --check
+    schema_path.write_text(schema_path.read_text(encoding="utf-8") + "\n// drifted\n", encoding="utf-8")
+    assert main(["--check"]) == 1
+
+
+def test_sibling_industrial_kerf_rust_mirror_if_present() -> None:
+    kerf_repo = os.environ.get("KERF_REPO_DIR", "").strip()
+    if kerf_repo:
+        out_dir = Path(kerf_repo) / KERF_SCHEMA_REL_DIR
+        ok, diff = check_rust_mirror(out_dir)
+        assert ok, diff
+        assert main(["--check"]) == 0
+        return
+
+    sibling_dir = REPO_ROOT.parent / "industrial-kerf" / KERF_SCHEMA_REL_DIR
+    if not (sibling_dir / "schema.rs").is_file():
+        pytest.skip("sibling industrial-kerf checkout not present; set KERF_REPO_DIR to enforce")
+    ok, diff = check_rust_mirror(sibling_dir)
+    assert ok, diff
+    assert main(["--check", "--out-dir", str(sibling_dir)]) == 0
 
 
 def test_rank_m_dct2_equivalence_pure_python() -> None:

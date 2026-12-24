@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import argparse
 import difflib
+import os
 import sys
 from pathlib import Path
 
@@ -33,7 +34,16 @@ from glint.spec import (
     GlintConfig,
 )
 
-DEFAULT_OUT_DIR = "../industrial-kerf/crates/compute/kerf-glint/src/generated"
+KERF_SCHEMA_REL_DIR = Path("crates/compute/kerf-glint/src/generated")
+DEFAULT_OUT_DIR = f"../industrial-kerf/{KERF_SCHEMA_REL_DIR.as_posix()}"
+
+
+def default_out_dir() -> Path:
+    """Resolve the default Rust schema output directory, honoring `KERF_REPO_DIR` when set."""
+    kerf_repo = os.environ.get("KERF_REPO_DIR", "").strip()
+    if kerf_repo:
+        return Path(kerf_repo) / KERF_SCHEMA_REL_DIR
+    return Path(DEFAULT_OUT_DIR)
 
 
 def _rust_val(v: object) -> str:
@@ -262,8 +272,11 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=f"Generate or check GLINT {GLINT_MODEL_VERSION} Rust schema.rs")
     parser.add_argument(
         "--out-dir",
-        default=DEFAULT_OUT_DIR,
-        help=f"Output directory for schema.rs (default: {DEFAULT_OUT_DIR})",
+        default=None,
+        help=(
+            f"Output directory for schema.rs (default: $KERF_REPO_DIR/{KERF_SCHEMA_REL_DIR.as_posix()} "
+            f"when KERF_REPO_DIR is set, else {DEFAULT_OUT_DIR})"
+        ),
     )
     parser.add_argument(
         "--check",
@@ -271,14 +284,15 @@ def main(argv: list[str] | None = None) -> int:
         help="Verify schema.rs in --out-dir matches generated output byte-for-byte without writing",
     )
     args = parser.parse_args(argv)
+    out_dir = Path(args.out_dir) if args.out_dir else default_out_dir()
     if args.check:
-        ok, diff = check_rust_mirror(args.out_dir)
+        ok, diff = check_rust_mirror(out_dir)
         if ok:
-            print(f"OK: {Path(args.out_dir) / 'schema.rs'} matches glint/spec.py")
+            print(f"OK: {out_dir / 'schema.rs'} matches glint/spec.py")
             return 0
         sys.stderr.write(diff)
         return 1
-    schema_path = export_rust_mirror(args.out_dir)
+    schema_path = export_rust_mirror(out_dir)
     print(f"Generated {schema_path}")
     return 0
 
