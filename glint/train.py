@@ -12,7 +12,7 @@ Industry-grade Kaggle `GPU T4 x2` & multi-GPU training engine:
 - Native 2xT4 NCCL DDP (`torchrun` / `ddp=True`) with `gradient_as_bucket_view=True`, FP16 gradient
   compression hook, and `no_sync()` across microsteps and Stage-2 frames,
 - Fast cached batched AMP validation (`log-MSE`, `E_obs == 0` audit, sub-Nyquist linear-HDR drift),
-- Automatic `.kmdl` v2 capsule export (`f16` or `f32`) for the trained EMA checkpoint.
+- Automatic `.gmdl` v2 capsule export (`f16` or `f32`) for the trained EMA checkpoint.
 """
 
 from __future__ import annotations
@@ -35,14 +35,14 @@ import torch
 from glint.baseline import compute_metric_nyquist_base, nothing_drawn, observed_with_light, open_share
 from glint.canonical_ref import PairedRefTensor
 from glint.data import (
-    Kpb2SequenceDataset,
+    Gpb2SequenceDataset,
     RealHdrSelfSupervisedDataset,
     collate_frame_batch,
     discover_image_files,
     make_synthetic_sequence,
 )
 from glint.flow import GlintFlowMatcher, _unwrap_module
-from glint.kmdl import export_glint_to_kmdl, load_glint_from_kmdl
+from glint.gmdl import export_glint_to_gmdl, load_glint_from_gmdl
 from glint.model import (
     apply_channels_last_4d,
     pack_conditioning_tensors,
@@ -199,9 +199,9 @@ class TrainConfig:
     use_amp: bool = True
     log_every: int = 0
     val_every: int = 0
-    kmdl_dtype: str = "f16"
+    gmdl_dtype: str = "f16"
     # The model; beside it, as `.curve.jsonl`, how far off it was at each `val_every`, as it is measured.
-    out_kmdl: str | None = None
+    out_gmdl: str | None = None
     init_checkpoint: str | None = None
     # High-throughput GPU & multi-GPU training options (backwards-compatible defaults).
     channels_last: bool = True
@@ -439,7 +439,7 @@ def _prepare_step_inputs(
     if sample.get("target_rgb") is None:
         raise ValueError(
             "training sample is missing required `target_rgb` supervision tensor "
-            "(export training `.kpb2` bundles with `kerf posterior dataset`)"
+            "(export training `.gpb2` bundles with `gauge posterior dataset`)"
         )
     nb = (device.type == "cuda") if non_blocking is None else bool(non_blocking)
     sync_ok = (device.type != "cuda") if allow_sync is None else bool(allow_sync)
@@ -1022,35 +1022,35 @@ def evaluate_matcher(
 
 
 def held_back(files: int) -> int:
-    """How many of so many Kerf files are not trained on but scored, the last ones."""
+    """How many of so many Gauge files are not trained on but scored, the last ones."""
     # Of many files, enough to hold each kind of scene: a net can better rooms and spoil what stands
     # under a sky, and three rooms do not say so.
     return max(1, min(3, files // 5), min(8, files // 25)) if files >= 2 else 0
 
 
-def _split_kpb2_train_val(
-    kpb2_paths: list[str | Path],
-    val_kpb2_paths: list[str | Path] | None,
+def _split_gpb2_train_val(
+    gpb2_paths: list[str | Path],
+    val_gpb2_paths: list[str | Path] | None,
     max_cache_bytes: int = 0,
-) -> tuple[Kpb2SequenceDataset, list[list[dict[str, Any]]], list[int] | None, list[str]]:
-    """Build strictly disjoint train/val `.kpb2` sets (zero file or frame leakage)."""
+) -> tuple[Gpb2SequenceDataset, list[list[dict[str, Any]]], list[int] | None, list[str]]:
+    """Build strictly disjoint train/val `.gpb2` sets (zero file or frame leakage)."""
     warnings_out: list[str] = []
-    paths = [Path(p) for p in kpb2_paths]
-    if val_kpb2_paths:
-        train_ds = Kpb2SequenceDataset(paths, max_cache_bytes=max_cache_bytes)
-        val_ds = Kpb2SequenceDataset(list(val_kpb2_paths))
+    paths = [Path(p) for p in gpb2_paths]
+    if val_gpb2_paths:
+        train_ds = Gpb2SequenceDataset(paths, max_cache_bytes=max_cache_bytes)
+        val_ds = Gpb2SequenceDataset(list(val_gpb2_paths))
         val_seqs = [val_ds[i] for i in range(min(3, len(val_ds)))]
         return train_ds, val_seqs, None, warnings_out
 
     if len(paths) >= 2:
         n_val = held_back(len(paths))
-        train_ds = Kpb2SequenceDataset(paths[:-n_val], max_cache_bytes=max_cache_bytes)
-        val_ds = Kpb2SequenceDataset(paths[-n_val:])
+        train_ds = Gpb2SequenceDataset(paths[:-n_val], max_cache_bytes=max_cache_bytes)
+        val_ds = Gpb2SequenceDataset(paths[-n_val:])
         val_seqs = [val_ds[i] for i in range(len(val_ds))]
         return train_ds, val_seqs, None, warnings_out
 
-    # Single .kpb2 file: hold out tail target frame(s) so validation stays strictly disjoint and non-anchor.
-    full_ds = Kpb2SequenceDataset(paths)
+    # Single .gpb2 file: hold out tail target frame(s) so validation stays strictly disjoint and non-anchor.
+    full_ds = Gpb2SequenceDataset(paths)
     n_frames = full_ds.num_frames(0)
     target_idxs = full_ds.target_frame_indices(0)
     if n_frames >= 3 and len(target_idxs) >= 2:
@@ -1062,7 +1062,7 @@ def _split_kpb2_train_val(
         return full_ds, [val_seq], train_frame_slice, warnings_out
 
     warnings_out.append(
-        "Only one short .kpb2 file (< 3 frames) was supplied; validation overlaps training data."
+        "Only one short .gpb2 file (< 3 frames) was supplied; validation overlaps training data."
     )
     return full_ds, [full_ds[0]], None, warnings_out
 
@@ -1196,12 +1196,12 @@ def _check_checkpoint_arch_compat(
 
 
 def _checkpoint_config(checkpoint_path: str | Path) -> GlintConfig:
-    """What a `.kmdl` or `.pt` checkpoint says it is."""
+    """What a `.gmdl` or `.pt` checkpoint says it is."""
     p = Path(checkpoint_path)
     if not p.is_file():
         raise FileNotFoundError(f"init_checkpoint not found: `{p}`")
-    if p.suffix.lower() == ".kmdl":
-        return load_glint_from_kmdl(p)[0]
+    if p.suffix.lower() == ".gmdl":
+        return load_glint_from_gmdl(p)[0]
     payload = torch.load(p, map_location="cpu", weights_only=True)
     said = payload.get("config") if isinstance(payload, dict) else None
     if not isinstance(said, dict):
@@ -1214,18 +1214,18 @@ def _load_init_checkpoint(
     checkpoint_path: str | Path,
     device: torch.device,
 ) -> dict[str, Any]:
-    """Load pretrained weights from a `.kmdl` capsule or `.pt` PyTorch checkpoint for fine-tuning."""
+    """Load pretrained weights from a `.gmdl` capsule or `.pt` PyTorch checkpoint for fine-tuning."""
     p = Path(checkpoint_path)
     if not p.is_file():
         raise FileNotFoundError(f"init_checkpoint not found: `{p}`")
 
-    if p.suffix.lower() == ".kmdl":
-        cfg_ckpt, sd_ckpt, manifest = load_glint_from_kmdl(p, device=device)
+    if p.suffix.lower() == ".gmdl":
+        cfg_ckpt, sd_ckpt, manifest = load_glint_from_gmdl(p, device=device)
         _check_checkpoint_arch_compat(matcher.cfg, cfg_ckpt.to_dict(), p)
         matcher.net.load_state_dict(sd_ckpt, strict=True)
         return {
             "path": str(p),
-            "format": "kmdl",
+            "format": "gmdl",
             "version": str(manifest.get("version", "")),
             "tensors": len(sd_ckpt),
         }
@@ -1256,18 +1256,18 @@ def _load_init_checkpoint(
 def train_glint(
     tcfg: TrainConfig,
     *,
-    kpb2_paths: list[str | Path] | None = None,
-    val_kpb2_paths: list[str | Path] | None = None,
+    gpb2_paths: list[str | Path] | None = None,
+    val_gpb2_paths: list[str | Path] | None = None,
     image_paths: list[str | Path] | None = None,
     val_image_paths: list[str | Path] | None = None,
     hdr_sampling_weight: float = 3.0,
-    kpb2_mix_ratio: float = 0.5,
+    gpb2_mix_ratio: float = 0.5,
 ) -> tuple[GlintFlowMatcher, dict[str, Any]]:
     """Run the full 3-stage GLINT curriculum (Stage 1 -> Stage 2 -> Stage 3 ReFlow).
 
-    Accepts `.kpb2` bundles (`kpb2_paths`), real HDR/EXR/PNG/JPG folders (`image_paths`),
-    or both simultaneously (mixing batches by `kpb2_mix_ratio`), with automatic disjoint
-    train/val splits, optional pretrained `.kmdl`/`.pt` checkpoint resume (`tcfg.init_checkpoint`),
+    Accepts `.gpb2` bundles (`gpb2_paths`), real HDR/EXR/PNG/JPG folders (`image_paths`),
+    or both simultaneously (mixing batches by `gpb2_mix_ratio`), with automatic disjoint
+    train/val splits, optional pretrained `.gmdl`/`.pt` checkpoint resume (`tcfg.init_checkpoint`),
     GPU batched data synthesis + async prefetcher, `channels_last` + `torch.compile`, native
     multi-GPU NCCL DDP (`tcfg.ddp=True`), and fallback to procedural HDR sequences.
     """
@@ -1436,7 +1436,7 @@ def train_glint(
             scheduler = None
 
         train_frame_slice: list[int] | None = None
-        kpb2_dataset: Kpb2SequenceDataset | None = None
+        gpb2_dataset: Gpb2SequenceDataset | None = None
         img_dataset: RealHdrSelfSupervisedDataset | None = None
         # What is scored is shared out: were it all one GPU's, the rest would stand idle meanwhile.
         share = slice(rank, None, world_size) if ddp_active else slice(None)
@@ -1445,12 +1445,12 @@ def train_glint(
         cache_bytes = int(max(0.25, float(tcfg.image_cache_gb)) * 1024 * 1024 * 1024)
         rank_data_seed = int(tcfg.seed) + rank * 100_003
 
-        if kpb2_paths:
-            kpb2_dataset, kpb2_val_seqs, train_frame_slice, split_warns = _split_kpb2_train_val(
-                kpb2_paths, val_kpb2_paths, cache_bytes
+        if gpb2_paths:
+            gpb2_dataset, gpb2_val_seqs, train_frame_slice, split_warns = _split_gpb2_train_val(
+                gpb2_paths, val_gpb2_paths, cache_bytes
             )
             warnings_list.extend(split_warns)
-            val_seqs.extend(kpb2_val_seqs[share])
+            val_seqs.extend(gpb2_val_seqs[share])
 
         if image_paths:
             _say("Decoding the pictures to score on...")
@@ -1476,7 +1476,7 @@ def train_glint(
             warnings_list.extend(img_warns)
             val_seqs.extend(img_val_seqs)
 
-        if kpb2_dataset is None and img_dataset is None:
+        if gpb2_dataset is None and img_dataset is None:
             val_seqs = [
                 make_synthetic_sequence(
                     tcfg.seq_frames,
@@ -1493,23 +1493,23 @@ def train_glint(
         # Some of what is trained on, scored beside what is held back: how well the net has learned
         # what it is taught, against how well that carries over.
         taught_seqs: list[list[dict[str, Any]]] = []
-        curve_out = Path(tcfg.out_kmdl).with_suffix(".curve.jsonl") if tcfg.out_kmdl else None
+        curve_out = Path(tcfg.out_gmdl).with_suffix(".curve.jsonl") if tcfg.out_gmdl else None
         draws_curve = tcfg.val_every > 0 and curve_out is not None
         if draws_curve:
-            if kpb2_dataset is not None:
-                files = len(kpb2_dataset)
-                some = min(files, max(3, len(kpb2_val_seqs)))
+            if gpb2_dataset is not None:
+                files = len(gpb2_dataset)
+                some = min(files, max(3, len(gpb2_val_seqs)))
                 taught_seqs += [
-                    [kpb2_dataset.get_frame(at, t) for t in train_frame_slice]
+                    [gpb2_dataset.get_frame(at, t) for t in train_frame_slice]
                     if train_frame_slice is not None
-                    else kpb2_dataset[at]
+                    else gpb2_dataset[at]
                     for at in sorted({i * files // some for i in range(some)})[share]
                 ]
             if img_dataset is not None and len(img_dataset) > 0:
                 taught_seqs += [
                     img_dataset.sample_sequence(i, device="cpu") for i in range(len(img_val_seqs))
                 ]
-            if kpb2_dataset is None and img_dataset is None:
+            if gpb2_dataset is None and img_dataset is None:
                 taught_seqs = [
                     make_synthetic_sequence(
                         tcfg.seq_frames,
@@ -1523,19 +1523,19 @@ def train_glint(
                     for i in range(len(val_seqs))
                 ]
 
-        if kpb2_dataset is not None and img_dataset is not None:
-            data_source = "kpb2+real_hdr"
-        elif kpb2_dataset is not None:
-            data_source = "kpb2"
+        if gpb2_dataset is not None and img_dataset is not None:
+            data_source = "gpb2+real_hdr"
+        elif gpb2_dataset is not None:
+            data_source = "gpb2"
         elif img_dataset is not None:
             data_source = "real_hdr"
         else:
             data_source = "synthetic"
 
-        if kpb2_dataset is None and img_dataset is not None:
+        if gpb2_dataset is None and img_dataset is not None:
             pictures_alone = (
                 "Trained on pictures alone: they have no reflected light, normals, depth or materials, "
-                "and bounce light only in `harmonize`. Add `.kpb2` files of `kerf posterior dataset` "
+                "and bounce light only in `harmonize`. Add `.gpb2` files of `gauge posterior dataset` "
                 "for the net to learn light."
             )
             warnings_list.append(pictures_alone)
@@ -1578,27 +1578,27 @@ def train_glint(
         bs = max(1, int(tcfg.batch_size))
         n_seq_cfg = max(1, int(tcfg.seq_frames))
 
-        def _pick_use_kpb2() -> bool:
-            if kpb2_dataset is not None and img_dataset is not None:
-                return float(torch.rand((), generator=kind_gen).item()) < float(kpb2_mix_ratio)
-            return kpb2_dataset is not None
+        def _pick_use_gpb2() -> bool:
+            if gpb2_dataset is not None and img_dataset is not None:
+                return float(torch.rand((), generator=kind_gen).item()) < float(gpb2_mix_ratio)
+            return gpb2_dataset is not None
 
         def _build_single_frame_jobs(n_steps: int, base_offset: int) -> list[dict[str, Any]]:
             jobs: list[dict[str, Any]] = []
             for m_idx in range(n_steps * grad_accum):
                 base_step = base_offset + m_idx
-                pick_kpb2 = _pick_use_kpb2()
-                if pick_kpb2 and kpb2_dataset is not None and len(kpb2_dataset) > 0:
+                pick_gpb2 = _pick_use_gpb2()
+                if pick_gpb2 and gpb2_dataset is not None and len(gpb2_dataset) > 0:
                     picks: list[tuple[int, int]] = []
                     for _ in range(bs):
-                        file_idx = int(torch.randint(0, len(kpb2_dataset), (1,), generator=data_gen).item())
-                        t_cands = kpb2_dataset.target_frame_indices(file_idx)
+                        file_idx = int(torch.randint(0, len(gpb2_dataset), (1,), generator=data_gen).item())
+                        t_cands = gpb2_dataset.target_frame_indices(file_idx)
                         if train_frame_slice is not None:
                             allowed_set = set(train_frame_slice)
                             t_cands = [t for t in t_cands if t in allowed_set] or list(train_frame_slice)
                         pick = int(torch.randint(0, len(t_cands), (1,), generator=data_gen).item())
                         picks.append((file_idx, t_cands[pick]))
-                    jobs.append({"kind": "kpb2_batch", "picks": picks})
+                    jobs.append({"kind": "gpb2_batch", "picks": picks})
                 elif img_dataset is not None and len(img_dataset) > 0:
                     seq_indices = [base_step * bs + bi for bi in range(bs)]
                     f_per_item = [[(base_step + bi) % n_seq_cfg] for bi in range(bs)]
@@ -1621,25 +1621,25 @@ def train_glint(
             for m_idx in range(n_steps * grad_accum):
                 base_step = base_offset + m_idx
                 use_pair = (m_idx % 2) == 0
-                pick_kpb2 = _pick_use_kpb2()
-                if pick_kpb2 and kpb2_dataset is not None and len(kpb2_dataset) > 0:
+                pick_gpb2 = _pick_use_gpb2()
+                if pick_gpb2 and gpb2_dataset is not None and len(gpb2_dataset) > 0:
                     if use_pair:
                         f_idxs = [
-                            int(torch.randint(0, len(kpb2_dataset), (1,), generator=data_gen).item())
+                            int(torch.randint(0, len(gpb2_dataset), (1,), generator=data_gen).item())
                             for _ in range(bs)
                         ]
-                        jobs.append({"kind": "kpb2_seq", "file_indices": f_idxs})
+                        jobs.append({"kind": "gpb2_seq", "file_indices": f_idxs})
                     else:
                         picks = []
                         for _ in range(bs):
-                            file_idx = int(torch.randint(0, len(kpb2_dataset), (1,), generator=data_gen).item())
-                            t_cands = kpb2_dataset.target_frame_indices(file_idx)
+                            file_idx = int(torch.randint(0, len(gpb2_dataset), (1,), generator=data_gen).item())
+                            t_cands = gpb2_dataset.target_frame_indices(file_idx)
                             if train_frame_slice is not None:
                                 allowed_set = set(train_frame_slice)
                                 t_cands = [t for t in t_cands if t in allowed_set] or list(train_frame_slice)
                             pick = int(torch.randint(0, len(t_cands), (1,), generator=data_gen).item())
                             picks.append((file_idx, t_cands[pick]))
-                        jobs.append({"kind": "kpb2_batch", "picks": picks})
+                        jobs.append({"kind": "gpb2_batch", "picks": picks})
                 elif img_dataset is not None and len(img_dataset) > 0:
                     seq_indices = [base_step * bs + bi for bi in range(bs)]
                     if use_pair:
@@ -1673,13 +1673,13 @@ def train_glint(
             jobs: list[dict[str, Any]] = []
             for m_idx in range(n_steps * grad_accum):
                 base_step = base_offset + m_idx
-                pick_kpb2 = _pick_use_kpb2()
-                if pick_kpb2 and kpb2_dataset is not None and len(kpb2_dataset) > 0:
+                pick_gpb2 = _pick_use_gpb2()
+                if pick_gpb2 and gpb2_dataset is not None and len(gpb2_dataset) > 0:
                     f_idxs = [
-                        int(torch.randint(0, len(kpb2_dataset), (1,), generator=data_gen).item())
+                        int(torch.randint(0, len(gpb2_dataset), (1,), generator=data_gen).item())
                         for _ in range(bs)
                     ]
-                    jobs.append({"kind": "kpb2_seq", "file_indices": f_idxs})
+                    jobs.append({"kind": "gpb2_seq", "file_indices": f_idxs})
                 elif img_dataset is not None and len(img_dataset) > 0:
                     seq_indices = [base_step * bs + bi for bi in range(bs)]
                     jobs.append(
@@ -1718,9 +1718,9 @@ def train_glint(
                     pin_memory=nb_cuda,
                 )
                 return "hdr_raw_seq", raw
-            if kind == "kpb2_batch":
-                assert kpb2_dataset is not None
-                samples = [kpb2_dataset.get_frame(fi, ti) for fi, ti in job["picks"]]
+            if kind == "gpb2_batch":
+                assert gpb2_dataset is not None
+                samples = [gpb2_dataset.get_frame(fi, ti) for fi, ti in job["picks"]]
                 batch = collate_frame_batch(samples)
                 return "ready_single", _pin_recursive(batch) if nb_cuda else batch
             if kind == "hdr_cpu":
@@ -1742,14 +1742,14 @@ def train_glint(
                 else:
                     out_seq = [collate_frame_batch([sq[t] for sq in seqs]) for t in range(len(seqs[0]))]
                 return "ready_seq", _pin_recursive(out_seq) if nb_cuda else out_seq
-            if kind == "kpb2_seq":
-                assert kpb2_dataset is not None
+            if kind == "gpb2_seq":
+                assert gpb2_dataset is not None
                 seqs = []
                 for fi in job["file_indices"]:
                     if train_frame_slice is not None:
-                        seqs.append([kpb2_dataset.get_frame(fi, t) for t in train_frame_slice])
+                        seqs.append([gpb2_dataset.get_frame(fi, t) for t in train_frame_slice])
                     else:
-                        seqs.append(kpb2_dataset[fi])
+                        seqs.append(gpb2_dataset[fi])
                 if len(seqs) == 1:
                     out_seq = seqs[0]
                 else:
@@ -2558,7 +2558,7 @@ def train_glint(
             "trust": list(mcfg.trust),
             "data": {
                 "source": data_source,
-                "kpb2_train_files": len(kpb2_dataset) if kpb2_dataset is not None else 0,
+                "gpb2_train_files": len(gpb2_dataset) if gpb2_dataset is not None else 0,
                 "image_train_hdr_files": img_stats["train_hdr"],
                 "image_train_sdr_files": img_stats["train_sdr"],
                 "image_val_files": img_stats["val_files"],
@@ -2596,15 +2596,15 @@ def train_glint(
         }
         if final_val_metrics is not None:
             report["final_val"] = final_val_metrics
-        if is_main and tcfg.out_kmdl:
-            export_info = export_glint_to_kmdl(
+        if is_main and tcfg.out_gmdl:
+            export_info = export_glint_to_gmdl(
                 raw_ema_net,
                 mcfg,
-                tcfg.out_kmdl,
-                dtype=tcfg.kmdl_dtype,
+                tcfg.out_gmdl,
+                dtype=tcfg.gmdl_dtype,
                 extra_metadata={"preset": tcfg.preset},
             )
-            report["kmdl"] = {
+            report["gmdl"] = {
                 "path": export_info["path"],
                 "sha256": export_info["sha256"],
                 "bytes": export_info["bytes"],

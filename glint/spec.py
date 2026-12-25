@@ -4,11 +4,11 @@ GLINT — Geometric Log-radiance Invariant Nyquist Transport (Null-Space Rectifi
 realism residual oracle).
 
 Versioning policy: GLINT uses 4-digit zero-padded sequential revisions (`0001`, `0002`, `0003`, ...),
-matching GEODE's model-centric versioning policy. Industrial Kerf consumes GLINT natively in-process
-via `.kmdl` v2 capsules (`crates/compute/kerf-glint`), synchronized from this file via
-`python3 -m glint.export_rust_mirror --check`, while `.kpb2` remains the offline training and
+matching GEODE's model-centric versioning policy. GAUGE consumes GLINT natively in-process
+via `.gmdl` v2 capsules (`crates/compute/gauge-glint`), synchronized from this file via
+`python3 -m glint.export_rust_mirror --check`, while `.gpb2` remains the offline training and
 benchmarking dataset format. Backward-compatible with `0001`/`0002` optical capsules. Deterministic
-physical Real2Sim inversion is owned by `ZeroModel` in Rust (`kerf-sim::sensors`).
+physical Real2Sim inversion is owned by `ZeroModel` in Rust (`gauge-sim::sensors`).
 """
 
 from __future__ import annotations
@@ -56,7 +56,7 @@ GLINT_COND_PHYS_CHANNELS = 35
 GLINT_COND_BEFORE_SURFACES = 29
 GLINT_IN_PHYS_CHANNELS = 3 + GLINT_COND_PHYS_CHANNELS  # 38
 
-# Posterior v2 optical tensor requirements matching `kerf_generate_api::posterior::CATALOG`.
+# Posterior v2 optical tensor requirements matching `gauge_generate_api::posterior::CATALOG`.
 GLINT_REQUIRED_TENSORS: tuple[str, ...] = ("direct_radiance",)
 GLINT_OPTIONAL_TENSORS: tuple[str, ...] = (
     "indirect_diffuse",

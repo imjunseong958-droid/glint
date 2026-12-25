@@ -28,7 +28,7 @@ jobs:
           leanchecker-args: GlintProofs
 
   zero-torch-spec:
-    name: Pure-Python Spec, Rust Mirror & KPB2 Codec (zero-torch)
+    name: Pure-Python Spec, Rust Mirror & GPB2 Codec (zero-torch)
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -38,13 +38,13 @@ jobs:
           python-version: "3.13"
       - name: Install numpy and pytest only (no PyTorch)
         run: python -m pip install --upgrade pip && pip install numpy pytest
-      - name: Verify zero-torch glint.spec, license, glint.export_rust_mirror, glint.kpb2, and glint.open_datasets
+      - name: Verify zero-torch glint.spec, license, glint.export_rust_mirror, glint.gpb2, and glint.open_datasets
         run: |
           PYTHONPATH=. pytest -v tests/test_rust_mirror.py
           PYTHONPATH=. python -c "
           import sys
           import numpy as np
-          from glint import GLINT_MODEL_VERSION, GLINT_NONCOMMERCIAL_LICENSE, GlintConfig, kpb2
+          from glint import GLINT_MODEL_VERSION, GLINT_NONCOMMERCIAL_LICENSE, GlintConfig, gpb2
           from glint.open_datasets import OPEN_SOURCE_CATALOG, OpenFetchConfig
           assert 'torch' not in sys.modules
           assert GLINT_NONCOMMERCIAL_LICENSE == 'PolyForm-Noncommercial-1.0.0'
@@ -54,10 +54,10 @@ jobs:
               cfg = GlintConfig.preset(name)
               assert GlintConfig.from_dict(cfg.to_dict()) == cfg
           arr = np.ones((1, 4, 4, 3), dtype=np.float16)
-          blob = kpb2.encode('request', {'stream_c': {}}, [{'name': 'direct_radiance', 'dtype': 'f16', 'shape': [1, 4, 4, 3], 'data': arr}])
-          c = kpb2.parse(blob, expected_kind='request')
+          blob = gpb2.encode('request', {'stream_c': {}}, [{'name': 'direct_radiance', 'dtype': 'f16', 'shape': [1, 4, 4, 3], 'data': arr}])
+          c = gpb2.parse(blob, expected_kind='request')
           assert c.array('direct_radiance').shape == (1, 4, 4, 3)
-          print(f'Zero-torch GLINT {GLINT_MODEL_VERSION} spec + mirror + kpb2 + open_datasets verified!')
+          print(f'Zero-torch GLINT {GLINT_MODEL_VERSION} spec + mirror + gpb2 + open_datasets verified!')
           "
       - name: Verify export_rust_mirror CLI roundtrip and --check
         run: |
@@ -65,14 +65,14 @@ jobs:
           trap 'rm -rf "$tmpdir"' EXIT
           PYTHONPATH=. python3 -m glint.export_rust_mirror --out-dir "$tmpdir"
           PYTHONPATH=. python3 -m glint.export_rust_mirror --check --out-dir "$tmpdir"
-      - name: Verify Rust schema mirror against industrial-kerf (when present)
+      - name: Verify Rust schema mirror against gauge (when present)
         run: |
-          if [ -n "${KERF_REPO_DIR:-}" ]; then
+          if [ -n "${GAUGE_REPO_DIR:-}" ]; then
             PYTHONPATH=. python3 -m glint.export_rust_mirror --check
-          elif [ -f "../industrial-kerf/crates/compute/kerf-glint/src/generated/schema.rs" ]; then
+          elif [ -f "../gauge/crates/compute/gauge-glint/src/generated/schema.rs" ]; then
             PYTHONPATH=. python3 -m glint.export_rust_mirror --check
           else
-            echo "Sibling industrial-kerf checkout not present; skipping cross-repo schema.rs check (set KERF_REPO_DIR to enforce)."
+            echo "Sibling gauge checkout not present; skipping cross-repo schema.rs check (set GAUGE_REPO_DIR to enforce)."
           fi
 
   invariants:

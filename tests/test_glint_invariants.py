@@ -15,7 +15,7 @@ from glint.benchmarks import benchmark_linear_hdr_conservation, benchmark_projec
 from glint.canonical_ref import PairedRefTensor
 from glint.data import collate_frame_batch, make_synthetic_sequence
 from glint.flow import GlintFlowMatcher
-from glint.kmdl import export_glint_to_kmdl, load_glint_from_kmdl
+from glint.gmdl import export_glint_to_gmdl, load_glint_from_gmdl
 from glint.model import pack_conditioning_tensors, warp_feature_backward
 from glint.projector import LogRadianceCodec, MetricNyquistOrthogonalProjector
 from glint.spec import (
@@ -166,7 +166,7 @@ def test_zero_init_homotopy_and_fno_gradients_at_high_resolution() -> None:
     )
     assert torch.allclose(out_rgb, l_init, atol=1e-5, rtol=1e-5)
 
-    # 2. High-resolution bottleneck gradient check (old Kerf-Bridge skipped mid_attn above 128x128!).
+    # 2. High-resolution bottleneck gradient check (old Gauge-Bridge skipped mid_attn above 128x128!).
     with torch.no_grad():
         matcher.net.out_proj.weight.fill_(0.01)
 
@@ -200,19 +200,19 @@ def test_zero_init_homotopy_and_fno_gradients_at_high_resolution() -> None:
     assert float(matcher.net.ref_fusion.k_proj.weight.grad.abs().sum().item()) > 0.0
 
 
-def test_kmdl_export_and_reload_exact_parity(tmp_path: Path) -> None:
+def test_gmdl_export_and_reload_exact_parity(tmp_path: Path) -> None:
     cfg = GlintConfig.research()
     m1 = GlintFlowMatcher(cfg)
     with torch.no_grad():
         m1.net.out_proj.weight.normal_(0.0, 0.02)
 
-    kmdl_file = tmp_path / "glint_nano.kmdl"
-    info = export_glint_to_kmdl(m1.net, cfg, kmdl_file, dtype="f32")
+    gmdl_file = tmp_path / "glint_nano.gmdl"
+    info = export_glint_to_gmdl(m1.net, cfg, gmdl_file, dtype="f32")
     assert info["manifest"]["family"] == GLINT_MODEL_FAMILY
     assert info["manifest"]["version"] == GLINT_MODEL_VERSION
     assert info["manifest"]["metadata"]["license"] == "PolyForm-Noncommercial-1.0.0"
 
-    cfg2, sd2, manifest2 = load_glint_from_kmdl(kmdl_file)
+    cfg2, sd2, manifest2 = load_glint_from_gmdl(gmdl_file)
     assert cfg2 == cfg
     assert manifest2["family"] == GLINT_MODEL_FAMILY
     assert manifest2["metadata"]["license"] == "PolyForm-Noncommercial-1.0.0"
@@ -231,7 +231,7 @@ def test_kmdl_export_and_reload_exact_parity(tmp_path: Path) -> None:
 
 def test_three_stage_training_improves_over_l_init_with_zero_obs_error(tmp_path: Path) -> None:
     """Short CPU curriculum run must strictly improve sub-Nyquist/CG log-MSE while keeping E_obs == 0."""
-    kmdl_out = tmp_path / "trained_nano.kmdl"
+    gmdl_out = tmp_path / "trained_nano.gmdl"
     _, report = train_glint(
         TrainConfig(
             preset="research",
@@ -243,10 +243,10 @@ def test_three_stage_training_improves_over_l_init_with_zero_obs_error(tmp_path:
             height=24,
             width=24,
             seed=7,
-            out_kmdl=str(kmdl_out),
+            out_gmdl=str(gmdl_out),
         )
     )
-    assert kmdl_out.is_file()
+    assert gmdl_out.is_file()
     assert math.isfinite(report["last_loss"])
     assert report["val"]["val_max_obs_err"] < 1e-6
     assert report["val"]["val_log_mse_pred"] < report["val"]["val_log_mse_init"]
@@ -547,8 +547,8 @@ def test_odd_non_power_of_two_resolution_forward_backward_and_ode() -> None:
     assert bool(torch.isfinite(out_rgb).all().item())
 
 
-def test_safe_optimizer_step_and_kmdl_corruption(tmp_path: Path) -> None:
-    """Verify NaN grad guard and .kmdl corruption rejection."""
+def test_safe_optimizer_step_and_gmdl_corruption(tmp_path: Path) -> None:
+    """Verify NaN grad guard and .gmdl corruption rejection."""
     # 1. _safe_optimizer_step must skip NaN/Inf gradients without touching weights
     p = torch.nn.Parameter(torch.tensor([1.0, -2.0, 3.0], dtype=torch.float32))
     opt = torch.optim.AdamW([p], lr=1e-1)
@@ -567,24 +567,24 @@ def test_safe_optimizer_step_and_kmdl_corruption(tmp_path: Path) -> None:
     assert _safe_optimizer_step([p], opt, sched, grad_clip=1.0) is True
     assert not torch.equal(p.detach(), p_orig) and bool(torch.isfinite(p).all().item())
 
-    # 2. .kmdl SHA-256 and truncation rejection
+    # 2. .gmdl SHA-256 and truncation rejection
     cfg = GlintConfig.research()
     m = GlintFlowMatcher(cfg)
-    good = tmp_path / "nano.kmdl"
-    export_glint_to_kmdl(m.net, cfg, good, dtype="f16")
+    good = tmp_path / "nano.gmdl"
+    export_glint_to_gmdl(m.net, cfg, good, dtype="f16")
     raw = bytearray(good.read_bytes())
 
-    bad_sha = tmp_path / "bad_sha.kmdl"
+    bad_sha = tmp_path / "bad_sha.gmdl"
     b1 = bytearray(raw)
     b1[-1] ^= 0xFF
     bad_sha.write_bytes(bytes(b1))
     with pytest.raises(ValueError, match="SHA-256"):
-        load_glint_from_kmdl(bad_sha)
+        load_glint_from_gmdl(bad_sha)
 
-    trunc = tmp_path / "trunc.kmdl"
+    trunc = tmp_path / "trunc.gmdl"
     trunc.write_bytes(bytes(raw[:52]))
     with pytest.raises(ValueError, match="truncated"):
-        load_glint_from_kmdl(trunc)
+        load_glint_from_gmdl(trunc)
 
 
 def test_kaggle_t4_vectorized_ewa_self_adjoint_proj_and_batched_stage2():
@@ -843,21 +843,21 @@ def test_lagrangian_noise_transport_unit_variance_and_temporal_locking() -> None
     assert 0.85 <= full_var <= 1.15, f"Full disocclusion variance drifted: {full_var}"
 
 
-def test_kpb2_holdout_anisotropy_normalization_caching_and_zero_val_leakage(
+def test_gpb2_holdout_anisotropy_normalization_caching_and_zero_val_leakage(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Verify Kpb2SequenceDataset normalizes Kerf holdout additive G = sum(w J^T J), skips anchor
+    """Verify Gpb2SequenceDataset normalizes Gauge holdout additive G = sum(w J^T J), skips anchor
     frames in Stage 1, caches SHA-256 verification, and train_glint keeps train/val strictly disjoint."""
     import numpy as np
 
-    from glint import kpb2
-    from glint.data import Kpb2SequenceDataset
-    from glint.train import _split_kpb2_train_val
+    from glint import gpb2
+    from glint.data import Gpb2SequenceDataset
+    from glint.train import _split_gpb2_train_val
 
     h, w, n_frames = 18, 24, 3
     w1, w2 = w // 3, (2 * w) // 3
 
-    def write_holdout_kpb2(path: Path, seed_offset: float) -> None:
+    def write_holdout_gpb2(path: Path, seed_offset: float) -> None:
         direct = np.full((n_frames, h, w, 3), 0.3 + seed_offset, dtype=np.float16)
         target = np.full((n_frames, h, w, 3), 0.6 + seed_offset, dtype=np.float16)
         footage = np.zeros((n_frames, h, w, 3), dtype=np.float16)
@@ -872,7 +872,7 @@ def test_kpb2_holdout_anisotropy_normalization_caching_and_zero_val_leakage(
         aniso[0, :, :, 0] = 10.0
         aniso[0, :, :, 2] = 10.0
 
-        # Frames 1, 2: target frames with 3 regimes in Kerf additive natural-parameter convention:
+        # Frames 1, 2: target frames with 3 regimes in Gauge additive natural-parameter convention:
         #   [0:w1]   unobserved: prec=0, aniso=(0, 0, 0)
         #   [w1:w2]  stretched:  prec=10, G = 10 * diag(0.25, 1.0) = (2.5, 0, 10)
         #   [w2:w]   well-samp:  prec=10, G = 10 * diag(1.0, 1.0)  = (10, 0, 10)
@@ -900,7 +900,7 @@ def test_kpb2_holdout_anisotropy_normalization_caching_and_zero_val_leakage(
             "cross_time_holdout": {"observation_version": 1, "targets": [{"frame": 1}, {"frame": 2}]},
             "extra": {"holdout": {"anisotropy": "G = sum(w J^T J)"}},
         }
-        blob = kpb2.encode(
+        blob = gpb2.encode(
             "file",
             manifest,
             [
@@ -914,21 +914,21 @@ def test_kpb2_holdout_anisotropy_normalization_caching_and_zero_val_leakage(
         )
         path.write_bytes(blob)
 
-    paths = [tmp_path / f"seq_{i}.kpb2" for i in range(3)]
+    paths = [tmp_path / f"seq_{i}.gpb2" for i in range(3)]
     for i, p in enumerate(paths):
-        write_holdout_kpb2(p, 0.05 * i)
+        write_holdout_gpb2(p, 0.05 * i)
 
     # 1. Verify LRU cache + single SHA-256 verification per file + anchor-frame skipping.
     verify_calls = 0
-    orig_verify = kpb2.Container.verify_hashes
+    orig_verify = gpb2.Container.verify_hashes
 
     def spy_verify(self):
         nonlocal verify_calls
         verify_calls += 1
         return orig_verify(self)
 
-    monkeypatch.setattr(kpb2.Container, "verify_hashes", spy_verify)
-    ds = Kpb2SequenceDataset(paths)
+    monkeypatch.setattr(gpb2.Container, "verify_hashes", spy_verify)
+    ds = Gpb2SequenceDataset(paths)
     assert ds.target_frame_indices(0) == [1, 2]
     f1 = ds.get_frame(0, 1)
     f2 = ds.get_frame(0, 2)
@@ -947,15 +947,15 @@ def test_kpb2_holdout_anisotropy_normalization_caching_and_zero_val_leakage(
     assert bool(gates["hard_lock"][:, :, :, w2:].all()), "Well-sampled observed pixels must be hard-locked"
 
     # 3. Verify zero train/val leakage on multi-file AND single-file splits!
-    train_ds, val_seqs, frame_slice, _ = _split_kpb2_train_val(paths, None)
+    train_ds, val_seqs, frame_slice, _ = _split_gpb2_train_val(paths, None)
     assert frame_slice is None
     assert len(train_ds) == 2 and len(val_seqs) == 1
     assert set(train_ds.paths).isdisjoint({paths[-1]})
 
-    train_ds_1, val_seqs_1, frame_slice_1, _ = _split_kpb2_train_val([paths[0]], None)
+    train_ds_1, val_seqs_1, frame_slice_1, _ = _split_gpb2_train_val([paths[0]], None)
     assert frame_slice_1 == [0, 1] and len(val_seqs_1) == 1 and len(val_seqs_1[0]) == 1
 
-    # 4. End-to-end training on Kerf holdout .kpb2 files runs cleanly with zero obs error.
+    # 4. End-to-end training on Gauge holdout .gpb2 files runs cleanly with zero obs error.
     _, rep = train_glint(
         TrainConfig(
             preset="research",
@@ -966,7 +966,7 @@ def test_kpb2_holdout_anisotropy_normalization_caching_and_zero_val_leakage(
             use_amp=False,
             device="cpu",
         ),
-        kpb2_paths=paths,
+        gpb2_paths=paths,
     )
     assert rep["steps_run"] == 7
     assert rep["skipped_nonfinite_steps"] == 0
@@ -1195,11 +1195,11 @@ def test_guided_filter_edge_preservation_and_homography_jacobian_exactness() -> 
     assert ratio_y > 0.70, f"Unstretched Y axis over-attenuated wave (ratio={ratio_y:.3f})"
 
 
-def test_real_hdr_selfsup_dataset_training_mixed_kpb2_and_cli(tmp_path: Path) -> None:
+def test_real_hdr_selfsup_dataset_training_mixed_gpb2_and_cli(tmp_path: Path) -> None:
     """Verify RealHdrSelfSupervisedDataset invariants, disjoint split, standalone + mixed training, and CLI."""
     import numpy as np
 
-    from glint import kpb2
+    from glint import gpb2
     from glint.data import RealHdrSelfSupervisedDataset, write_radiance_hdr
     from glint.cli import cli_main
     from glint.train import _split_image_train_val
@@ -1321,8 +1321,8 @@ def test_real_hdr_selfsup_dataset_training_mixed_kpb2_and_cli(tmp_path: Path) ->
     assert train_ds is not None and stats["train_hdr"] == 5 and stats["val_files"] == 1
     assert len(val_seqs) >= 1
 
-    # 3. Standalone real-HDR end-to-end 3-stage training + .kmdl export.
-    hdr_kmdl = tmp_path / "glint_real_hdr.kmdl"
+    # 3. Standalone real-HDR end-to-end 3-stage training + .gmdl export.
+    hdr_gmdl = tmp_path / "glint_real_hdr.gmdl"
     _, rep = train_glint(
         TrainConfig(
             preset="research",
@@ -1335,7 +1335,7 @@ def test_real_hdr_selfsup_dataset_training_mixed_kpb2_and_cli(tmp_path: Path) ->
             width=32,
             use_amp=False,
             device="cpu",
-            out_kmdl=str(hdr_kmdl),
+            out_gmdl=str(hdr_gmdl),
         ),
         image_paths=[img_dir],
         hdr_sampling_weight=3.0,
@@ -1345,9 +1345,9 @@ def test_real_hdr_selfsup_dataset_training_mixed_kpb2_and_cli(tmp_path: Path) ->
     assert rep["data"]["image_train_hdr_files"] == 5 and rep["data"]["image_val_files"] == 1
     assert rep["steps_run"] == 7 and rep["skipped_nonfinite_steps"] == 0
     assert rep["val"]["val_max_obs_err"] < 1e-5
-    assert hdr_kmdl.is_file()
+    assert hdr_gmdl.is_file()
 
-    # 4. Mixed .kpb2 + real-HDR co-training smoke test.
+    # 4. Mixed .gpb2 + real-HDR co-training smoke test.
     h_k, w_k, n_fk = 32, 32, 3
     direct_k = np.full((n_fk, h_k, w_k, 3), 0.45, dtype=np.float16)
     target_k = np.full((n_fk, h_k, w_k, 3), 0.85, dtype=np.float16)
@@ -1370,9 +1370,9 @@ def test_real_hdr_selfsup_dataset_training_mixed_kpb2_and_cli(tmp_path: Path) ->
         ],
         "cross_time_holdout": {"observation_version": 1},
     }
-    kpb2_file = tmp_path / "mix.kpb2"
-    kpb2_file.write_bytes(
-        kpb2.encode(
+    gpb2_file = tmp_path / "mix.gpb2"
+    gpb2_file.write_bytes(
+        gpb2.encode(
             "file",
             manifest_k,
             [
@@ -1398,17 +1398,17 @@ def test_real_hdr_selfsup_dataset_training_mixed_kpb2_and_cli(tmp_path: Path) ->
             use_amp=False,
             device="cpu",
         ),
-        kpb2_paths=[kpb2_file],
+        gpb2_paths=[gpb2_file],
         image_paths=[img_dir],
-        kpb2_mix_ratio=0.5,
+        gpb2_mix_ratio=0.5,
     )
-    assert rep_mix["data"]["source"] == "kpb2+real_hdr"
+    assert rep_mix["data"]["source"] == "gpb2+real_hdr"
     assert not any(w.startswith("Trained on pictures alone") for w in rep_mix["warnings"])
     assert rep_mix["steps_run"] == 4 and rep_mix["skipped_nonfinite_steps"] == 0
     assert rep_mix["val"]["val_max_obs_err"] < 1e-5
 
     # 5. CLI `glint train --image-dir ...` smoke test.
-    cli_out = tmp_path / "cli_real_hdr.kmdl"
+    cli_out = tmp_path / "cli_real_hdr.gmdl"
     rc = cli_main(
         [
             "train",
@@ -1435,14 +1435,14 @@ def test_real_hdr_selfsup_dataset_training_mixed_kpb2_and_cli(tmp_path: Path) ->
     assert rc == 0 and cli_out.is_file()
 
 
-def test_checkpoint_resume_finetune_kmdl_pt_and_cli(tmp_path: Path) -> None:
-    """Verify Phase-1 -> Phase-2 fine-tuning from .kmdl and .pt checkpoints, exact weight parity, and CLI."""
+def test_checkpoint_resume_finetune_gmdl_pt_and_cli(tmp_path: Path) -> None:
+    """Verify Phase-1 -> Phase-2 fine-tuning from .gmdl and .pt checkpoints, exact weight parity, and CLI."""
     from glint.cli import cli_main
 
-    kmdl_p1 = tmp_path / "phase1_nano.kmdl"
+    gmdl_p1 = tmp_path / "phase1_nano.gmdl"
     pt_p1 = tmp_path / "phase1_nano.pt"
 
-    # 1. Stage-1 pretrain and export both FP16 .kmdl and FP32 .pt checkpoints.
+    # 1. Stage-1 pretrain and export both FP16 .gmdl and FP32 .pt checkpoints.
     ema_p1, rep_p1 = train_glint(
         TrainConfig(
             preset="research",
@@ -1455,10 +1455,10 @@ def test_checkpoint_resume_finetune_kmdl_pt_and_cli(tmp_path: Path) -> None:
             seed=11,
             use_amp=False,
             device="cpu",
-            out_kmdl=str(kmdl_p1),
+            out_gmdl=str(gmdl_p1),
         )
     )
-    assert rep_p1["init_checkpoint"] is None and kmdl_p1.is_file()
+    assert rep_p1["init_checkpoint"] is None and gmdl_p1.is_file()
     torch.save(
         {
             "preset": "research",
@@ -1469,7 +1469,7 @@ def test_checkpoint_resume_finetune_kmdl_pt_and_cli(tmp_path: Path) -> None:
         pt_p1,
     )
 
-    # 2. Zero-step resume from FP32 .pt must preserve weights bit-identically; .kmdl within FP16 quantization.
+    # 2. Zero-step resume from FP32 .pt must preserve weights bit-identically; .gmdl within FP16 quantization.
     ema_pt0, rep_pt0 = train_glint(
         TrainConfig(
             preset="research",
@@ -1498,13 +1498,13 @@ def test_checkpoint_resume_finetune_kmdl_pt_and_cli(tmp_path: Path) -> None:
             width=24,
             use_amp=False,
             device="cpu",
-            init_checkpoint=str(kmdl_p1),
+            init_checkpoint=str(gmdl_p1),
         )
     )
-    assert rep_km0["init_checkpoint"]["format"] == "kmdl"
+    assert rep_km0["init_checkpoint"]["format"] == "gmdl"
     for k, v1 in ema_p1.net.state_dict().items():
         max_diff = float((v1.cpu() - ema_km0.net.state_dict()[k].cpu()).abs().max().item())
-        assert max_diff < 2e-3, f".kmdl FP16 resume drift on `{k}`: {max_diff:.3e}"
+        assert max_diff < 2e-3, f".gmdl FP16 resume drift on `{k}`: {max_diff:.3e}"
 
     # With no size said, a checkpoint is trained on at its own.
     ema_own, rep_own = train_glint(
@@ -1529,20 +1529,20 @@ def test_checkpoint_resume_finetune_kmdl_pt_and_cli(tmp_path: Path) -> None:
                 stage3_steps=0,
                 height=24,
                 width=24,
-                init_checkpoint=str(kmdl_p1),
+                init_checkpoint=str(gmdl_p1),
             )
         )
 
-    # 4. Fine-tune end-to-end via CLI `--init-checkpoint` + `--kpb2-mix`.
-    cli_ft = tmp_path / "phase2_ft.kmdl"
+    # 4. Fine-tune end-to-end via CLI `--init-checkpoint` + `--gpb2-mix`.
+    cli_ft = tmp_path / "phase2_ft.gmdl"
     rc = cli_main(
         [
             "train",
             "--preset",
             "research",
             "--init-checkpoint",
-            str(kmdl_p1),
-            "--kpb2-mix",
+            str(gmdl_p1),
+            "--gpb2-mix",
             "0.7",
             "--lr",
             "1e-4",
@@ -1565,18 +1565,18 @@ def test_checkpoint_resume_finetune_kmdl_pt_and_cli(tmp_path: Path) -> None:
     assert rc == 0 and cli_ft.is_file()
 
 
-def test_kpb2_wire_format_matches_industrial_kerf_64b_header() -> None:
-    """`glint.kpb2` must match Industrial Kerf's canonical 64-byte KPB2 v2 binary header byte-for-byte."""
+def test_gpb2_wire_format_matches_gauge_64b_header() -> None:
+    """`glint.gpb2` must match GAUGE's canonical 64-byte GPB2 v2 binary header byte-for-byte."""
     import struct
     import numpy as np
-    from glint import kpb2
+    from glint import gpb2
 
-    assert kpb2.HEADER_LEN == 64
-    assert kpb2.HEADER_STRUCT.size == 64
-    assert kpb2.ALIGN == 64
+    assert gpb2.HEADER_LEN == 64
+    assert gpb2.HEADER_STRUCT.size == 64
+    assert gpb2.ALIGN == 64
 
     rgb = np.linspace(0.1, 1.5, 1 * 3 * 5 * 3, dtype=np.float32).reshape(1, 3, 5, 3)
-    raw_req = kpb2.encode(
+    raw_req = gpb2.encode(
         "request",
         {"size": [5, 3], "stream_c": {}},
         [{"name": "direct_radiance", "dtype": "f16", "shape": [1, 3, 5, 3], "data": rgb}],
@@ -1597,39 +1597,39 @@ def test_kpb2_wire_format_matches_industrial_kerf_64b_header() -> None:
         zero_pad,
         flags,
     ) = struct.unpack_from("<4sIQQQQQQB3sI", raw_req, 0)
-    assert magic == b"KPRQ"
+    assert magic == b"GPRQ"
     assert version == 2
     assert total_len == len(raw_req)
     assert manifest_off == 64
     assert data_off % 64 == 0 and data_off >= 64 + manifest_len
     assert data_len % 64 == 0 and data_off + data_len == total_len
     assert seq_id == 42
-    assert cont_code == kpb2.CONTINUITY_CODE["edit_delta"]
+    assert cont_code == gpb2.CONTINUITY_CODE["edit_delta"]
     assert zero_pad == b"\x00\x00\x00"
     assert flags == 0
 
-    parsed = kpb2.parse(raw_req, expected_kind="request")
+    parsed = gpb2.parse(raw_req, expected_kind="request")
     assert parsed.seq_id == 42 and parsed.continuity == "edit_delta"
     np.testing.assert_allclose(parsed.array("direct_radiance"), rgb.astype(np.float16))
 
-    # Non-zero flags must be refused (matches Kerf's Kpb2Error::UnknownFlags).
+    # Non-zero flags must be refused (matches Gauge's Gpb2Error::UnknownFlags).
     bad_flags = bytearray(raw_req)
     struct.pack_into("<I", bad_flags, 60, 1)
-    with pytest.raises(kpb2.Kpb2Error):
-        kpb2.parse(bytes(bad_flags), expected_kind="request")
+    with pytest.raises(gpb2.Gpb2Error):
+        gpb2.parse(bytes(bad_flags), expected_kind="request")
 
     # File containers must forbid slabs and zero out header continuity code.
-    raw_file = kpb2.encode(
+    raw_file = gpb2.encode(
         "file",
         {"frames": 1, "size": [5, 3], "stream_c": [{}]},
         [{"name": "direct_radiance", "dtype": "f16", "shape": [1, 3, 5, 3], "data": rgb}],
         continuity="cut",
     )
     assert raw_file[56] == 0
-    parsed_file = kpb2.parse(raw_file, expected_kind="file")
+    parsed_file = gpb2.parse(raw_file, expected_kind="file")
     parsed_file.verify_hashes()
-    with pytest.raises(kpb2.Kpb2Error):
-        kpb2.encode(
+    with pytest.raises(gpb2.Gpb2Error):
+        gpb2.encode(
             "file",
             {"frames": 1, "size": [5, 3], "stream_c": [{}]},
             [{"name": "direct_radiance", "dtype": "f16", "shape": [1, 3, 5, 3], "slab": "a" * 64}],
@@ -1843,7 +1843,7 @@ def test_phase_abc_sync_free_canonical_ref_batched_gpu_synth_and_perf_trainer(tm
             assert r.batch_size == 4 and r.batch_idx is not None and 0 <= r.batch_idx < 4
 
     # 3. End-to-end `train_glint` with gpu_data_synth + prefetch_batches=2 + grad_accum=2 + warmup_steps=2.
-    out_kmdl = tmp_path / "opt_nano.kmdl"
+    out_gmdl = tmp_path / "opt_nano.gmdl"
     _, rep = train_glint(
         TrainConfig(
             preset="research",
@@ -1862,7 +1862,7 @@ def test_phase_abc_sync_free_canonical_ref_batched_gpu_synth_and_perf_trainer(tm
             gpu_data_synth=True,
             prefetch_batches=2,
             image_cache_gb=0.5,
-            out_kmdl=str(out_kmdl),
+            out_gmdl=str(out_gmdl),
         ),
         image_paths=[img_dir],
     )
@@ -1873,7 +1873,7 @@ def test_phase_abc_sync_free_canonical_ref_batched_gpu_synth_and_perf_trainer(tm
     assert pf["gpu_data_synth"] is True and pf["samples_per_sec"] > 0.0 and pf["avg_step_ms"] > 0.0
 
     # 4. New CLI optimization flags + `--out-pt` + `--report-json`.
-    cli_kmdl = tmp_path / "cli_opt.kmdl"
+    cli_gmdl = tmp_path / "cli_opt.gmdl"
     cli_pt = tmp_path / "cli_opt.pt"
     cli_rep = tmp_path / "cli_opt_report.json"
     rc = cli_main(
@@ -1891,12 +1891,12 @@ def test_phase_abc_sync_free_canonical_ref_batched_gpu_synth_and_perf_trainer(tm
             "--image-cache-gb", "0.5",
             "--height", "24",
             "--width", "24",
-            "--out", str(cli_kmdl),
+            "--out", str(cli_gmdl),
             "--out-pt", str(cli_pt),
             "--report-json", str(cli_rep),
         ]
     )
-    assert rc == 0 and cli_kmdl.is_file() and cli_pt.is_file() and cli_rep.is_file()
+    assert rc == 0 and cli_gmdl.is_file() and cli_pt.is_file() and cli_rep.is_file()
     parsed_rep = json.loads(cli_rep.read_text(encoding="utf-8"))
     assert parsed_rep["perf"]["effective_batch_size"] == 4 and parsed_rep["val"]["val_max_obs_err"] == 0.0
 
@@ -1906,7 +1906,7 @@ def test_channels_last_4d_fno_autocast_and_triton_fallback(
 ) -> None:
     """Regression guard for Kaggle 2xT4 DDP/AMP crashes:
     1. `apply_channels_last_4d` converts all 4D Conv2d weights without crashing on 5D FNO `w_x`/`w_y`.
-    2. `SpectralFnoBlock2d` stays FP32/complex64 inside `torch.amp.autocast` and exports cleanly to `.kmdl`.
+    2. `SpectralFnoBlock2d` stays FP32/complex64 inside `torch.amp.autocast` and exports cleanly to `.gmdl`.
     3. `triton_ops` runtime fallback degrades cleanly to exact PyTorch ops.
     """
     import torch.nn as nn
@@ -1959,10 +1959,10 @@ def test_channels_last_4d_fno_autocast_and_triton_fallback(
     assert torch.isfinite(ac_out).all()
     assert torch.allclose(ac_out.float(), ref_out, atol=5e-2, rtol=5e-2)
 
-    # `.kmdl` export/reload from a `channels_last` model remains numerically consistent.
-    kmdl_path = tmp_path / "channels_last_nano.kmdl"
-    export_glint_to_kmdl(matcher.net, cfg, kmdl_path, dtype="f32")
-    cfg_re, sd_re, _ = load_glint_from_kmdl(kmdl_path)
+    # `.gmdl` export/reload from a `channels_last` model remains numerically consistent.
+    gmdl_path = tmp_path / "channels_last_nano.gmdl"
+    export_glint_to_gmdl(matcher.net, cfg, gmdl_path, dtype="f32")
+    cfg_re, sd_re, _ = load_glint_from_gmdl(gmdl_path)
     reloaded = GlintFlowMatcher(cfg_re)
     reloaded.net.load_state_dict(sd_re, strict=True)
     with torch.no_grad():
@@ -2167,10 +2167,10 @@ def test_subgraph_compile_zero_recompiles_sm_gate_and_torch_caches(
         assert len(compiled_graphs) == 2, f"Expected 2 compiled subgraphs (0 recompiles), got {compiled_graphs}"
         assert all(n > 50 for n in compiled_graphs), f"Unexpected tiny compiled graphs: {compiled_graphs}"
 
-        # `.kmdl` export/reload works identically from a subgraph-compiled network.
-        kmdl_p = tmp_path / "compiled_subgraphs.kmdl"
-        export_glint_to_kmdl(net_comp, cfg, kmdl_p, dtype="f32")
-        cfg_re, sd_re, _ = load_glint_from_kmdl(kmdl_p)
+        # `.gmdl` export/reload works identically from a subgraph-compiled network.
+        gmdl_p = tmp_path / "compiled_subgraphs.gmdl"
+        export_glint_to_gmdl(net_comp, cfg, gmdl_p, dtype="f32")
+        cfg_re, sd_re, _ = load_glint_from_gmdl(gmdl_p)
         assert cfg_re == cfg and len(sd_re) == len(net_eager.state_dict())
         net_comp.disable_compile()
         assert net_comp.is_compiled is False
@@ -2603,8 +2603,8 @@ def test_pictures_are_not_dropped_when_a_decoder_is_first_imported_in_threads(
 
 
 def test_which_frames_to_draw_is_known_without_reading_a_files_tensors(tmp_path, monkeypatch) -> None:
-    from glint import kpb2
-    from glint.data import Kpb2SequenceDataset
+    from glint import gpb2
+    from glint.data import Gpb2SequenceDataset
 
     paths = []
     for at in range(3):
@@ -2614,25 +2614,25 @@ def test_which_frames_to_draw_is_known_without_reading_a_files_tensors(tmp_path,
             {"name": name, "dtype": "f16", "shape": [3, 8, 8, 3], "data": drawn}
             for name in ("direct_radiance", "target_rgb")
         ]
-        paths.append(tmp_path / f"{at}.kpb2")
-        paths[-1].write_bytes(kpb2.encode("file", {"frames": 3, "size": [8, 8], "stream_c": said}, tensors))
+        paths.append(tmp_path / f"{at}.gpb2")
+        paths[-1].write_bytes(gpb2.encode("file", {"frames": 3, "size": [8, 8], "stream_c": said}, tensors))
 
-    files = Kpb2SequenceDataset(paths, max_cached_files=1)
+    files = Gpb2SequenceDataset(paths, max_cached_files=1)
     with monkeypatch.context() as patched:
         patched.setattr(files, "_load_file", lambda idx: pytest.fail("read the tensors"))
         assert [files.target_frame_indices(at) for at in range(3)] == [[1, 2]] * 3
         assert files.num_frames(0) == 3
 
     # As many files as asked for are kept, and more only while they fit.
-    roomy = Kpb2SequenceDataset(paths, max_cached_files=1, max_cache_bytes=1 << 20)
+    roomy = Gpb2SequenceDataset(paths, max_cached_files=1, max_cache_bytes=1 << 20)
     for at in range(3):
         files.get_frame(at, 1)
         roomy.get_frame(at, 1)
     assert (len(files._cache), len(roomy._cache)) == (1, 3)
 
     paths[0].write_bytes(paths[0].read_bytes()[:80])
-    with pytest.raises(kpb2.Kpb2Error):
-        Kpb2SequenceDataset(paths).num_frames(0)
+    with pytest.raises(gpb2.Gpb2Error):
+        Gpb2SequenceDataset(paths).num_frames(0)
 
 
 def test_a_slow_run_says_how_far_it_is_between_its_log_steps(tmp_path, monkeypatch, capsys) -> None:
@@ -2656,7 +2656,7 @@ def test_two_processes_share_the_scoring_and_score_as_one_does(tmp_path) -> None
     import sys
 
     def curve(name: str, *launch: str) -> tuple[list[dict], dict]:
-        out = tmp_path / f"{name}.kmdl"
+        out = tmp_path / f"{name}.gmdl"
         asked = "train --stage1 2 --stage2 1 --stage3 1 --height 16 --width 16 --seq-frames 2 --val-every 2"
         command = [sys.executable, "-m", *launch, *asked.split(), "--out", out, "--report-json", tmp_path / name]
         if launch[0] != "glint.cli":
@@ -2799,8 +2799,8 @@ def test_a_net_that_is_not_trusted_serves_the_engines_picture(tmp_path) -> None:
     assert torch.allclose(none, l_init, atol=1e-5, rtol=1e-5) and not torch.allclose(whole, l_init, atol=1e-3)
     gates["open"] = torch.zeros((1, 1, 1, 1))
     assert torch.equal(matcher.sample_ode(*asked, init_noise=noise)[0], whole)
-    export_glint_to_kmdl(matcher.net, matcher.cfg, tmp_path / "trusted.kmdl")
-    assert load_glint_from_kmdl(tmp_path / "trusted.kmdl")[0] == matcher.cfg
+    export_glint_to_gmdl(matcher.net, matcher.cfg, tmp_path / "trusted.gmdl")
+    assert load_glint_from_gmdl(tmp_path / "trusted.gmdl")[0] == matcher.cfg
 
 
 def test_each_scored_frame_has_its_own_empty_places() -> None:
@@ -2883,18 +2883,18 @@ def test_the_net_is_told_the_surface_and_one_from_before_is_not() -> None:
 
 
 def test_zero_torch_spec_and_optical_catalog_import() -> None:
-    """`glint`, `glint.spec`, and `glint.kpb2` (31 optical tensors, 6 optical modes) must remain zero-torch."""
+    """`glint`, `glint.spec`, and `glint.gpb2` (31 optical tensors, 6 optical modes) must remain zero-torch."""
     import subprocess
     import sys
 
     code = """
 import sys
-from glint import GLINT_MODES, GLINT_MODEL_VERSION, GlintConfig, kpb2
+from glint import GLINT_MODES, GLINT_MODEL_VERSION, GlintConfig, gpb2
 assert 'torch' not in sys.modules
 assert GLINT_MODEL_VERSION == '0003'
 assert len(GLINT_MODES) == 6
-assert len(kpb2.CATALOG) == 31
-assert len(kpb2.SPEC) == 31
+assert len(gpb2.CATALOG) == 31
+assert len(gpb2.SPEC) == 31
 raw = GlintConfig.research().to_dict()
 raw['physics'] = {'modality': 'ir_thermography', 'sigma_obs': 0.08}
 raw['unknown_future_flag'] = True
@@ -2904,21 +2904,21 @@ assert GlintConfig.from_dict(raw) == GlintConfig.research()
     assert res.returncode == 0, res.stderr
 
 
-def test_kmdl_ignores_unknown_config_keys_and_loads_legacy_capsules(tmp_path: Path) -> None:
-    """Verify `.kmdl` v2 loads legacy `0002` optical capsules and ignores unknown keys (e.g. legacy `physics` blocks)."""
+def test_gmdl_ignores_unknown_config_keys_and_loads_legacy_capsules(tmp_path: Path) -> None:
+    """Verify `.gmdl` v2 loads legacy `0002` optical capsules and ignores unknown keys (e.g. legacy `physics` blocks)."""
     import hashlib
     import json
     import struct
 
-    from glint.kmdl import HEADER_BYTES, KMDL_ALIGNMENT, KMDL_MAGIC, _align_up, _compute_kmdl_sha256
+    from glint.gmdl import HEADER_BYTES, GMDL_ALIGNMENT, GMDL_MAGIC, _align_up, _compute_gmdl_sha256
 
     cfg = GlintConfig.sized(8)
     matcher = GlintFlowMatcher(cfg)
 
     # 1. Legacy 0002 optical capsule
-    p0002 = tmp_path / "optical_0002.kmdl"
-    export_glint_to_kmdl(matcher.net, cfg, p0002, version="0002", dtype="f16")
-    cfg_2, sd_2, man_2 = load_glint_from_kmdl(p0002)
+    p0002 = tmp_path / "optical_0002.gmdl"
+    export_glint_to_gmdl(matcher.net, cfg, p0002, version="0002", dtype="f16")
+    cfg_2, sd_2, man_2 = load_glint_from_gmdl(p0002)
     assert cfg_2 == cfg
     assert man_2["version"] == "0002"
     assert len(sd_2) == sum(1 for _ in matcher.net.named_parameters())
@@ -2928,19 +2928,19 @@ def test_kmdl_ignores_unknown_config_keys_and_loads_legacy_capsules(tmp_path: Pa
     m_len, flags = struct.unpack_from("<II", raw, 8)
     m_start = HEADER_BYTES
     m_end = m_start + m_len
-    slab_start = _align_up(m_end, KMDL_ALIGNMENT)
+    slab_start = _align_up(m_end, GMDL_ALIGNMENT)
     manifest = json.loads(raw[m_start:m_end].decode("utf-8"))
     slab = raw[slab_start:]
     manifest["version"] = GLINT_MODEL_VERSION
     manifest["config"]["physics"] = {"modality": "ir_thermography", "sigma_obs": 0.08}
     manifest["config"]["extra_legacy_key"] = 123
     new_m_json = json.dumps(manifest, separators=(",", ":"), sort_keys=True).encode("utf-8")
-    digest = _compute_kmdl_sha256(new_m_json, slab)
-    pad_len = _align_up(HEADER_BYTES + len(new_m_json), KMDL_ALIGNMENT) - (HEADER_BYTES + len(new_m_json))
-    p_legacy = tmp_path / "legacy_extra_keys.kmdl"
-    p_legacy.write_bytes(KMDL_MAGIC + struct.pack("<II", len(new_m_json), flags) + digest + new_m_json + (b"\x00" * pad_len) + slab)
+    digest = _compute_gmdl_sha256(new_m_json, slab)
+    pad_len = _align_up(HEADER_BYTES + len(new_m_json), GMDL_ALIGNMENT) - (HEADER_BYTES + len(new_m_json))
+    p_legacy = tmp_path / "legacy_extra_keys.gmdl"
+    p_legacy.write_bytes(GMDL_MAGIC + struct.pack("<II", len(new_m_json), flags) + digest + new_m_json + (b"\x00" * pad_len) + slab)
 
-    cfg_3, sd_3, man_3 = load_glint_from_kmdl(p_legacy)
+    cfg_3, sd_3, man_3 = load_glint_from_gmdl(p_legacy)
     assert cfg_3 == cfg
     assert man_3["version"] == GLINT_MODEL_VERSION
     assert set(sd_3) == set(sd_2)

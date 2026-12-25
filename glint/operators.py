@@ -8,7 +8,7 @@ under a minimal tangent/adjoint protocol:
 - `fisher_weight(u=None) -> W_obs` (observation inverse-variance / Fisher metric)
 
 satisfying the exact adjoint identity `<dy, jacobian_apply(du, u)> == <jacobian_adjoint(dy, u), du>`
-to machine precision. Deterministic physical sensor operators live in Rust (`kerf-sim::sensors`).
+to machine precision. Deterministic physical sensor operators live in Rust (`gauge-sim::sensors`).
 """
 
 from __future__ import annotations

@@ -1,4 +1,4 @@
-"""Pure in-process GLINT optical inference & `.kpb2` offline batch tests (zero HTTP)."""
+"""Pure in-process GLINT optical inference & `.gpb2` offline batch tests (zero HTTP)."""
 
 from __future__ import annotations
 
@@ -8,7 +8,7 @@ import numpy as np
 import pytest
 import torch
 
-from glint import kpb2
+from glint import gpb2
 from glint.infer import GlintPosteriorAdapter
 from glint.spec import GlintConfig
 
@@ -38,10 +38,10 @@ def _stream_c(continuity: str, paired_refs: list[dict] | None = None) -> dict:
     }
 
 
-def test_adapter_missing_kmdl_failfast_and_f32_footage_lock(tmp_path: Path) -> None:
-    """Explicit missing `.kmdl` fails fast and f32 `footage_rgb` hard-lock works cleanly."""
+def test_adapter_missing_gmdl_failfast_and_f32_footage_lock(tmp_path: Path) -> None:
+    """Explicit missing `.gmdl` fails fast and f32 `footage_rgb` hard-lock works cleanly."""
     with pytest.raises(FileNotFoundError):
-        GlintPosteriorAdapter(kmdl_path=tmp_path / "does_not_exist.kmdl", device="cpu")
+        GlintPosteriorAdapter(gmdl_path=tmp_path / "does_not_exist.gmdl", device="cpu")
 
     adapter = GlintPosteriorAdapter(cfg=GlintConfig.research(), device="cpu")
     w, h = 16, 16
@@ -49,18 +49,18 @@ def test_adapter_missing_kmdl_failfast_and_f32_footage_lock(tmp_path: Path) -> N
     footage_f32 = np.full((1, h, w, 3), 1.5, dtype=np.float32)
     precision = np.full((1, h, w, 1), 10.0, dtype=np.float32)
     tensors = {
-        "direct_radiance": ({"name": "direct_radiance", "dtype": "f16", "shape": [1, h, w, 3]}, kpb2.pack_array("f16", direct)),
-        "footage_rgb": ({"name": "footage_rgb", "dtype": "f32", "shape": [1, h, w, 3]}, kpb2.pack_array("f32", footage_f32)),
-        "precision": ({"name": "precision", "dtype": "f32", "shape": [1, h, w, 1]}, kpb2.pack_array("f32", precision)),
+        "direct_radiance": ({"name": "direct_radiance", "dtype": "f16", "shape": [1, h, w, 3]}, gpb2.pack_array("f16", direct)),
+        "footage_rgb": ({"name": "footage_rgb", "dtype": "f32", "shape": [1, h, w, 3]}, gpb2.pack_array("f32", footage_f32)),
+        "precision": ({"name": "precision", "dtype": "f32", "shape": [1, h, w, 1]}, gpb2.pack_array("f32", precision)),
     }
     outputs, rms, _ = adapter.step(adapter.new_state(), _stream_c("cut"), "cut", (w, h), tensors)
     assert rms == 0.0
-    out_rgb = kpb2.unpack_array("f16", outputs[0]["data"], [1, h, w, 3])
+    out_rgb = gpb2.unpack_array("f16", outputs[0]["data"], [1, h, w, 3])
     assert np.allclose(out_rgb.astype(np.float32), 1.5, atol=1e-3)
 
 
-def test_kpb2_batch_holdout_anisotropy_normalization_and_noise_flush() -> None:
-    """`run_kpb2_file` auto-normalizes Kerf holdout `G = sum(w J^T J)` by precision
+def test_gpb2_batch_holdout_anisotropy_normalization_and_noise_flush() -> None:
+    """`run_gpb2_file` auto-normalizes Gauge holdout `G = sum(w J^T J)` by precision
     and `GlintPosteriorAdapter` tracks and flushes Lagrangian `raw_noise` cleanly on `cut`."""
     adapter = GlintPosteriorAdapter(cfg=GlintConfig.research(), device="cpu")
     w, h = 18, 12
@@ -72,7 +72,7 @@ def test_kpb2_batch_holdout_anisotropy_normalization_and_noise_flush() -> None:
     prec = np.zeros((2, h, w, 1), dtype=np.float32)
     prec[:, :, w1:, :] = 10.0
     aniso = np.zeros((2, h, w, 3), dtype=np.float16)
-    # Kerf additive natural-parameter convention:
+    # Gauge additive natural-parameter convention:
     #   [0:w1]  unobserved: (0, 0, 0)
     #   [w1:w2] stretched:  10 * diag(0.25, 1.0) = (2.5, 0, 10)
     #   [w2:w]  well-samp:  10 * diag(1.0, 1.0)  = (10, 0, 10)
@@ -81,7 +81,7 @@ def test_kpb2_batch_holdout_anisotropy_normalization_and_noise_flush() -> None:
     aniso[:, :, w2:, 0] = 10.0
     aniso[:, :, w2:, 2] = 10.0
 
-    batch_blob = kpb2.encode(
+    batch_blob = gpb2.encode(
         "file",
         {
             "frames": 2,
@@ -96,8 +96,8 @@ def test_kpb2_batch_holdout_anisotropy_normalization_and_noise_flush() -> None:
             {"name": "anisotropy", "dtype": "f16", "shape": [2, h, w, 3], "data": aniso},
         ],
     )
-    out_bytes = adapter.run_kpb2_file(batch_blob)
-    out_c = kpb2.parse(out_bytes, expected_kind="file")
+    out_bytes = adapter.run_gpb2_file(batch_blob)
+    out_c = gpb2.parse(out_bytes, expected_kind="file")
     frame_meta = out_c.manifest["extra"]["frames"]
     expected_sub_px = h * (w2 - w1)
     expected_lock_px = h * (w - w2)
@@ -109,7 +109,7 @@ def test_kpb2_batch_holdout_anisotropy_normalization_and_noise_flush() -> None:
     # Verify adapter tracks raw_noise on continuous frames and resets cleanly on cut.
     state = adapter.new_state()
     frame_tensors = {
-        "direct_radiance": ({"name": "direct_radiance", "dtype": "f16", "shape": [1, h, w, 3]}, kpb2.pack_array("f16", direct[:1])),
+        "direct_radiance": ({"name": "direct_radiance", "dtype": "f16", "shape": [1, h, w, 3]}, gpb2.pack_array("f16", direct[:1])),
     }
     adapter.step(state, _stream_c("cut"), "cut", (w, h), frame_tensors)
     assert state["raw_noise"] is not None
@@ -153,12 +153,12 @@ def test_inferred_frames_get_the_input_the_net_is_trained_on(monkeypatch, mode) 
         _, target, trained, gates = _prepare_step_inputs(adapter.matcher, frame, torch.device("cpu"))
         tensors = {}
         for name, value in frame.items():
-            spec = kpb2.SPEC.get(name)
+            spec = gpb2.SPEC.get(name)
             if spec is None or name == "target_rgb" or not isinstance(value, torch.Tensor):
                 continue
             array = value.permute(0, 2, 3, 1).numpy()
             entry = {"name": name, "dtype": spec["dtype"], "shape": list(array.shape)}
-            tensors[name] = (entry, kpb2.pack_array(spec["dtype"], array))
+            tensors[name] = (entry, gpb2.pack_array(spec["dtype"], array))
         made, _, said = adapter.step(state, {"policy": policy}, frame["continuity"], (48, 48), tensors)
         assert said["glint"]["nfe"] == 1
         rgb = np.frombuffer(made[0]["data"], "<f2").astype(np.float32).reshape(1, 48, 48, 3)
@@ -174,10 +174,10 @@ def test_inferred_frames_get_the_input_the_net_is_trained_on(monkeypatch, mode) 
         assert (seen[-1] - trained).abs().max().item() < 5e-3
 
 
-def test_a_frame_of_kerf_moves_the_memory_and_a_cut_is_not_all_uncovered(monkeypatch, tmp_path) -> None:
-    """Kerf's `motion_bwd` and `disocclusion`: NaN and 1 at a first frame, and then real."""
+def test_a_frame_of_gauge_moves_the_memory_and_a_cut_is_not_all_uncovered(monkeypatch, tmp_path) -> None:
+    """Gauge's `motion_bwd` and `disocclusion`: NaN and 1 at a first frame, and then real."""
     import glint.infer as infer
-    from glint.data import Kpb2SequenceDataset
+    from glint.data import Gpb2SequenceDataset
     from glint.model import warp_feature_backward
 
     w, h = 16, 8
@@ -189,9 +189,9 @@ def test_a_frame_of_kerf_moves_the_memory_and_a_cut_is_not_all_uncovered(monkeyp
     uncovered[1] = 0.0
     uncovered[1, :, :2] = 1.0
     arrays = {"direct_radiance": direct, "motion_bwd": motion, "disocclusion": uncovered}
-    path = tmp_path / "moving.kpb2"
+    path = tmp_path / "moving.gpb2"
     path.write_bytes(
-        kpb2.encode(
+        gpb2.encode(
             "file",
             {"frames": 2, "size": [w, h], "stream_c": [_stream_c("seek"), _stream_c("continuous")]},
             [
@@ -200,7 +200,7 @@ def test_a_frame_of_kerf_moves_the_memory_and_a_cut_is_not_all_uncovered(monkeyp
             ],
         )
     )
-    first, then = Kpb2SequenceDataset([path])[0]
+    first, then = Gpb2SequenceDataset([path])[0]
     assert float(first["disocclusion"].abs().max()) == 0.0
     assert torch.equal(then["disocclusion"][0, 0, :, :2], torch.ones(h, 2))
     moved = warp_feature_backward(first["direct_radiance"], then["motion_bwd"], then["disocclusion"])
@@ -226,7 +226,7 @@ def test_a_frame_of_kerf_moves_the_memory_and_a_cut_is_not_all_uncovered(monkeyp
         frame = {
             name: (
                 {"name": name, "dtype": "f16", "shape": [1, *array.shape[1:]]},
-                kpb2.pack_array("f16", array[t : t + 1]),
+                gpb2.pack_array("f16", array[t : t + 1]),
             )
             for name, array in arrays.items()
         }
@@ -236,8 +236,8 @@ def test_a_frame_of_kerf_moves_the_memory_and_a_cut_is_not_all_uncovered(monkeyp
 
 
 @pytest.mark.parametrize("least", [2.2250738585072014e-308, 0.5])
-def test_only_what_was_filmed_is_kept_at_the_least_precision_kerf_can_ask(least: float) -> None:
-    """Kerf's `EVERY_OBSERVED_PIXEL` is the least f64 above 0, which an f32 rounds to 0."""
+def test_only_what_was_filmed_is_kept_at_the_least_precision_gauge_can_ask(least: float) -> None:
+    """Gauge's `EVERY_OBSERVED_PIXEL` is the least f64 above 0, which an f32 rounds to 0."""
     w, h = 16, 8
     drawn = np.full((1, h, w, 3), 0.2, dtype=np.float16)
     footage = np.full((1, h, w, 3), 0.9, dtype=np.float16)
@@ -246,7 +246,7 @@ def test_only_what_was_filmed_is_kept_at_the_least_precision_kerf_can_ask(least:
     tensors = {
         name: (
             {"name": name, "dtype": dtype, "shape": list(array.shape)},
-            kpb2.pack_array(dtype, array),
+            gpb2.pack_array(dtype, array),
         )
         for name, dtype, array in (
             ("direct_radiance", "f16", drawn),
@@ -291,7 +291,7 @@ def test_nothing_is_made_where_the_engine_drew_nothing(mode: str) -> None:
     stream_c = _stream_c("seek")
     stream_c["policy"] = {"mode": mode}
     tensors = {
-        name: ({"name": name, "dtype": dtype, "shape": list(data.shape)}, kpb2.pack_array(dtype, data))
+        name: ({"name": name, "dtype": dtype, "shape": list(data.shape)}, gpb2.pack_array(dtype, data))
         for name, (dtype, data) in sent.items()
     }
     outputs, _, _ = adapter.step(adapter.new_state(), stream_c, "seek", (side, side), tensors)

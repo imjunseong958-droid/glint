@@ -1,7 +1,7 @@
-"""Offline training, benchmarking, data fetching, and `.kmdl` export CLI for GLINT.
+"""Offline training, benchmarking, data fetching, and `.gmdl` export CLI for GLINT.
 
-Runtime inference in Industrial Kerf runs natively in Rust/WGPU (`crates/compute/kerf-glint`)
-directly from exported `.kmdl` v2 capsules — there is no HTTP server entrypoint.
+Runtime inference in GAUGE runs natively in Rust/WGPU (`crates/compute/gauge-glint`)
+directly from exported `.gmdl` v2 capsules — there is no HTTP server entrypoint.
 """
 
 from __future__ import annotations
@@ -14,7 +14,7 @@ from pathlib import Path
 import torch
 
 from glint.flow import GlintFlowMatcher
-from glint.kmdl import export_glint_to_kmdl
+from glint.gmdl import export_glint_to_gmdl
 from glint.spec import GLINT_MODEL_VERSION, GlintConfig
 
 
@@ -39,10 +39,10 @@ def cli_main(argv: list[str] | None = None) -> int:
     tr.add_argument("--warmup-steps", type=int, default=0, help="Linear LR warmup optimizer steps")
     tr.add_argument("--seed", type=int, default=42)
     tr.add_argument("--image-dir", action="append", default=None, help="HDR/EXR/PNG/JPG image folder or file (repeatable)")
-    tr.add_argument("--kpb2-dir", action="append", default=None, help=".kpb2 bundle folder or file (repeatable)")
-    tr.add_argument("--kpb2-mix", type=float, default=0.5, help="Fraction of batches drawn from .kpb2 when co-training with --image-dir")
+    tr.add_argument("--gpb2-dir", action="append", default=None, help=".gpb2 bundle folder or file (repeatable)")
+    tr.add_argument("--gpb2-mix", type=float, default=0.5, help="Fraction of batches drawn from .gpb2 when co-training with --image-dir")
     tr.add_argument("--hdr-weight", type=float, default=3.0, help="Relative sampling weight for true linear HDR over SDR")
-    tr.add_argument("--init-checkpoint", default=None, help="Optional pretrained .kmdl or .pt checkpoint to fine-tune from")
+    tr.add_argument("--init-checkpoint", default=None, help="Optional pretrained .gmdl or .pt checkpoint to fine-tune from")
     tr.add_argument("--rich-hdr", action="store_true", help="Use rich sunlit HDR procedural generator if no data attached")
     tr.add_argument("--compile", action="store_true", help="Enable torch.compile on U-Net + wavelet loss (CUDA)")
     tr.add_argument("--no-channels-last", action="store_true", help="Disable NHWC channels_last Tensor Core layout on CUDA")
@@ -53,7 +53,7 @@ def cli_main(argv: list[str] | None = None) -> int:
     tr.add_argument("--log-every", type=int, default=0, help="Print training telemetry every N optimizer steps")
     tr.add_argument("--val-every", type=int, default=0, help="Score the net every N optimizer steps, and write its errors beside --out as .curve.jsonl")
     tr.add_argument("--ddp", action="store_true", help="Enable multi-GPU NCCL DDP (launch via torchrun)")
-    tr.add_argument("--out", default="glint_research.kmdl")
+    tr.add_argument("--out", default="glint_research.gmdl")
     tr.add_argument("--out-pt", default=None, help="Optional FP32 EMA PyTorch checkpoint output path (.pt)")
     tr.add_argument("--report-json", default=None, help="Optional JSON training report output path")
     tr.add_argument("--device", default="cpu")
@@ -64,9 +64,9 @@ def cli_main(argv: list[str] | None = None) -> int:
     be = sub.add_parser(
         "bench", help="Score trained models by the measures papers report, time them, and draw it as a page"
     )
-    be.add_argument("--kmdl", action="append", required=True, help="A trained model (repeatable)")
+    be.add_argument("--gmdl", action="append", required=True, help="A trained model (repeatable)")
     be.add_argument(
-        "--held-dir", action="append", default=[], help=".kpb2 files to score on, called by the folder (repeatable)"
+        "--held-dir", action="append", default=[], help=".gpb2 files to score on, called by the folder (repeatable)"
     )
     be.add_argument(
         "--traced-dir",
@@ -81,7 +81,7 @@ def cli_main(argv: list[str] | None = None) -> int:
     be.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     be.add_argument("--out", default="./bench", help="The folder of report.html and bench.json")
 
-    exp = sub.add_parser("export", help="Export a fresh preset .kmdl v2 capsule")
+    exp = sub.add_parser("export", help="Export a fresh preset .gmdl v2 capsule")
     exp.add_argument("--preset", default="research", help=f"Its size: {sizes}")
     exp.add_argument("--dtype", default="f16", choices=["f16", "f32"])
     exp.add_argument("--out", required=True)
@@ -108,9 +108,9 @@ def cli_main(argv: list[str] | None = None) -> int:
     fd.add_argument("--seed", type=int, default=42, help="Deterministic stratified sampling seed")
 
     mr = sub.add_parser(
-        "make-rooms", help="Write random rooms for `kerf posterior dataset` to make training files of"
+        "make-rooms", help="Write random rooms for `gauge posterior dataset` to make training files of"
     )
-    mr.add_argument("--out-dir", default="./rooms", help="A folder a room, each with its project.kerf")
+    mr.add_argument("--out-dir", default="./rooms", help="A folder a room, each with its project.gauge")
     mr.add_argument("--count", type=int, default=400)
     mr.add_argument("--seed", type=int, default=0, help="The first room's seed; the next has the next")
     mr.add_argument("--frames", type=int, default=1, help="How many frames each is long")
@@ -122,7 +122,7 @@ def cli_main(argv: list[str] | None = None) -> int:
         "study", help="Train sizes of the model on the same files for as long, and score each alike"
     )
     st.add_argument("--sizes", default="research", help=f"Comma-separated, each {sizes}")
-    st.add_argument("--kpb2-dir", action="append", required=True, help="Folder to train on (repeatable)")
+    st.add_argument("--gpb2-dir", action="append", required=True, help="Folder to train on (repeatable)")
     st.add_argument(
         "--held-dir", action="append", required=True, help="Folder to score on, by its name (repeatable)"
     )
@@ -150,8 +150,8 @@ def cli_main(argv: list[str] | None = None) -> int:
                 lr=args.lr,
                 device=args.device,
             ),
-            sorted({p for folder in args.kpb2_dir for p in Path(folder).rglob("*.kpb2")}),
-            {Path(folder).name: sorted(Path(folder).rglob("*.kpb2")) for folder in args.held_dir},
+            sorted({p for folder in args.gpb2_dir for p in Path(folder).rglob("*.gpb2")}),
+            {Path(folder).name: sorted(Path(folder).rglob("*.gpb2")) for folder in args.held_dir},
             seeds=[int(seed) for seed in args.seeds.split(",")],
             told=lambda run: print(json.dumps(run), flush=True),
         )
@@ -165,10 +165,10 @@ def cli_main(argv: list[str] | None = None) -> int:
         from glint.report import page
 
         said, looks = bench(
-            args.kmdl,
-            {Path(folder).name: sorted(Path(folder).rglob("*.kpb2")) for folder in args.held_dir},
+            args.gmdl,
+            {Path(folder).name: sorted(Path(folder).rglob("*.gpb2")) for folder in args.held_dir},
             traced={
-                Path(folder).name.replace("_", " "): {p.name: p for p in Path(folder).rglob("*.kpb2")}
+                Path(folder).name.replace("_", " "): {p.name: p for p in Path(folder).rglob("*.gpb2")}
                 for folder in args.traced_dir
             },
             resolutions=[name for name in args.resolutions.split(",") if name],
@@ -190,16 +190,16 @@ def cli_main(argv: list[str] | None = None) -> int:
         if args.ddp or str(args.device).startswith("cuda"):
             configure_kaggle_runtime(num_workers=max(1, world_sz))
 
-        kpb2_files: list[Path] | None = None
-        if args.kpb2_dir:
-            found_kpb2: list[Path] = []
-            for entry in args.kpb2_dir:
+        gpb2_files: list[Path] | None = None
+        if args.gpb2_dir:
+            found_gpb2: list[Path] = []
+            for entry in args.gpb2_dir:
                 p = Path(entry)
                 if p.is_file():
-                    found_kpb2.append(p)
+                    found_gpb2.append(p)
                 elif p.is_dir():
-                    found_kpb2.extend(sorted(p.rglob("*.kpb2")))
-            kpb2_files = sorted(set(found_kpb2)) or None
+                    found_gpb2.extend(sorted(p.rglob("*.gpb2")))
+            gpb2_files = sorted(set(found_gpb2)) or None
 
         ema_matcher, report = train_glint(
             TrainConfig(
@@ -226,13 +226,13 @@ def cli_main(argv: list[str] | None = None) -> int:
                 val_every=args.val_every,
                 ddp=bool(args.ddp),
                 device=args.device,
-                out_kmdl=args.out,
+                out_gmdl=args.out,
                 init_checkpoint=args.init_checkpoint,
             ),
-            kpb2_paths=kpb2_files,
+            gpb2_paths=gpb2_files,
             image_paths=args.image_dir,
             hdr_sampling_weight=args.hdr_weight,
-            kpb2_mix_ratio=args.kpb2_mix,
+            gpb2_mix_ratio=args.gpb2_mix,
         )
         if rank == 0:
             if args.out_pt:
@@ -265,7 +265,7 @@ def cli_main(argv: list[str] | None = None) -> int:
     if args.cmd == "export":
         cfg = GlintConfig.preset(args.preset)
         matcher = GlintFlowMatcher(cfg)
-        info = export_glint_to_kmdl(matcher.net, cfg, args.out, dtype=args.dtype)
+        info = export_glint_to_gmdl(matcher.net, cfg, args.out, dtype=args.dtype)
         print(json.dumps({"path": info["path"], "sha256": info["sha256"], "bytes": info["bytes"]}, indent=2))
         return 0
     if args.cmd == "make-rooms":

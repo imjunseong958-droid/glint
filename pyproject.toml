@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "glint-posterior"
 version = "0.1.0"
-description = "GLINT: Geometric Log-radiance Invariant Nyquist Transport — custom residual posterior for Industrial Kerf"
+description = "GLINT: Geometric Log-radiance Invariant Nyquist Transport — custom residual posterior for GAUGE"
 readme = "README.md"
 requires-python = ">=3.10"
 license = { text = "PolyForm-Noncommercial-1.0.0" }

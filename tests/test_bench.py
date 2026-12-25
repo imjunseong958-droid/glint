@@ -12,7 +12,7 @@ import numpy as np
 import pytest
 import torch
 
-from glint import bench, kpb2, metrics
+from glint import bench, gpb2, metrics
 from glint.cli import cli_main
 
 
@@ -79,20 +79,20 @@ def _scene(path: Path, seed: int, *, frames: int = 2, off: float = 1.1) -> None:
         {"name": name, "dtype": "f16", "shape": [frames, h, w, 3], "data": data}
         for name, data in (("direct_radiance", drawn), ("target_rgb", (drawn * off).astype(np.float16)))
     ]
-    path.write_bytes(kpb2.encode("file", {"frames": frames, "size": [w, h], "stream_c": said}, tensors))
+    path.write_bytes(gpb2.encode("file", {"frames": frames, "size": [w, h], "stream_c": said}, tensors))
 
 
 def test_a_training_and_its_bench_are_drawn_as_measured(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
     for seed in range(6):
-        _scene(tmp_path / "train" / f"{seed}.kpb2", seed)
+        _scene(tmp_path / "train" / f"{seed}.gpb2", seed)
     for seed in range(3):
-        _scene(tmp_path / "held" / f"{seed}.kpb2", 100 + seed)
-        _scene(tmp_path / "one_path" / f"{seed}.kpb2", 100 + seed, off=1.5)
-    kmdl = tmp_path / "glint_small.kmdl"
-    train = ["train", "--preset", "8x1", "--kpb2-dir", str(tmp_path / "train"), "--stage1", "4", "--stage2", "0"]
-    train += ["--stage3", "0", "--batch-size", "2", "--val-every", "2", "--out", str(kmdl)]
+        _scene(tmp_path / "held" / f"{seed}.gpb2", 100 + seed)
+        _scene(tmp_path / "one_path" / f"{seed}.gpb2", 100 + seed, off=1.5)
+    gmdl = tmp_path / "glint_small.gmdl"
+    train = ["train", "--preset", "8x1", "--gpb2-dir", str(tmp_path / "train"), "--stage1", "4", "--stage2", "0"]
+    train += ["--stage3", "0", "--batch-size", "2", "--val-every", "2", "--out", str(gmdl)]
     assert cli_main(train) == 0
     curve = bench.read_curve(tmp_path / "glint_small.curve.jsonl")
     assert [point["step"] for point in curve] == [0, 2, 4]
@@ -102,7 +102,7 @@ def test_a_training_and_its_bench_are_drawn_as_measured(
     assert curve[0]["sec"] == 0.0 < curve[1]["sec"] < curve[2]["sec"]
 
     capsys.readouterr()
-    asked = ["bench", "--kmdl", str(kmdl), "--held-dir", str(tmp_path / "held"), "--device", "cpu"]
+    asked = ["bench", "--gmdl", str(gmdl), "--held-dir", str(tmp_path / "held"), "--device", "cpu"]
     asked += ["--traced-dir", str(tmp_path / "one_path"), "--out", str(tmp_path / "bench")]
     assert cli_main([*asked, "--resolutions", "32x32", "--seconds", "0"]) == 0
     said = json.loads((tmp_path / "bench" / "bench.json").read_text())
@@ -128,6 +128,6 @@ def test_a_training_and_its_bench_are_drawn_as_measured(
     # The target, and five ways to make it, each with where it is wrong; and nothing loaded from elsewhere.
     assert page.count('src="data:image/png;base64,') == 11 and "http" not in page
 
-    (tmp_path / "one_path" / "2.kpb2").unlink()
-    with pytest.raises(ValueError, match="one path.*2.kpb2"):
+    (tmp_path / "one_path" / "2.gpb2").unlink()
+    with pytest.raises(ValueError, match="one path.*2.gpb2"):
         cli_main([*asked, "--resolutions", ""])

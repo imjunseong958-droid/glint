@@ -10,7 +10,7 @@ import numpy as np
 import pytest
 import torch
 
-from glint import kpb2
+from glint import gpb2
 from glint.flow import GlintFlowMatcher
 from glint.cli import cli_main
 from glint.spec import GLINT_COND_PHYS_CHANNELS, GlintConfig
@@ -60,7 +60,7 @@ def _scene(path: Path, seed: int) -> None:
     policy = {"mode": "forward"}
     clock = {"time_flicks": 0, "continuity": "seek"}
     path.write_bytes(
-        kpb2.encode(
+        gpb2.encode(
             "file",
             {"frames": 1, "size": [w, h], "stream_c": [{"policy": policy, "clock": clock}]},
             [
@@ -78,11 +78,11 @@ def test_a_study_trains_and_scores_each_size_on_files_it_was_not_trained_on(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
     for seed in range(4):
-        _scene(tmp_path / "train" / f"{seed}.kpb2", seed)
+        _scene(tmp_path / "train" / f"{seed}.gpb2", seed)
     for name in ("rooms", "open"):
-        _scene(tmp_path / name / "held.kpb2", len(name) + 100)
+        _scene(tmp_path / name / "held.gpb2", len(name) + 100)
     asked = ["study", "--sizes", "16x1,8x1", "--seeds", "1", "--stage1", "2", "--batch-size", "2"]
-    asked += ["--kpb2-dir", str(tmp_path / "train"), "--out", str(tmp_path / "study.json")]
+    asked += ["--gpb2-dir", str(tmp_path / "train"), "--out", str(tmp_path / "study.json")]
     held = [word for name in ("rooms", "open") for word in ("--held-dir", str(tmp_path / name))]
     assert cli_main(asked + held) == 0
     said = json.loads((tmp_path / "study.json").read_text())

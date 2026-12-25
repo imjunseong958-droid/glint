@@ -15,7 +15,7 @@ from pathlib import Path
 import pytest
 
 from glint.export_rust_mirror import (
-    KERF_SCHEMA_REL_DIR,
+    GAUGE_SCHEMA_REL_DIR,
     check_rust_mirror,
     default_out_dir,
     export_rust_mirror,
@@ -151,15 +151,15 @@ def test_pyproject_license_matches_spec() -> None:
     assert "PolyForm Noncommercial License 1.0.0" in license_file.read_text(encoding="utf-8")
 
 
-def test_kerf_repo_dir_env_override(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("KERF_REPO_DIR", str(tmp_path))
-    expected_dir = tmp_path / KERF_SCHEMA_REL_DIR
+def test_gauge_repo_dir_env_override(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("GAUGE_REPO_DIR", str(tmp_path))
+    expected_dir = tmp_path / GAUGE_SCHEMA_REL_DIR
     assert default_out_dir() == expected_dir
 
-    # Missing schema under KERF_REPO_DIR must fail --check
+    # Missing schema under GAUGE_REPO_DIR must fail --check
     assert main(["--check"]) == 1
 
-    # Export and --check without --out-dir must honor KERF_REPO_DIR
+    # Export and --check without --out-dir must honor GAUGE_REPO_DIR
     assert main([]) == 0
     schema_path = expected_dir / "schema.rs"
     assert schema_path.is_file()
@@ -170,18 +170,18 @@ def test_kerf_repo_dir_env_override(tmp_path: Path, monkeypatch: pytest.MonkeyPa
     assert main(["--check"]) == 1
 
 
-def test_sibling_industrial_kerf_rust_mirror_if_present() -> None:
-    kerf_repo = os.environ.get("KERF_REPO_DIR", "").strip()
-    if kerf_repo:
-        out_dir = Path(kerf_repo) / KERF_SCHEMA_REL_DIR
+def test_sibling_gauge_rust_mirror_if_present() -> None:
+    gauge_repo = os.environ.get("GAUGE_REPO_DIR", "").strip()
+    if gauge_repo:
+        out_dir = Path(gauge_repo) / GAUGE_SCHEMA_REL_DIR
         ok, diff = check_rust_mirror(out_dir)
         assert ok, diff
         assert main(["--check"]) == 0
         return
 
-    sibling_dir = REPO_ROOT.parent / "industrial-kerf" / KERF_SCHEMA_REL_DIR
+    sibling_dir = REPO_ROOT.parent / "gauge" / GAUGE_SCHEMA_REL_DIR
     if not (sibling_dir / "schema.rs").is_file():
-        pytest.skip("sibling industrial-kerf checkout not present; set KERF_REPO_DIR to enforce")
+        pytest.skip("sibling gauge checkout not present; set GAUGE_REPO_DIR to enforce")
     ok, diff = check_rust_mirror(sibling_dir)
     assert ok, diff
     assert main(["--check", "--out-dir", str(sibling_dir)]) == 0
