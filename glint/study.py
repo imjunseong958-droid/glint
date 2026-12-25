@@ -14,7 +14,7 @@ from typing import Any, Callable, Sequence
 import torch
 from torch import nn
 
-from glint.data import Kpb2SequenceDataset
+from glint.data import Gpb2SequenceDataset
 from glint.flow import GlintFlowMatcher
 from glint.spec import GLINT_COND_PHYS_CHANNELS, GlintConfig
 from glint.train import TrainConfig, evaluate_matcher, train_glint
@@ -52,7 +52,7 @@ def score(matcher: GlintFlowMatcher, files: Sequence[str | Path]) -> dict[str, f
     files where it is.
     """
     device = next(matcher.parameters()).device
-    scenes = Kpb2SequenceDataset(list(files))
+    scenes = Gpb2SequenceDataset(list(files))
     engine, model, better = 0.0, 0.0, 0
     for at in range(len(scenes)):
         said = evaluate_matcher(
@@ -104,8 +104,8 @@ def study(
         scores = []
         for seed in seeds:
             matcher, report = train_glint(
-                replace(train, preset=size, seed=int(seed), init_checkpoint=None, out_kmdl=None),
-                kpb2_paths=list(train_files),
+                replace(train, preset=size, seed=int(seed), init_checkpoint=None, out_gmdl=None),
+                gpb2_paths=list(train_files),
                 **more,
             )
             matcher.eval()

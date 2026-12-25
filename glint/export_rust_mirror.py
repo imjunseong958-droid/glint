@@ -1,13 +1,13 @@
-"""Generate and check Industrial Kerf's GLINT Rust schema (`schema.rs`).
+"""Generate and check GAUGE's GLINT Rust schema (`schema.rs`).
 
 Model-Centric Staging (Futamura 1st Projection):
     `glint.spec` is the architectural source of truth for GLINT. Running:
 
-        python3 -m glint.export_rust_mirror --out-dir ../industrial-kerf/crates/compute/kerf-glint/src/generated
+        python3 -m glint.export_rust_mirror --out-dir ../gauge/crates/compute/gauge-glint/src/generated
 
     regenerates `schema.rs` with identical model metadata, mode table, channel counts, and
     serde-backed `GlintConfig` (with `Default` matching Python `GlintConfig()` for 0001/0002/0003
-    `.kmdl` backward compatibility, plus `sized`/`research`/`scaled` presets) — eliminating manual
+    `.gmdl` backward compatibility, plus `sized`/`research`/`scaled` presets) — eliminating manual
     synchronization between Python and Rust.
 
     Pass `--check` to verify that `schema.rs` in `--out-dir` matches the generated output
@@ -34,16 +34,22 @@ from glint.spec import (
     GlintConfig,
 )
 
-KERF_SCHEMA_REL_DIR = Path("crates/compute/kerf-glint/src/generated")
-DEFAULT_OUT_DIR = f"../industrial-kerf/{KERF_SCHEMA_REL_DIR.as_posix()}"
+GAUGE_SCHEMA_REL_DIR = Path("crates/compute/gauge-glint/src/generated")
+DEFAULT_OUT_DIR = f"../gauge/{GAUGE_SCHEMA_REL_DIR.as_posix()}"
 
 
 def default_out_dir() -> Path:
-    """Resolve the default Rust schema output directory, honoring `KERF_REPO_DIR` when set."""
-    kerf_repo = os.environ.get("KERF_REPO_DIR", "").strip()
-    if kerf_repo:
-        return Path(kerf_repo) / KERF_SCHEMA_REL_DIR
-    return Path(DEFAULT_OUT_DIR)
+    """Resolve the default Rust schema output directory, honoring `GAUGE_REPO_DIR` when set."""
+    gauge_repo = os.environ.get("GAUGE_REPO_DIR", "").strip()
+    if gauge_repo:
+        return Path(gauge_repo) / GAUGE_SCHEMA_REL_DIR
+    primary = Path(DEFAULT_OUT_DIR)
+    if primary.exists():
+        return primary
+    legacy = Path("../industrial-kerf") / GAUGE_SCHEMA_REL_DIR
+    if legacy.exists():
+        return legacy
+    return primary
 
 
 def _rust_val(v: object) -> str:
@@ -98,7 +104,7 @@ def _config_body(cfg: GlintConfig, indent: str = "        ") -> str:
 
 
 def render_rust_schema() -> str:
-    """Render GLINT `crates/compute/kerf-glint/src/generated/schema.rs`."""
+    """Render GLINT `crates/compute/gauge-glint/src/generated/schema.rs`."""
     default_cfg = GlintConfig()
     research_cfg = GlintConfig.research()
     scaled_cfg = GlintConfig.scaled()
@@ -129,7 +135,7 @@ pub fn glint_mode_id(mode: &str) -> Option<usize> {{
     GLINT_MODES.iter().position(|&m| m == mode)
 }}
 
-/// Typed GLINT {GLINT_MODEL_VERSION} configuration deserialized directly from `.kmdl` JSON `manifest.config`.
+/// Typed GLINT {GLINT_MODEL_VERSION} configuration deserialized directly from `.gmdl` JSON `manifest.config`.
 ///
 /// `Default` matches Python `GlintConfig()` (NOT `GlintConfig::research()`), ensuring `#[serde(default)]`
 /// preserves exact backward compatibility with `0001`/`0002` capsules missing `project_once`,
@@ -274,8 +280,8 @@ def main(argv: list[str] | None = None) -> int:
         "--out-dir",
         default=None,
         help=(
-            f"Output directory for schema.rs (default: $KERF_REPO_DIR/{KERF_SCHEMA_REL_DIR.as_posix()} "
-            f"when KERF_REPO_DIR is set, else {DEFAULT_OUT_DIR})"
+            f"Output directory for schema.rs (default: $GAUGE_REPO_DIR/{GAUGE_SCHEMA_REL_DIR.as_posix()} "
+            f"when GAUGE_REPO_DIR is set, else {DEFAULT_OUT_DIR})"
         ),
     )
     parser.add_argument(

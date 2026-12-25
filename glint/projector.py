@@ -664,7 +664,7 @@ class MetricNyquistOrthogonalProjector(nn.Module):
             else torch.zeros_like(lam_min, dtype=torch.bool)
         )
         if preserve_threshold is not None and precision is not None:
-            # Kerf's threshold is an f64, the least of them above 0 to keep every observed pixel:
+            # Gauge's threshold is an f64, the least of them above 0 to keep every observed pixel:
             # one that rounds to 0 here must not keep those of precision 0, where nothing was seen.
             least = float(preserve_threshold)
             hard_obs = prec >= (max(least, torch.finfo(prec.dtype).tiny) if least > 0.0 else least)
@@ -695,7 +695,7 @@ class MetricNyquistOrthogonalProjector(nn.Module):
         )
         lam_ratio = torch.where(hard_lock, torch.zeros_like(lam_ratio), lam_ratio)
 
-        # Keep exact identity eigenvalues on unobserved pixels (where Kerf writes anisotropy=0).
+        # Keep exact identity eigenvalues on unobserved pixels (where Gauge writes anisotropy=0).
         lam_max_obs = torch.where(sub_nyquist, lam_max, torch.ones_like(lam_max))
         lam_min_obs = torch.where(sub_nyquist, lam_min, torch.ones_like(lam_min))
 

@@ -1,4 +1,4 @@
-"""Random rooms for `kerf posterior dataset` (`glint.rooms`)."""
+"""Random rooms for `gauge posterior dataset` (`glint.rooms`)."""
 
 from __future__ import annotations
 
@@ -20,14 +20,14 @@ def test_a_seed_is_one_room_and_every_room_has_what_the_net_is_to_learn() -> Non
     assert rooms == [room_document(seed) for seed in range(60)]
     assert len(set(rooms)) == len(rooms)
     for room in rooms:
-        # Without it Kerf sends no indirect light, and there is nothing to learn about it.
+        # Without it Gauge sends no indirect light, and there is nothing to learn about it.
         assert room.count("kind=bounce") == 1
         assert room.count("gen=camera@1") == 1
         assert "kind=point" in room or "kind=directional" in room
         clips = re.findall(r"clip (\S+) ", room)
         assert len(set(clips)) == len(clips)
-    # Each kind of light Kerf sends is in some and not in others.
-    for light in ("subsurface=", "metallic=1", "emissive=", "kind=sh ", "smoke.kvdb", ".glb"):
+    # Each kind of light Gauge sends is in some and not in others.
+    for light in ("subsurface=", "metallic=1", "emissive=", "kind=sh ", "smoke.gvdb", ".glb"):
         assert 0 < sum(light in room for room in rooms) < len(rooms), light
     walled = ["clip ceiling" in room for room in rooms]
     assert any(walled) and not all(walled)
@@ -47,7 +47,7 @@ def test_a_longer_room_moves_its_camera_and_the_command_writes_projects(tmp_path
     assert first == room_document(3)
 
     assert cli_main(["make-rooms", "--out-dir", str(tmp_path), "--count", "3", "--seed", "5"]) == 0
-    assert sorted(p.parent.name for p in tmp_path.rglob("project.kerf")) == [
+    assert sorted(p.parent.name for p in tmp_path.rglob("project.gauge")) == [
         "room000005",
         "room000006",
         "room000007",
@@ -82,13 +82,13 @@ def test_a_pattern_is_on_a_box_of_the_size_it_stands_for(tmp_path: Path) -> None
 
 def test_smoke_is_written_beside_the_rooms_that_have_it(tmp_path: Path) -> None:
     for path in write_rooms(tmp_path, 30, seed=0):
-        beside = path.parent / "smoke.kvdb"
-        assert beside.exists() == ("smoke.kvdb" in path.read_text())
+        beside = path.parent / "smoke.gvdb"
+        assert beside.exists() == ("smoke.gvdb" in path.read_text())
     deepest = []
     for seed in range(30):
         data = smoke_file(seed)
         assert data == smoke_file(seed)
-        assert data.startswith(b"KVDB\0\0\0\x01")
+        assert data.startswith(b"GVDB\0\0\0\x01")
         # One grid, its blocks of 8 voxels a side, and nothing after them.
         name = 16 + 7
         *_, across, _, _, background, blocks = struct.unpack_from("<4f3IfI", data, name)

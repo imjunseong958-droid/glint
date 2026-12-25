@@ -1,12 +1,12 @@
 # GLINT 0003 — Null-Space Rectified Flow / Diffusion Realism Residual Oracle
 
-`GLINT` is the standalone observation-space realism residual oracle for [Industrial Kerf](https://github.com/imjunseong958-droid/industrial-kerf), embedded natively inside the Rust/WGPU engine (`crates/compute/kerf-glint`) via `.kmdl` v2 capsules and `python3 -m glint.export_rust_mirror --check`, while `.kpb2` remains the offline training and benchmarking dataset format (backward-compatible with `0001`/`0002` optical `.kmdl` capsules).
+`GLINT` is the standalone observation-space realism residual oracle for [GAUGE](https://github.com/imjunseong958-droid/gauge), embedded natively inside the Rust/WGPU engine (`crates/compute/gauge-glint`) via `.gmdl` v2 capsules and `python3 -m glint.export_rust_mirror --check`, while `.gpb2` remains the offline training and benchmarking dataset format (backward-compatible with `0001`/`0002` optical `.gmdl` capsules).
 
 ## Why GLINT Exists
 
-In Industrial Kerf, the deterministic `ZeroModel` core (Discrete Exterior Calculus + GENERIC multi-physics, Radiance Cascades, and deterministic Real2Sim sensor inversion in Rust `kerf-sim::sensors`) and the `GEODE` operator-space preconditioner already solve forward physics, inverse Real2Sim, and direct/indirect light transport. Rather than training an unconstrained 14B latent video DiT that violates physical observations, **GLINT** is strictly a **Null-Space Rectified Flow / Diffusion realism residual oracle** operating directly on physical observation manifolds via exact Dual Woodbury null-space projection and Gauss–Newton retraction:
+In GAUGE, the deterministic `ZeroModel` core (Discrete Exterior Calculus + GENERIC multi-physics, Radiance Cascades, and deterministic Real2Sim sensor inversion in Rust `gauge-sim::sensors`) and the `GEODE` operator-space preconditioner already solve forward physics, inverse Real2Sim, and direct/indirect light transport. Rather than training an unconstrained 14B latent video DiT that violates physical observations, **GLINT** is strictly a **Null-Space Rectified Flow / Diffusion realism residual oracle** operating directly on physical observation manifolds via exact Dual Woodbury null-space projection and Gauss–Newton retraction:
 - **Optical Cinema HDR (`glint`):** Operates directly in invertible signed log-radiance HDR space (zero spatial VAE) and learns only the bounded epistemic residual (sub-Nyquist micro-detail, disoccluded completion, camera sensor finish) in **1–4 NFEs**.
-- **Clean Separation from Deterministic Real2Sim:** Deterministic PDE-constrained sensor inversion (IR thermography, tactile arrays, LiDAR, 6-axis F/T, acoustic probes, conductivity inversion) is owned by `ZeroModel` in Rust (`kerf-sim::sensors`), while GLINT remains dedicated to learned generative realism residuals (`glint` optical today, and future learned `glint-residual` closures where deterministic physics leaves sub-Nyquist epistemic uncertainty).
+- **Clean Separation from Deterministic Real2Sim:** Deterministic PDE-constrained sensor inversion (IR thermography, tactile arrays, LiDAR, 6-axis F/T, acoustic probes, conductivity inversion) is owned by `ZeroModel` in Rust (`gauge-sim::sensors`), while GLINT remains dedicated to learned generative realism residuals (`glint` optical today, and future learned `glint-residual` closures where deterministic physics leaves sub-Nyquist epistemic uncertainty).
 
 ## Key Mathematical Design
 
@@ -17,7 +17,7 @@ In Industrial Kerf, the deterministic `ZeroModel` core (Discrete Exterior Calcul
    - Applies a single post-ODE Gauss–Newton retraction $\Delta u = -A^\top S(u_{\text{pred}})^{-1} r$ onto the nonlinear linear-HDR observation manifold $L_G \phi^{-1}(u) = y_{\text{obs}}$, eliminating 2nd-order curvature drift while staying strictly orthogonal to the high-frequency sub-Nyquist detail subspace.
    - **Trains without a solve.** $\Pi$ is linear and, held at $x_0$, a function of what the net is given, so $\Pi\,\mathbb{E}[x_1 - x_0 \mid \cdot] = \mathbb{E}[\Pi (x_1 - x_0) \mid \cdot]$: the net learns $x_1 - x_0$ itself, and only what is served is projected, once, however many steps it is sampled in. Its noise is then $\tilde{\eta} - c\,L_G \tilde{\eta}$, one smoothing: a flow may start from any law, if it is sampled from the one it was trained from.
    - **Learns the mean of the light.** The loss is $e^d - d - 1$ of the log light $d$ a target has over what was made, the Itakura–Saito divergence of $1 + L$. A path-traced target is right in its mean; the square of $d$ is least at the mean of the logarithm, which is darker the noisier the target. This holds in full where the net sees no part of the target ($t = 0$), and up to light $e^2$ times what is made.
-   - **Corrects the light, not the paint.** A pixel is $L = \rho E + S$: the light $E$ that came to a surface, by the share $\rho$ it sends on every way (Kerf's `albedo`), and the rest. The net is shown $\log(1 + E)$, which no texture is in, and says two changes: $d$ of that light, and one of all else. The first changes the picture by exactly $\log(1 + g(e^d - 1))$ with $g = (\rho + \rho E)/(1 + L) \in [0, 1]$, where $\rho E$ is `indirect_diffuse` and `sss_radiance`, so nothing is divided by a colour that may be black. A wrong light on a checkered wall is then one smooth $d$, where before it was a change as fine as the checks. A surface whose colour nobody said is taken as white.
+   - **Corrects the light, not the paint.** A pixel is $L = \rho E + S$: the light $E$ that came to a surface, by the share $\rho$ it sends on every way (Gauge's `albedo`), and the rest. The net is shown $\log(1 + E)$, which no texture is in, and says two changes: $d$ of that light, and one of all else. The first changes the picture by exactly $\log(1 + g(e^d - 1))$ with $g = (\rho + \rho E)/(1 + L) \in [0, 1]$, where $\rho E$ is `indirect_diffuse` and `sss_radiance`, so nothing is divided by a colour that may be black. A wrong light on a checkered wall is then one smooth $d$, where before it was a change as fine as the checks. A surface whose colour nobody said is taken as white.
    - **Is trusted as far as it was right.** At the end of training, how much of the net's change to serve is solved for by least squares on the held-out scenes, once for what is all surfaces and once for what is all open sky, each from 0 (the engine's own picture) to 1. The squared error is convex, so on those scenes it is no more than the engine's or the net's; it is kept if the light that is off is less too. On other scenes nothing is promised. `trust` in the report and the file.
    - A file from before these says so and is served as it was trained.
 3. **Canonical-Space 3D Reference Cross-Attention + Resolution-Agnostic Factorized Group-AFNO:**
@@ -37,7 +37,7 @@ GLINT has one shape in two sizes. An idea is tried and measured on the **researc
 Any other size is `--preset <width>x<depth>`. The size of `scaled` is a starting point, not a measured best: no GPU run has chosen it yet. `glint study` is how to choose it. It trains each size on the same files for as long, scores each on scenes it was not trained on, and says what share of the error twice the parameters take off:
 
 ```bash
-glint study --sizes research,48x1,96x1,96x2 --kpb2-dir ./kerf_kpb2 --held-dir ./held_rooms --held-dir ./held_open --stage1 20000 --batch-size 16 --device cuda --out study.json
+glint study --sizes research,48x1,96x1,96x2 --gpb2-dir ./gauge_gpb2 --held-dir ./held_rooms --held-dir ./held_open --stage1 20000 --batch-size 16 --device cuda --out study.json
 ```
 
 ## How good, and how fast
@@ -46,9 +46,9 @@ glint study --sizes research,48x1,96x1,96x2 --kpb2-dir ./kerf_kpb2 --held-dir ./
 
 ```bash
 pip install -e ".[bench]"
-kerf posterior dataset held_rooms/* --each 8 --scale 0.5 --target across=2,paths=16 -o held
-kerf posterior dataset held_rooms/* --each 8 --scale 0.5 --target across=1,paths=1 -o 1_path_a_pixel
-glint bench --kmdl glint_research.kmdl --kmdl glint_scaled.kmdl --held-dir held --traced-dir 1_path_a_pixel --device cuda
+gauge posterior dataset held_rooms/* --each 8 --scale 0.5 --target across=2,paths=16 -o held
+gauge posterior dataset held_rooms/* --each 8 --scale 0.5 --target across=1,paths=1 -o 1_path_a_pixel
+glint bench --gmdl glint_research.gmdl --gmdl glint_scaled.gmdl --held-dir held --traced-dir 1_path_a_pixel --device cuda
 ```
 
 | | What is measured | Against |
@@ -71,56 +71,56 @@ pytest -v
 # Machine-checked Lean 4 proofs & kernel axiom audit (0 sorry, 0 custom axioms)
 (cd lean && lake build && lake test)
 
-# Verify Rust schema mirror stays byte-exact with Industrial Kerf (`crates/compute/kerf-glint/src/generated/schema.rs`)
+# Verify Rust schema mirror stays byte-exact with GAUGE (`crates/compute/gauge-glint/src/generated/schema.rs`)
 python3 -m glint.export_rust_mirror --check
 
 # Run quantitative mathematical, sunlit HDR passband, & GN retraction benchmarks
 glint benchmark --size 48
 
-# Random rooms with every light Kerf sends, a quarter of them open ground under a sun, and patterns
+# Random rooms with every light Gauge sends, a quarter of them open ground under a sun, and patterns
 # on some of the walls and boxes; projects of your own can go beside them
 glint make-rooms --out-dir ./rooms --count 400 --frames 8
 
-# The data to train on: what Kerf renders for the model, and a path-traced target beside
-# it. The Kerf that makes it is to be the one the model will run inside:
+# The data to train on: what Gauge renders for the model, and a path-traced target beside
+# it. The Gauge that makes it is to be the one the model will run inside:
 # files from before it wrote `albedo` and `pbr` teach nothing of surfaces, and are to be made again
-kerf posterior dataset rooms/* --each 8 --scale 0.5 --target across=2,paths=16 -o kerf_kpb2
+gauge posterior dataset rooms/* --each 8 --scale 0.5 --target across=2,paths=16 -o gauge_gpb2
 
 # Pictures, for texture and footage: CC0 linear HDRIs + PBR albedo textures via keyless public APIs
 glint fetch-data --out-dir ./hdris --sources polyhaven_hdris,ambientcg_hdris,polyhaven_textures
 
-# Pictures first, then Kerf's files from there; the steps are for a trial, more are better
-glint train --preset research --image-dir ./hdris --height 256 --width 256 --batch-size 16 --stage1 400 --stage2 120 --stage3 120 --device cuda --out glint_pictures.kmdl --out-pt glint_pictures.pt
-glint train --init-checkpoint glint_pictures.pt --kpb2-dir ./kerf_kpb2 --batch-size 16 --stage1 800 --stage2 240 --stage3 240 --device cuda --out glint_research.kmdl
+# Pictures first, then Gauge's files from there; the steps are for a trial, more are better
+glint train --preset research --image-dir ./hdris --height 256 --width 256 --batch-size 16 --stage1 400 --stage2 120 --stage3 120 --device cuda --out glint_pictures.gmdl --out-pt glint_pictures.pt
+glint train --init-checkpoint glint_pictures.pt --gpb2-dir ./gauge_gpb2 --batch-size 16 --stage1 800 --stage2 240 --stage3 240 --device cuda --out glint_research.gmdl
 
-# Install the trained .kmdl capsule for Industrial Kerf's embedded Rust/WGPU runtime (`kerf-glint`)
-mkdir -p ~/.kerf/models && cp glint_research.kmdl ~/.kerf/models/
+# Install the trained .gmdl capsule for GAUGE's embedded Rust/WGPU runtime (`gauge-glint`)
+mkdir -p ~/.gauge/models && cp glint_research.gmdl ~/.gauge/models/
 ```
 
 Once the research model says the data is right, `--preset scaled` trains the large one the same way.
 
-**What to train on.** Kerf's files teach light. Pictures teach texture and footage, not light: a picture is its own target and its own light, cut out of a panorama, so the net never sees a scene's reflected light, normals, depth or materials. These numbers are from before the net knew surfaces (`surface_light`), on rooms without patterns. Mean error against a path-traced target, as a share of its light, on Kerf scenes no net was trained on (the research model, 800 stage-1 steps in all, one frame a scene, 128×72, CPU; two numbers are two seeds):
+**What to train on.** Gauge's files teach light. Pictures teach texture and footage, not light: a picture is its own target and its own light, cut out of a panorama, so the net never sees a scene's reflected light, normals, depth or materials. These numbers are from before the net knew surfaces (`surface_light`), on rooms without patterns. Mean error against a path-traced target, as a share of its light, on Gauge scenes no net was trained on (the research model, 800 stage-1 steps in all, one frame a scene, 128×72, CPU; two numbers are two seeds):
 
 | Trained on | 24 rooms | 40 with every light | 10 under a sky |
 |---|---|---|---|
 | Nothing: the engine's own picture | 4.52% | 4.26% | 2.94% |
-| 440 Kerf scenes | 3.46%, 3.50% | 3.22%, 3.25% | 3.06%, 3.08% |
-| 160 Kerf scenes | 3.52% | 3.32% | 2.98% |
-| 40 Kerf scenes | 3.86% | 3.53% | 3.11% |
-| Pictures for half the steps, then 440 Kerf scenes | 3.60%, 3.63% | 3.38%, 3.41% | 3.05%, 3.12% |
-| Pictures for half the steps, then 40 Kerf scenes | 3.78%, 3.70% | 3.57%, 3.44% | 3.36%, 3.10% |
-| Both at once, 7 batches of 10 from Kerf's 440 | 3.84%, 3.88% | 3.53%, 3.59% | 3.12%, 3.21% |
+| 440 Gauge scenes | 3.46%, 3.50% | 3.22%, 3.25% | 3.06%, 3.08% |
+| 160 Gauge scenes | 3.52% | 3.32% | 2.98% |
+| 40 Gauge scenes | 3.86% | 3.53% | 3.11% |
+| Pictures for half the steps, then 440 Gauge scenes | 3.60%, 3.63% | 3.38%, 3.41% | 3.05%, 3.12% |
+| Pictures for half the steps, then 40 Gauge scenes | 3.78%, 3.70% | 3.57%, 3.44% | 3.36%, 3.10% |
+| Both at once, 7 batches of 10 from Gauge's 440 | 3.84%, 3.88% | 3.53%, 3.59% | 3.12%, 3.21% |
 
-- **Pictures first, not both at once.** Mixed in, they spoil the light most. Before Kerf's files they cost little, and nothing where there are few of those. For light alone, leave them out.
+- **Pictures first, not both at once.** Mixed in, they spoil the light most. Before Gauge's files they cost little, and nothing where there are few of those. For light alone, leave them out.
 - **Targets have to be clean: `paths=16`, not `paths=4`.** In 800 steps they teach alike. In 2,400 a net learns the noise of `paths=4` as if it were texture, and makes some of its own: 160 rooms at `paths=4` then leave it at 3.90% and 3.92% as served, against 3.52% and 3.51% at `paths=16`. This was measured with the loss from before `mean_light_loss`. The table was scored without the noise a served model starts from, which hides this; `glint study` and `glint bench` score with it.
 - **Every light has to be there.** Trained on rooms without smoke or skin, a net is worse than the engine where those are: 4.46% and 4.52% of the light there, against the engine's 4.13%. With them it is 3.70% and 4.11%.
 - **Size does not show in so short a run.** 0.4, 0.9 and 3.5 million parameters came within 0.1% of each other.
 
 What this does not say: under a sky no net here beat the engine yet. Nothing here measured texture, footage, or how steady a sequence is, and so not what pictures are worth there.
 
-**On Kaggle:** [`notebooks/glint_research.ipynb`](notebooks/glint_research.ipynb) trains the research model, and only that one, on both GPUs of **GPU T4 x2**. It draws the curves as they grow, writes `glint_research.kmdl`, verifies the `.kmdl` in-process on Kerf `.kpb2` files, and runs `glint benchmark` and `glint bench`. All there is to change between two tries is in its first cell. It needs **Internet: On** and a read-only GitHub token as the secret `GITHUB_TOKEN`.
+**On Kaggle:** [`notebooks/glint_research.ipynb`](notebooks/glint_research.ipynb) trains the research model, and only that one, on both GPUs of **GPU T4 x2**. It draws the curves as they grow, writes `glint_research.gmdl`, verifies the `.gmdl` in-process on Gauge `.gpb2` files, and runs `glint benchmark` and `glint bench`. All there is to change between two tries is in its first cell. It needs **Internet: On** and a read-only GitHub token as the secret `GITHUB_TOKEN`.
 
-Attach the folders `kerf posterior dataset` wrote with **Add Input**. One called `held` is scored and never trained on; without it a few scenes are held out of the rest, whole. One called `1_path_a_pixel` is benched against. With no `.kpb2` files it trains on attached pictures, or on CC0 ones it fetches, which shows that everything runs and teaches no light.
+Attach the folders `gauge posterior dataset` wrote with **Add Input**. One called `held` is scored and never trained on; without it a few scenes are held out of the rest, whole. One called `1_path_a_pixel` is benched against. With no `.gpb2` files it trains on attached pictures, or on CC0 ones it fetches, which shows that everything runs and teaches no light.
 
 > **Open Asset Credits**: Live API pretraining data uses CC0 1.0 assets powered by [Poly Haven](https://polyhaven.com) (free and CC0 thanks to donations: https://polyhaven.com/support-us) and [ambientCG](https://ambientcg.com).
 

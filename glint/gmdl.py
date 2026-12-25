@@ -1,7 +1,7 @@
-"""Bit-exact `.kmdl` v2 binary weight capsule exporter and loader for GLINT.
+"""Bit-exact `.gmdl` v2 binary weight capsule exporter and loader for GLINT.
 
-Byte-for-byte compatible with Industrial Kerf's schema-free `crates/core/kerf-kmdl/src/lib.rs`
-and `geode/kmdl.py`, allowing GLINT models to be distributed as content-addressed SHA-256
+Byte-for-byte compatible with GAUGE's schema-free `crates/core/gauge-gmdl/src/lib.rs`
+and `geode/gmdl.py`, allowing GLINT models to be distributed as content-addressed SHA-256
 64-byte-aligned capsules (`family = "glint"`, `version = GLINT_MODEL_VERSION`, currently `"0003"`).
 """
 
@@ -24,19 +24,19 @@ from glint.spec import (
     GlintConfig,
 )
 
-KMDL_MAGIC = b"KMDL\x02\x00\x00\x00"
-KMDL_ALIGNMENT = 64
+GMDL_MAGIC = b"GMDL\x02\x00\x00\x00"
+GMDL_ALIGNMENT = 64
 HEADER_BYTES = 48
 
 
-def _align_up(value: int, align: int = KMDL_ALIGNMENT) -> int:
+def _align_up(value: int, align: int = GMDL_ALIGNMENT) -> int:
     rem = value % align
     return value if rem == 0 else value + (align - rem)
 
 
-def _compute_kmdl_sha256(manifest_json: bytes, tensor_slab: bytes) -> bytes:
+def _compute_gmdl_sha256(manifest_json: bytes, tensor_slab: bytes) -> bytes:
     h = hashlib.sha256()
-    h.update(KMDL_MAGIC)
+    h.update(GMDL_MAGIC)
     h.update(struct.pack("<Q", len(manifest_json)))
     h.update(manifest_json)
     h.update(struct.pack("<Q", len(tensor_slab)))
@@ -44,17 +44,17 @@ def _compute_kmdl_sha256(manifest_json: bytes, tensor_slab: bytes) -> bytes:
     return h.digest()
 
 
-def export_glint_to_kmdl(
+def export_glint_to_gmdl(
     module: torch.nn.Module,
     cfg: GlintConfig,
     out_path: str | Path,
     *,
-    model_id: str = "kerf.glint",
+    model_id: str = "gauge.glint",
     version: str = GLINT_MODEL_VERSION,
     dtype: str = "f16",
     extra_metadata: dict[str, str] | None = None,
 ) -> dict[str, Any]:
-    """Export a GLINT PyTorch module to a verified 64-byte-aligned `.kmdl` v2 capsule."""
+    """Export a GLINT PyTorch module to a verified 64-byte-aligned `.gmdl` v2 capsule."""
     if dtype not in ("f16", "f32"):
         raise ValueError(f"unsupported dtype `{dtype}` (expected `f16` or `f32`)")
 
@@ -64,14 +64,14 @@ def export_glint_to_kmdl(
 
     for name, param in module.named_parameters():
         arr = param.detach().cpu().numpy()
-        # Preserve complex FNO weights as stacked real/imag float pairs for portable .kmdl storage.
+        # Preserve complex FNO weights as stacked real/imag float pairs for portable .gmdl storage.
         if np.iscomplexobj(arr):
             arr = np.stack([arr.real, arr.imag], axis=-1)
         arr = np.ascontiguousarray(arr.astype(np_dtype))
         if not np.all(np.isfinite(arr)):
             raise ValueError(f"parameter `{name}` contains non-finite values")
         raw = arr.tobytes()
-        offset = _align_up(len(slab), KMDL_ALIGNMENT)
+        offset = _align_up(len(slab), GMDL_ALIGNMENT)
         if offset > len(slab):
             slab.extend(b"\x00" * (offset - len(slab)))
         slab.extend(raw)
@@ -107,12 +107,12 @@ def export_glint_to_kmdl(
     }
     manifest_json = json.dumps(manifest, separators=(",", ":"), sort_keys=True).encode("utf-8")
     slab_bytes = bytes(slab)
-    digest = _compute_kmdl_sha256(manifest_json, slab_bytes)
+    digest = _compute_gmdl_sha256(manifest_json, slab_bytes)
 
-    pad_len = _align_up(HEADER_BYTES + len(manifest_json), KMDL_ALIGNMENT) - (
+    pad_len = _align_up(HEADER_BYTES + len(manifest_json), GMDL_ALIGNMENT) - (
         HEADER_BYTES + len(manifest_json)
     )
-    header = KMDL_MAGIC + struct.pack("<II", len(manifest_json), 0) + digest
+    header = GMDL_MAGIC + struct.pack("<II", len(manifest_json), 0) + digest
 
     target = Path(out_path)
     target.parent.mkdir(parents=True, exist_ok=True)
@@ -125,29 +125,29 @@ def export_glint_to_kmdl(
     }
 
 
-def load_glint_from_kmdl(
-    kmdl_path: str | Path,
+def load_glint_from_gmdl(
+    gmdl_path: str | Path,
     *,
     device: str | torch.device = "cpu",
 ) -> tuple[GlintConfig, dict[str, torch.Tensor], dict[str, Any]]:
-    """Verify SHA-256 and load `(GlintConfig, state_dict, manifest)` from a `.kmdl` v2 capsule.
+    """Verify SHA-256 and load `(GlintConfig, state_dict, manifest)` from a `.gmdl` v2 capsule.
 
     Backward-compatible with GLINT `0001`, `0002`, and `0003` capsules (unknown config keys are ignored).
     """
-    raw = Path(kmdl_path).read_bytes()
-    if len(raw) < HEADER_BYTES or raw[:8] != KMDL_MAGIC:
-        raise ValueError("invalid .kmdl v2 magic header")
+    raw = Path(gmdl_path).read_bytes()
+    if len(raw) < HEADER_BYTES or raw[:8] != GMDL_MAGIC:
+        raise ValueError("invalid .gmdl v2 magic header")
     manifest_len, _flags = struct.unpack_from("<II", raw, 8)
     expected_digest = raw[16:48]
     m_start = HEADER_BYTES
     m_end = m_start + manifest_len
-    slab_start = _align_up(m_end, KMDL_ALIGNMENT)
+    slab_start = _align_up(m_end, GMDL_ALIGNMENT)
     if m_end > len(raw) or slab_start > len(raw):
-        raise ValueError("truncated .kmdl v2 manifest or slab header")
+        raise ValueError("truncated .gmdl v2 manifest or slab header")
     manifest_json = raw[m_start:m_end]
     slab = raw[slab_start:]
-    if _compute_kmdl_sha256(manifest_json, slab) != expected_digest:
-        raise ValueError(".kmdl SHA-256 verification failed")
+    if _compute_gmdl_sha256(manifest_json, slab) != expected_digest:
+        raise ValueError(".gmdl SHA-256 verification failed")
 
     manifest = json.loads(manifest_json.decode("utf-8"))
     if manifest.get("family") != GLINT_MODEL_FAMILY:
@@ -167,7 +167,7 @@ def load_glint_from_kmdl(
             raise ValueError(
                 f"tensor `{spec['name']}` slice [{off}:{off + length}] out of slab bounds ({len(slab)})"
             )
-        if off % KMDL_ALIGNMENT != 0:
+        if off % GMDL_ALIGNMENT != 0:
             raise ValueError(f"tensor `{spec['name']}` offset {off} is not 64-byte aligned")
         expected_elems = int(np.prod(spec["shape"])) if spec["shape"] else 1
         if length != expected_elems * np.dtype(np_dt).itemsize:

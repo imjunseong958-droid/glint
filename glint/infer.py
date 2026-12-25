@@ -1,8 +1,8 @@
-"""Pure in-process GLINT optical inference runner for offline `.kpb2` benchmarking and parity checks.
+"""Pure in-process GLINT optical inference runner for offline `.gpb2` benchmarking and parity checks.
 
-Runtime inference in Industrial Kerf executes natively inside Rust/WGPU (`crates/compute/kerf-glint`).
+Runtime inference in GAUGE executes natively inside Rust/WGPU (`crates/compute/gauge-glint`).
 This module retains only the pure in-process PyTorch evaluation adapter (`GlintPosteriorAdapter`) used
-by `glint bench`, offline `.kpb2` validation, and PyTorch <-> Rust/WGPU parity verification.
+by `glint bench`, offline `.gpb2` validation, and PyTorch <-> Rust/WGPU parity verification.
 """
 
 from __future__ import annotations
@@ -16,12 +16,12 @@ from typing import Any
 import numpy as np
 import torch
 
-from glint import kpb2
+from glint import gpb2
 from glint.baseline import compute_metric_nyquist_base, nothing_drawn, observed_with_light, open_share
 from glint.canonical_ref import PairedRefTensor
 from glint.data import effective_policy, is_precision_weighted_anisotropy, normalize_anisotropy_by_precision
 from glint.flow import GlintFlowMatcher
-from glint.kmdl import load_glint_from_kmdl
+from glint.gmdl import load_glint_from_gmdl
 from glint.model import pack_conditioning_tensors, warp_feature_backward, warp_unit_noise_backward
 from glint.projector import LogRadianceCodec
 from glint.spec import (
@@ -36,11 +36,11 @@ from glint.spec import (
 
 
 class Refused(Exception):
-    """Frame or `.kpb2` input refusal raised on invalid shapes or missing required tensors."""
+    """Frame or `.gpb2` input refusal raised on invalid shapes or missing required tensors."""
 
 
 class GlintPosteriorAdapter:
-    """In-process PyTorch optical inference runner for `.kpb2` benchmarking and parity verification."""
+    """In-process PyTorch optical inference runner for `.gpb2` benchmarking and parity verification."""
 
     NAME = "glint"
 
@@ -48,7 +48,7 @@ class GlintPosteriorAdapter:
         self,
         cfg: GlintConfig | None = None,
         *,
-        kmdl_path: str | Path | None = None,
+        gmdl_path: str | Path | None = None,
         device: str | torch.device | None = None,
         amp: bool = False,
     ) -> None:
@@ -57,17 +57,17 @@ class GlintPosteriorAdapter:
         self.device = torch.device(dev_str)
         self.checkpoint_loaded = False
 
-        if kmdl_path is not None and str(kmdl_path).strip() != "":
-            k_path = Path(kmdl_path)
+        if gmdl_path is not None and str(gmdl_path).strip() != "":
+            k_path = Path(gmdl_path)
             if not k_path.is_file():
-                raise FileNotFoundError(f"GLINT .kmdl checkpoint not found: {k_path}")
-            loaded_cfg, state_dict, _ = load_glint_from_kmdl(k_path, device=self.device)
+                raise FileNotFoundError(f"GLINT .gmdl checkpoint not found: {k_path}")
+            loaded_cfg, state_dict, _ = load_glint_from_gmdl(k_path, device=self.device)
             self.cfg = loaded_cfg
             self.matcher = GlintFlowMatcher(self.cfg).to(self.device)
             missing, _ = self.matcher.net.load_state_dict(state_dict, strict=False)
             if missing:
                 raise ValueError(
-                    f"incompatible GLINT .kmdl checkpoint `{k_path}` missing {len(missing)} keys (e.g. {missing[:3]})"
+                    f"incompatible GLINT .gmdl checkpoint `{k_path}` missing {len(missing)} keys (e.g. {missing[:3]})"
                 )
             self.checkpoint_loaded = True
         else:
@@ -123,7 +123,7 @@ class GlintPosteriorAdapter:
         entry, data = tensors[name]
         if entry["shape"] != [1, height, width, channels]:
             raise Refused(f"`{name}` is not one frame of {width}x{height}x{channels}")
-        arr = kpb2.unpack_array(entry["dtype"], data, [1, height, width, channels])
+        arr = gpb2.unpack_array(entry["dtype"], data, [1, height, width, channels])
         if dtype.is_floating_point:
             ten = torch.from_numpy(np.array(arr, dtype=np.float32, copy=True))
         else:
@@ -147,14 +147,14 @@ class GlintPosteriorAdapter:
             xyz_raw = ref_reader(pref.get("ref_canonical_xyz"))
             if rgb_raw is None or xyz_raw is None:
                 continue
-            rgb_arr = kpb2.unpack_array("f16", rgb_raw, [1, rh, rw, 3]).astype(np.float32)
-            xyz_arr = kpb2.unpack_array("f32", xyz_raw, [1, rh, rw, 3]).astype(np.float32)
+            rgb_arr = gpb2.unpack_array("f16", rgb_raw, [1, rh, rw, 3]).astype(np.float32)
+            xyz_arr = gpb2.unpack_array("f32", xyz_raw, [1, rh, rw, 3]).astype(np.float32)
             mask_t = None
             mask_sha = pref.get("ref_mask")
             if mask_sha:
                 m_raw = ref_reader(mask_sha)
                 if m_raw is not None:
-                    m_arr = kpb2.unpack_array("u8", m_raw, [1, rh, rw, 1]).astype(np.float32) / 255.0
+                    m_arr = gpb2.unpack_array("u8", m_raw, [1, rh, rw, 1]).astype(np.float32) / 255.0
                     mask_t = torch.from_numpy(m_arr).permute(0, 3, 1, 2).contiguous().to(self.device)
             out.append(
                 PairedRefTensor(
@@ -333,7 +333,7 @@ class GlintPosteriorAdapter:
         if apply_hard_copy:
             foot_entry, foot_raw = tensors["footage_rgb"]
             foot_dt = str(foot_entry.get("dtype", "f16")).lower()
-            foot_arr = kpb2.unpack_array(foot_dt, foot_raw, [1, height, width, 3])
+            foot_arr = gpb2.unpack_array(foot_dt, foot_raw, [1, height, width, 3])
             footage_f16 = foot_arr if foot_dt == "f16" else foot_arr.astype(np.float16)
             out_u16 = out_np.view(np.uint16).copy()
             foot_u16 = np.ascontiguousarray(footage_f16).view(np.uint16)
@@ -388,9 +388,9 @@ class GlintPosteriorAdapter:
         }
         return outputs, rms, said
 
-    def run_kpb2_file(self, body: bytes) -> bytes:
-        """Run offline `.kpb2` file batch inference in-process and return an encoded `.kpb2` file."""
-        container = kpb2.parse(body, expected_kind="file")
+    def run_gpb2_file(self, body: bytes) -> bytes:
+        """Run offline `.gpb2` file batch inference in-process and return an encoded `.gpb2` file."""
+        container = gpb2.parse(body, expected_kind="file")
         container.verify_hashes()
         manifest = container.manifest
         n_frames_raw = manifest.get("frames")
@@ -410,7 +410,7 @@ class GlintPosteriorAdapter:
             raise Refused("file must contain one Stream C per frame")
 
         held_refs = {
-            kpb2.sha256_hex(data): data
+            gpb2.sha256_hex(data): data
             for ref_row in container.references()
             for data in ref_row.values()
         }
@@ -428,7 +428,7 @@ class GlintPosteriorAdapter:
             if not isinstance(sc, dict) or not isinstance(sc.get("clock"), dict):
                 raise Refused(f"frame {t} Stream C missing `clock` object")
             cont = sc["clock"].get("continuity")
-            if cont not in kpb2.CONTINUITY_CODE:
+            if cont not in gpb2.CONTINUITY_CODE:
                 raise Refused(f"frame {t} invalid clock continuity `{cont}`")
             sc_eff = sc
             if aniso_weighted:
@@ -437,10 +437,10 @@ class GlintPosteriorAdapter:
                 sc_eff = {**sc, "policy": pol}
             tensors: dict[str, tuple[dict[str, Any], bytes]] = {}
             for entry in container.entries:
-                if kpb2.SPEC.get(entry["name"], {}).get("stream") == "reference":
+                if gpb2.SPEC.get(entry["name"], {}).get("stream") == "reference":
                     continue
                 one = dict(entry, shape=[1] + list(entry["shape"][1:]))
-                one_len = kpb2.byte_length(entry["dtype"], one["shape"])
+                one_len = gpb2.byte_length(entry["dtype"], one["shape"])
                 raw = container.data(entry["name"])
                 tensors[entry["name"]] = (one, raw[t * one_len : (t + 1) * one_len])
             started = time.perf_counter()
@@ -471,7 +471,7 @@ class GlintPosteriorAdapter:
             "stream_c": stream_cs,
             "extra": {"model": self.NAME, "frames": frame_meta},
         }
-        return kpb2.encode(
+        return gpb2.encode(
             "file",
             out_manifest,
             [

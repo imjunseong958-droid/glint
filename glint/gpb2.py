@@ -1,7 +1,7 @@
-"""Fast NumPy-backed Posterior v2 (`.kpb2`) binary container codec.
+"""Fast NumPy-backed Posterior v2 (`.gpb2`) binary container codec.
 
-Byte-for-byte compatible with Industrial Kerf (`crates/core/kerf-generate-api/src/kpb2.rs` and
-`services/kerf-gen/kerf_gen/kpb2.py`), replacing per-element Python struct loops with zero-copy
+Byte-for-byte compatible with GAUGE (`crates/core/gauge-generate-api/src/gpb2.rs` and
+`services/gauge-gen/gauge_gen/gpb2.py`), replacing per-element Python struct loops with zero-copy
 NumPy `frombuffer`/`tobytes` for real-time 1080p/4K throughput.
 """
 
@@ -19,16 +19,16 @@ FORMAT_VERSION = 2
 HEADER_LEN = 64
 ALIGN = 64
 MAX_MANIFEST_LEN = 64 << 20
-# Industrial Kerf canonical 64-byte KPB2 header (`crates/core/kerf-generate-api/src/kpb2.rs`):
+# GAUGE canonical 64-byte GPB2 header (`crates/core/gauge-generate-api/src/gpb2.rs`):
 # magic (4B), version (u32), total_len (u64), manifest_offset (u64=64), manifest_len (u64),
 # data_offset (u64, 64B-aligned), data_len (u64, 64B-aligned), seq_id (u64),
 # continuity (u8), reserved_zero (3B), flags (u32=0).
 HEADER_STRUCT = struct.Struct("<4sIQQQQQQB3sI")
 
 MAGICS: dict[str, bytes] = {
-    "file": b"KPB2",
-    "request": b"KPRQ",
-    "response": b"KPRS",
+    "file": b"GPB2",
+    "request": b"GPRQ",
+    "response": b"GPRS",
 }
 KIND_BY_MAGIC: dict[bytes, str] = {v: k for k, v in MAGICS.items()}
 
@@ -82,8 +82,8 @@ CATALOG: list[dict[str, Any]] = [
 SPEC: dict[str, dict[str, Any]] = {row["name"]: row for row in CATALOG}
 
 
-class Kpb2Error(ValueError):
-    """Malformed or incompatible Posterior v2 `.kpb2` binary container."""
+class Gpb2Error(ValueError):
+    """Malformed or incompatible Posterior v2 `.gpb2` binary container."""
 
 
 def _align_up(value: int, align: int = ALIGN) -> int:
@@ -97,11 +97,11 @@ def sha256_hex(data: bytes) -> str:
 
 def byte_length(dtype: str, shape: list[int]) -> int:
     if dtype not in DTYPE_NP:
-        raise Kpb2Error(f"unsupported dtype `{dtype}`")
+        raise Gpb2Error(f"unsupported dtype `{dtype}`")
     n = 1
     for dim in shape:
         if not isinstance(dim, int) or dim < 0:
-            raise Kpb2Error(f"invalid shape dimension `{dim}`")
+            raise Gpb2Error(f"invalid shape dimension `{dim}`")
         n *= dim
     return n * int(DTYPE_NP[dtype].itemsize)
 
@@ -109,25 +109,25 @@ def byte_length(dtype: str, shape: list[int]) -> int:
 def unpack_array(dtype: str, data: bytes | memoryview, shape: list[int] | tuple[int, ...]) -> np.ndarray:
     """Zero-copy view (returned as contiguous array) of raw little-endian bytes."""
     if dtype not in DTYPE_NP:
-        raise Kpb2Error(f"unsupported dtype `{dtype}`")
+        raise Gpb2Error(f"unsupported dtype `{dtype}`")
     arr = np.frombuffer(data, dtype=DTYPE_NP[dtype])
     expected = int(np.prod(shape))
     if arr.size != expected:
-        raise Kpb2Error(f"tensor byte length mismatch: got {arr.size} elements, expected {expected}")
+        raise Gpb2Error(f"tensor byte length mismatch: got {arr.size} elements, expected {expected}")
     return arr.reshape(shape)
 
 
 def pack_array(dtype: str, array: np.ndarray) -> bytes:
     """Pack a NumPy array into little-endian bytes of `dtype`."""
     if dtype not in DTYPE_NP:
-        raise Kpb2Error(f"unsupported dtype `{dtype}`")
+        raise Gpb2Error(f"unsupported dtype `{dtype}`")
     target = DTYPE_NP[dtype]
     arr = np.asarray(array, dtype=target)
     return np.ascontiguousarray(arr).tobytes()
 
 
 class Container:
-    """Parsed `.kpb2` file, request frame, or response frame."""
+    """Parsed `.gpb2` file, request frame, or response frame."""
 
     def __init__(
         self,
@@ -169,10 +169,10 @@ class Container:
             if expected is not None and "slab" not in ent:
                 got = sha256_hex(self.data(ent["name"]))
                 if got != expected:
-                    raise Kpb2Error(f"sha256 mismatch for tensor `{ent['name']}`")
+                    raise Gpb2Error(f"sha256 mismatch for tensor `{ent['name']}`")
 
     def references(self) -> list[dict[str, bytes]]:
-        """Extract paired reference slices stored inside a `.kpb2` file container."""
+        """Extract paired reference slices stored inside a `.gpb2` file container."""
         ref_entries = [e for e in self.entries if SPEC.get(e["name"], {}).get("stream") == "reference"]
         if not ref_entries:
             return []
@@ -197,11 +197,11 @@ def encode(
     seq_id: int = 0,
     continuity: str = "continuous",
 ) -> bytes:
-    """Encode a `.kpb2` file, request frame, or response frame (64-byte Kerf KPB2 header)."""
+    """Encode a `.gpb2` file, request frame, or response frame (64-byte Gauge GPB2 header)."""
     if kind not in MAGICS:
-        raise Kpb2Error(f"unknown container kind `{kind}`")
+        raise Gpb2Error(f"unknown container kind `{kind}`")
     if continuity not in CONTINUITY_CODE:
-        raise Kpb2Error(f"unknown continuity `{continuity}`")
+        raise Gpb2Error(f"unknown continuity `{continuity}`")
 
     blob = bytearray()
     entries: list[dict[str, Any]] = []
@@ -209,14 +209,14 @@ def encode(
     for t in tensors:
         name = str(t["name"])
         if name in seen_names:
-            raise Kpb2Error(f"tensor `{name}` is written twice")
+            raise Gpb2Error(f"tensor `{name}` is written twice")
         seen_names.add(name)
         dtype = t["dtype"]
         shape = [int(d) for d in t["shape"]]
         expected_len = byte_length(dtype, shape)
         if "slab" in t and t["slab"] is not None:
             if kind == "file":
-                raise Kpb2Error(f"tensor `{name}` names a slab in a file container")
+                raise Gpb2Error(f"tensor `{name}` names a slab in a file container")
             entries.append(
                 {
                     "name": name,
@@ -231,7 +231,7 @@ def encode(
         if isinstance(raw, np.ndarray):
             raw = pack_array(dtype, raw)
         if len(raw) != expected_len:
-            raise Kpb2Error(
+            raise Gpb2Error(
                 f"tensor `{name}` has {len(raw)} bytes, expected {expected_len} for {dtype} {shape}"
             )
         offset = len(blob)
@@ -254,7 +254,7 @@ def encode(
     full_manifest["tensors"] = entries
     manifest_bytes = json.dumps(full_manifest, separators=(",", ":"), sort_keys=True).encode("utf-8")
     if len(manifest_bytes) > MAX_MANIFEST_LEN:
-        raise Kpb2Error("manifest exceeds MAX_MANIFEST_LEN")
+        raise Gpb2Error("manifest exceeds MAX_MANIFEST_LEN")
 
     head_plus_manifest = HEADER_LEN + len(manifest_bytes)
     data_offset = _align_up(head_plus_manifest, ALIGN)
@@ -282,7 +282,7 @@ def encode(
 def parse_at(buf: bytes | memoryview, offset: int = 0, expected_kind: str | None = None) -> Container:
     view = memoryview(buf)
     if len(view) - offset < HEADER_LEN:
-        raise Kpb2Error("truncated container header")
+        raise Gpb2Error("truncated container header")
     (
         magic,
         version,
@@ -299,23 +299,23 @@ def parse_at(buf: bytes | memoryview, offset: int = 0, expected_kind: str | None
     magic_bytes = bytes(magic)
     kind = KIND_BY_MAGIC.get(magic_bytes)
     if kind is None:
-        raise Kpb2Error(f"unknown kpb2 magic {magic_bytes!r}")
+        raise Gpb2Error(f"unknown gpb2 magic {magic_bytes!r}")
     if expected_kind is not None and kind != expected_kind:
-        raise Kpb2Error(f"expected `{expected_kind}` container, got `{kind}`")
+        raise Gpb2Error(f"expected `{expected_kind}` container, got `{kind}`")
     if version != FORMAT_VERSION:
-        raise Kpb2Error(f"unsupported kpb2 version {version}")
+        raise Gpb2Error(f"unsupported gpb2 version {version}")
     if flags != 0:
-        raise Kpb2Error(f"unsupported kpb2 flags {flags:#x}")
+        raise Gpb2Error(f"unsupported gpb2 flags {flags:#x}")
     if reserved_zero != b"\x00\x00\x00" or cont_code >= len(CONTINUITIES):
-        raise Kpb2Error(f"invalid kpb2 header reserved/continuity ({cont_code})")
+        raise Gpb2Error(f"invalid gpb2 header reserved/continuity ({cont_code})")
     if manifest_offset != HEADER_LEN or manifest_len > MAX_MANIFEST_LEN:
-        raise Kpb2Error("invalid manifest offset or manifest too large")
+        raise Gpb2Error("invalid manifest offset or manifest too large")
     if data_offset % ALIGN != 0 or total_len % ALIGN != 0 or HEADER_LEN + manifest_len > data_offset:
-        raise Kpb2Error("container data_offset or total_len is not 64-byte aligned")
+        raise Gpb2Error("container data_offset or total_len is not 64-byte aligned")
     if data_offset + data_len != total_len:
-        raise Kpb2Error("container data_offset + data_len != total_len")
+        raise Gpb2Error("container data_offset + data_len != total_len")
     if offset + total_len > len(view):
-        raise Kpb2Error("truncated container payload")
+        raise Gpb2Error("truncated container payload")
 
     m_start = offset + manifest_offset
     m_end = m_start + manifest_len
@@ -325,51 +325,51 @@ def parse_at(buf: bytes | memoryview, offset: int = 0, expected_kind: str | None
     try:
         manifest = json.loads(bytes(view[m_start:m_end]).decode("utf-8"))
     except (UnicodeDecodeError, ValueError) as exc:
-        raise Kpb2Error(f"invalid manifest JSON: {exc}") from None
+        raise Gpb2Error(f"invalid manifest JSON: {exc}") from None
 
     if not isinstance(manifest, dict):
-        raise Kpb2Error("manifest is not a JSON object")
+        raise Gpb2Error("manifest is not a JSON object")
     entries = manifest.get("tensors")
     if not isinstance(entries, list):
-        raise Kpb2Error("manifest missing `tensors` list")
+        raise Gpb2Error("manifest missing `tensors` list")
 
     blob_view = view[blob_start:blob_end]
     placed: list[tuple[int, int, str]] = []
     seen_names: set[str] = set()
     for ent in entries:
         if not isinstance(ent, dict) or not all(k in ent for k in ("name", "dtype", "shape", "length")):
-            raise Kpb2Error("manifest tensor entry missing required fields (name, dtype, shape, length)")
+            raise Gpb2Error("manifest tensor entry missing required fields (name, dtype, shape, length)")
         name = str(ent["name"])
         if name in seen_names:
-            raise Kpb2Error(f"tensor `{name}` listed twice")
+            raise Gpb2Error(f"tensor `{name}` listed twice")
         seen_names.add(name)
         expected_len = byte_length(ent["dtype"], ent["shape"])
         length = int(ent["length"])
         if length != expected_len:
-            raise Kpb2Error(
+            raise Gpb2Error(
                 f"tensor `{name}` length {length} does not match {ent['dtype']} {ent['shape']} ({expected_len})"
             )
         has_slab = "slab" in ent and ent["slab"] is not None
         has_offset = "offset" in ent and ent["offset"] is not None
         if has_slab and has_offset:
-            raise Kpb2Error(f"tensor `{name}` specifies both `offset` and `slab`")
+            raise Gpb2Error(f"tensor `{name}` specifies both `offset` and `slab`")
         if has_slab:
             if kind == "file":
-                raise Kpb2Error(f"tensor `{name}` names a slab in a file container")
+                raise Gpb2Error(f"tensor `{name}` names a slab in a file container")
         elif has_offset:
             off = int(ent["offset"])
             if off < 0 or off % ALIGN != 0 or length < 0 or off + length > data_len:
-                raise Kpb2Error(f"tensor `{name}` offset/length out of bounds or unaligned")
+                raise Gpb2Error(f"tensor `{name}` offset/length out of bounds or unaligned")
             placed.append((off, off + length, name))
         else:
-            raise Kpb2Error(f"tensor `{name}` missing `offset` or `slab`")
+            raise Gpb2Error(f"tensor `{name}` missing `offset` or `slab`")
         if kind == "file" and "sha256" not in ent:
-            raise Kpb2Error(f"tensor `{name}` missing required file sha256")
+            raise Gpb2Error(f"tensor `{name}` missing required file sha256")
 
     placed.sort()
     for prev_ent, next_ent in zip(placed, placed[1:]):
         if next_ent[0] < prev_ent[1]:
-            raise Kpb2Error(f"tensor `{next_ent[2]}` overlaps `{prev_ent[2]}`")
+            raise Gpb2Error(f"tensor `{next_ent[2]}` overlaps `{prev_ent[2]}`")
 
     return Container(
         kind=kind,
@@ -385,33 +385,33 @@ def parse_at(buf: bytes | memoryview, offset: int = 0, expected_kind: str | None
 def parse(buf: bytes | memoryview, expected_kind: str | None = None) -> Container:
     c = parse_at(buf, 0, expected_kind=expected_kind)
     if c.total_bytes != len(buf):
-        raise Kpb2Error(f"trailing bytes after kpb2 container ({len(buf) - c.total_bytes} bytes)")
+        raise Gpb2Error(f"trailing bytes after gpb2 container ({len(buf) - c.total_bytes} bytes)")
     return c
 
 
 def read_manifest(path: str | Path) -> dict[str, Any]:
-    """The manifest of a `.kpb2` file alone, without reading its tensors."""
+    """The manifest of a `.gpb2` file alone, without reading its tensors."""
     with open(path, "rb") as file:
         head = file.read(HEADER_LEN)
         if len(head) < HEADER_LEN:
-            raise Kpb2Error("truncated container header")
+            raise Gpb2Error("truncated container header")
         magic, version, _, manifest_offset, manifest_len, *_ = HEADER_STRUCT.unpack(head)
         if KIND_BY_MAGIC.get(bytes(magic)) != "file" or version != FORMAT_VERSION:
-            raise Kpb2Error(f"`{path}` is not a version {FORMAT_VERSION} kpb2 file")
+            raise Gpb2Error(f"`{path}` is not a version {FORMAT_VERSION} gpb2 file")
         if manifest_offset != HEADER_LEN or manifest_len > MAX_MANIFEST_LEN:
-            raise Kpb2Error("invalid manifest offset or manifest too large")
+            raise Gpb2Error("invalid manifest offset or manifest too large")
         said = file.read(manifest_len)
     try:
         manifest = json.loads(said.decode("utf-8"))
     except (UnicodeDecodeError, ValueError) as exc:
-        raise Kpb2Error(f"invalid manifest JSON: {exc}") from None
+        raise Gpb2Error(f"invalid manifest JSON: {exc}") from None
     if len(said) != manifest_len or not isinstance(manifest, dict):
-        raise Kpb2Error("manifest is truncated or not a JSON object")
+        raise Gpb2Error("manifest is truncated or not a JSON object")
     return manifest
 
 
 def split(buf: bytes | memoryview, expected_kind: str | None = None) -> list[Container]:
-    """Split a stream body of back-to-back self-delimiting KPRQ/KPRS containers."""
+    """Split a stream body of back-to-back self-delimiting GPRQ/GPRS containers."""
     out: list[Container] = []
     pos = 0
     total = len(buf)

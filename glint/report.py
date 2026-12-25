@@ -496,7 +496,7 @@ def _speed(rows: list[dict[str, Any]], models: list[str], by: dict[str, str]) ->
         cells.append([(one, False) for one in cell])
     made.append(_table([*head, *(f"{STAGE_NAMES[s]}, ms" for s in staged)], cells))
     made.append(
-        "<p><br>One frame at a time, after a warm-up. A model's time is from the bytes Kerf sends to the bytes it "
+        "<p><br>One frame at a time, after a warm-up. A model's time is from the bytes Gauge sends to the bytes it "
         "gets back, the connection left out; OIDN's is from memory to memory of the same device.</p>"
     )
     return "".join(made)

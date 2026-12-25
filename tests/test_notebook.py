@@ -1,4 +1,4 @@
-"""The notebook, run from its first cell to its last on small files named as Kerf names them."""
+"""The notebook, run from its first cell to its last on small files named as Gauge names them."""
 
 from __future__ import annotations
 
@@ -11,14 +11,14 @@ import sys
 import numpy as np
 import pytest
 
-from glint import kpb2
-from glint.kmdl import load_glint_from_kmdl
+from glint import gpb2
+from glint.gmdl import load_glint_from_gmdl
 from glint.spec import GlintConfig
 
 REPO = Path(__file__).resolve().parents[1]
 
 
-def _kerf_file(path: Path, seed: int, *, off: float = 1.1, targets: bool = True) -> None:
+def _gauge_file(path: Path, seed: int, *, off: float = 1.1, targets: bool = True) -> None:
     frames, side = 2, 32
     drawn = np.random.default_rng(seed).uniform(0.2, 0.8, (frames, side, side, 3)).astype(np.float16)
     made = {"direct_radiance": drawn, "motion_bwd": np.zeros((frames, side, side, 2), np.float16)}
@@ -29,11 +29,11 @@ def _kerf_file(path: Path, seed: int, *, off: float = 1.1, targets: bool = True)
         for at in range(frames)
     ]
     tensors = [
-        {"name": name, "dtype": kpb2.SPEC[name]["dtype"], "shape": list(data.shape), "data": data}
+        {"name": name, "dtype": gpb2.SPEC[name]["dtype"], "shape": list(data.shape), "data": data}
         for name, data in made.items()
     ]
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_bytes(kpb2.encode("file", {"frames": frames, "size": [side, side], "stream_c": said}, tensors))
+    path.write_bytes(gpb2.encode("file", {"frames": frames, "size": [side, side], "stream_c": said}, tensors))
 
 
 def _cells() -> dict[str, str]:
@@ -62,15 +62,15 @@ def _as_before(monkeypatch: pytest.MonkeyPatch) -> None:
 
 def test_the_notebook_trains_checks_and_benches_the_research_model(tmp_path: Path) -> None:
     pytest.importorskip("IPython")
-    data = tmp_path / "input" / "kerf"
+    data = tmp_path / "input" / "gauge"
     for seed in range(4):
-        _kerf_file(data / "kerf_kpb2" / f"room{seed:06d}-project-s1-000000.kpb2", seed)
+        _gauge_file(data / "gauge_gpb2" / f"room{seed:06d}-project-s1-000000.gpb2", seed)
     for seed in range(2):
-        _kerf_file(data / "held" / f"room{seed:06d}-project-s1-000000.kpb2", 100 + seed)
-        _kerf_file(data / "1_path_a_pixel" / f"room{seed:06d}-project-s1-000000.kpb2", 100 + seed, off=1.5)
+        _gauge_file(data / "held" / f"room{seed:06d}-project-s1-000000.gpb2", 100 + seed)
+        _gauge_file(data / "1_path_a_pixel" / f"room{seed:06d}-project-s1-000000.gpb2", 100 + seed, off=1.5)
     _run(tmp_path, "setup", "data", "train", "check", "bench")
 
-    cfg, _, manifest = load_glint_from_kmdl(tmp_path / "out" / "glint_research.kmdl")
+    cfg, _, manifest = load_glint_from_gmdl(tmp_path / "out" / "glint_research.gmdl")
     # But for how far it is trusted, which is found on the held scenes.
     assert replace(cfg, trust=(1.0, 1.0)) == GlintConfig.research() and manifest["family"] == "glint"
     said = json.loads((tmp_path / "out" / "bench" / "bench.json").read_text())
@@ -84,15 +84,15 @@ def test_the_notebook_trains_checks_and_benches_the_research_model(tmp_path: Pat
 def test_a_scene_held_out_is_wholly_held_out(tmp_path: Path) -> None:
     for room in range(10):
         for first in (0, 8, 16):
-            _kerf_file(tmp_path / "input" / f"room{room:06d}-project-s1-{first:06d}.kpb2", room)
+            _gauge_file(tmp_path / "input" / f"room{room:06d}-project-s1-{first:06d}.gpb2", room)
     here = _run(tmp_path, "setup", "data")
     trained, held = ({here["scene"](file) for file in here[name]} for name in ("train", "held"))
     assert len(held) == 2 and len(trained) == 8 and not trained & held
-    assert len(here["held"]) == 6 == len(list(here["HELD"].rglob("*.kpb2")))
-    assert len(list(here["TRAIN"].rglob("*.kpb2"))) == 24
+    assert len(here["held"]) == 6 == len(list(here["HELD"].rglob("*.gpb2")))
+    assert len(list(here["TRAIN"].rglob("*.gpb2"))) == 24
 
 
 def test_files_without_targets_are_refused(tmp_path: Path) -> None:
-    _kerf_file(tmp_path / "input" / "packed" / "shot.kpb2", 0, targets=False)
+    _gauge_file(tmp_path / "input" / "packed" / "shot.gpb2", 0, targets=False)
     with pytest.raises(ValueError, match="packed has no targets"):
         _run(tmp_path, "setup", "data")

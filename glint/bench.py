@@ -2,7 +2,7 @@
 
 Pictures are scored by the measures of `glint.metrics` against the engine's own, what Intel's Open
 Image Denoise makes of that, and a few traced paths a pixel, bare and denoised. Speed is one frame at
-a time through the server's own code, from the bytes Kerf sends to the bytes it gets back, as MLPerf's
+a time through the server's own code, from the bytes Gauge sends to the bytes it gets back, as MLPerf's
 single stream is measured: warmed up first, and told by its 90th percentile and not by its mean.
 """
 
@@ -22,8 +22,8 @@ from typing import Any, Callable, Iterator, Sequence
 import numpy as np
 import torch
 
-from glint import kpb2, metrics
-from glint.data import Kpb2SequenceDataset, make_synthetic_sequence
+from glint import gpb2, metrics
+from glint.data import Gpb2SequenceDataset, make_synthetic_sequence
 from glint.infer import GlintPosteriorAdapter
 from glint.spec import GLINT_MODEL_VERSION, GLINT_OPTIONAL_TENSORS
 from glint.study import gmacs_full_hd
@@ -127,7 +127,7 @@ def _settled(device: torch.device) -> None:
 
 
 def live_frames(size: tuple[int, int]) -> list[dict[str, tuple[dict[str, Any], bytes]]]:
-    """Two frames as Kerf streams them over footage, with every optional tensor GLINT reads.
+    """Two frames as Gauge streams them over footage, with every optional tensor GLINT reads.
 
     One larger than 1080p is a quarter of it four times over, which takes as long and is made sooner.
     """
@@ -141,11 +141,11 @@ def live_frames(size: tuple[int, int]) -> list[dict[str, tuple[dict[str, Any], b
             tensor = sample.get(name)
             if tensor is None:
                 continue
-            dtype = kpb2.SPEC[name]["dtype"]
+            dtype = gpb2.SPEC[name]["dtype"]
             array = np.tile(tensor.permute(0, 2, 3, 1).cpu().numpy(), (1, times, times, 1))
             tensors[name] = (
                 {"name": name, "dtype": dtype, "shape": list(array.shape)},
-                kpb2.pack_array(dtype, array),
+                gpb2.pack_array(dtype, array),
             )
         frames.append(tensors)
     return frames
@@ -319,7 +319,7 @@ def quality(
     """
     for name, files in held.items():
         if not files:
-            raise ValueError(f"no .kpb2 files to score on in `{name}`")
+            raise ValueError(f"no .gpb2 files to score on in `{name}`")
         for few, by_name in (traced or {}).items():
             missing = [Path(file).name for file in files if Path(file).name not in by_name]
             if missing:
@@ -329,7 +329,7 @@ def quality(
     for name, files in held.items():
         scores: dict[str, list[dict[str, float]]] = defaultdict(list)
         frames: list[dict[str, list[np.ndarray]]] = []
-        scenes = Kpb2SequenceDataset(list(files))
+        scenes = Gpb2SequenceDataset(list(files))
         for at, file in enumerate(files):
             scene = scenes[at]
             colours, normals = (
@@ -346,7 +346,7 @@ def quality(
             if oidn:
                 made["Engine + OIDN"] = [metrics.denoised(f, *of) for f, of in zip(made["Engine"], surfaces)]
             for few, by_name in (traced or {}).items():
-                noisy = [_picture(f["target_rgb"]) for f in Kpb2SequenceDataset([by_name[Path(file).name]])[0]]
+                noisy = [_picture(f["target_rgb"]) for f in Gpb2SequenceDataset([by_name[Path(file).name]])[0]]
                 made[few] = noisy
                 if oidn:
                     made[f"{few} + OIDN"] = [metrics.denoised(f, *of) for f, of in zip(noisy, surfaces)]
@@ -383,7 +383,7 @@ def read_curve(path: str | Path) -> list[dict[str, float]]:
 
 
 def model_name(path: str | Path) -> str:
-    """`glint_research.kmdl` is Research."""
+    """`glint_research.gmdl` is Research."""
     stem = Path(path).stem.removeprefix("glint_").replace("_", " ")
     return stem[:1].upper() + stem[1:]
 
@@ -398,7 +398,7 @@ def bench(
     seconds: float = 2.0,
     told: Callable[[dict[str, Any]], None] = lambda _row: None,
 ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
-    """All of it, of trained `.kmdl` files: the numbers, and the pictures to look at beside them."""
+    """All of it, of trained `.gmdl` files: the numbers, and the pictures to look at beside them."""
     dev = torch.device(device)
     adapters: dict[str, GlintPosteriorAdapter] = {}
     sizes, curves = [], {}
@@ -406,7 +406,7 @@ def bench(
         name = model_name(path)
         if name in adapters:
             raise ValueError(f"two models are called `{name}`: rename a file")
-        adapters[name] = GlintPosteriorAdapter(kmdl_path=path, device=dev)
+        adapters[name] = GlintPosteriorAdapter(gmdl_path=path, device=dev)
         net = adapters[name].matcher.net
         sizes.append(
             {
@@ -421,7 +421,7 @@ def bench(
             curves[name] = curve
     if dev.type == "cuda":  # The same nets again in half precision: is it quicker, and as good?
         for path, name in zip(models, list(adapters)):
-            adapters[f"{name} FP16"] = GlintPosteriorAdapter(kmdl_path=path, device=dev, amp=True)
+            adapters[f"{name} FP16"] = GlintPosteriorAdapter(gmdl_path=path, device=dev, amp=True)
     said: dict[str, Any] = {"machine": machine(dev), "sizes": sizes, "curves": curves}
     said["quality"], looks = quality(adapters, held, traced, told=told) if held else ([], [])
     said["speed"] = speed(adapters, resolutions, seconds=seconds, told=told) if resolutions else []

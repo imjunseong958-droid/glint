@@ -1,13 +1,13 @@
-"""Kerf documents of random rooms, for `kerf posterior dataset` to make training files of.
+"""Gauge documents of random rooms, for `gauge posterior dataset` to make training files of.
 
 What a room is lit by and what stands in it differ from one to the next: the colours and gloss of
 the walls, boxes, balls and tubes on the floor, a lamp, sometimes light from all around, and where
 the camera is. A share of them has no walls: things on open ground under a sun and a sky.
 
-Between them they have every light Kerf sends a model, since a net does with a pass it never saw
-whatever its untrained weights do: all have a light of `kind=bounce`, without which Kerf sends no
+Between them they have every light Gauge sends a model, since a net does with a pass it never saw
+whatever its untrained weights do: all have a light of `kind=bounce`, without which Gauge sends no
 indirect light; some things are metal, some give off light, some are lit from inside (`subsurface`),
-and some stand in smoke (a `.kvdb` file beside the document), thin to deep. Some boxes and walls
+and some stand in smoke (a `.gvdb` file beside the document), thin to deep. Some boxes and walls
 have a pattern on them (a `.glb` file each), so that a net learns to tell a surface from its light.
 
 Over more frames than one the camera goes a little sideways, some things and lamps move, and some
@@ -31,8 +31,8 @@ import zlib
 FLOOR = 0.425  # Where things stand, in frame heights below the middle; y goes down.
 GLOSS = (1, 1, 0.8, 0.5, 0.25)
 PATTERNED = 0.35  # Of the boxes and walls.
-SMOKE = "smoke.kvdb"
-SMOKE_ACROSS = 24  # Voxels along each side of a puff, three of `.kvdb`'s blocks.
+SMOKE = "smoke.gvdb"
+SMOKE_ACROSS = 24  # Voxels along each side of a puff, three of `.gvdb`'s blocks.
 
 
 def _color(
@@ -78,7 +78,7 @@ def _sky(rng: random.Random) -> str:
 
 
 def smoke_file(seed: int) -> bytes:
-    """A puff of smoke as a `.kvdb` file: a ball a frame height wide, uneven, denser inward."""
+    """A puff of smoke as a `.gvdb` file: a ball a frame height wide, uneven, denser inward."""
     rng = random.Random(f"smoke {seed}")
     side, blocks = SMOKE_ACROSS, SMOKE_ACROSS // 8
     # From a haze to white smoke no light gets straight through.
@@ -107,7 +107,7 @@ def smoke_file(seed: int) -> bytes:
                 tile.byteswap()
             tiles.append(struct.pack("<3i", *corner) + tile.tobytes())
     name = b"density"
-    head = struct.pack("<8sII", b"KVDB\0\0\0\x01", 1, len(name)) + name
+    head = struct.pack("<8sII", b"GVDB\0\0\0\x01", 1, len(name)) + name
     grid = struct.pack("<4f3IfI", 1 / side, -0.5, -0.5, -0.5, side, side, side, 0.0, len(tiles))
     return head + grid + b"".join(tiles)
 
@@ -337,7 +337,7 @@ def _room(
         _closed_room(scene)
     scene.clip("gi", "light", "kind=bounce")
     head = [
-        "kerf 1",
+        "gauge 1",
         f'project name="room {int(seed)}"',
         f"sequence s1 rate=24 size={int(size[0])}x{int(size[1])} audio=48000",
     ]
@@ -356,10 +356,10 @@ def write_rooms(
     size: tuple[int, int] = (256, 144),
     open_share: float = 0.25,
 ) -> list[Path]:
-    """Write `count` projects, `room<seed>/project.kerf` for each seed from `seed` up."""
+    """Write `count` projects, `room<seed>/project.gauge` for each seed from `seed` up."""
     written = []
     for one in range(int(seed), int(seed) + int(count)):
-        path = Path(out_dir) / f"room{one:06d}" / "project.kerf"
+        path = Path(out_dir) / f"room{one:06d}" / "project.gauge"
         path.parent.mkdir(parents=True, exist_ok=True)
         document, files = _room(one, frames, size, open_share)
         path.write_text(document, encoding="utf-8")

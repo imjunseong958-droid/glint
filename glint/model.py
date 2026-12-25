@@ -212,7 +212,7 @@ class SpectralFnoBlock2d(nn.Module):
     using even-symmetric Neumann mirror extension (`[x, flip(x)]`) so non-periodic image
     borders have exact C^0 continuity with zero periodic wrap-around Gibbs ringing, running
     in `O(HW log(H + W))` across arbitrary resolutions (`64^2` to `4K`) while storing pure
-    real/imag float tensors for `.kmdl` FP16/FP32 portability.
+    real/imag float tensors for `.gmdl` FP16/FP32 portability.
     """
 
     def __init__(self, channels: int, modes: int = 12, groups: int = 8) -> None:
@@ -637,7 +637,7 @@ class GlintVelocityNet(nn.Module):
         if self.cfg.surface_light:
             told = cond_phys
         else:
-            # Such a net was trained on files of Kerf's from when it said nothing of materials.
+            # Such a net was trained on files of Gauge's from when it said nothing of materials.
             told = cond_phys[:, :GLINT_COND_BEFORE_SURFACES].clone()
             told[:, _PBR] = 0.0
         inp = torch.cat([x_t, told, prev_mem], dim=1)

@@ -1,8 +1,8 @@
-"""GLINT Datasets & Self-Supervised HDR / `.kpb2` Training Pair Generators.
+"""GLINT Datasets & Self-Supervised HDR / `.gpb2` Training Pair Generators.
 
 Supports three complementary zero-manual-label training data sources:
-1. **`Kpb2SequenceDataset`**: Reads Industrial Kerf `.kpb2` training containers (both
-   `kerf posterior pack --holdout` cross-time footage files and `SimEnv` multi-pass files)
+1. **`Gpb2SequenceDataset`**: Reads GAUGE `.gpb2` training containers (both
+   `gauge posterior pack --holdout` cross-time footage files and `SimEnv` multi-pass files)
    with LRU caching, one-time SHA-256 verification, and additive `anisotropy / precision`
    normalization.
 2. **`RealHdrSelfSupervisedDataset`**: Turns folders of real linear HDR (`.hdr`, `.exr`, `.pfm`,
@@ -33,7 +33,7 @@ import torch
 import torch.nn.functional as F
 from torch.utils.data import Dataset
 
-from glint import kpb2
+from glint import gpb2
 from glint.canonical_ref import PairedRefTensor
 from glint.projector import LogRadianceCodec, MetricNyquistOrthogonalProjector
 from glint.spec import MODE_TO_ID
@@ -429,9 +429,9 @@ def collate_frame_batch(samples: list[dict[str, Any]]) -> dict[str, Any]:
 
 
 def effective_policy(stream_c: dict[str, Any]) -> dict[str, Any]:
-    """A frame's policy with the settings Kerf carries for the model (`policy.extra`) beside its own.
+    """A frame's policy with the settings Gauge carries for the model (`policy.extra`) beside its own.
 
-    `PosteriorPolicy` in Kerf has no field for a setting only GLINT knows (`glint_nfe`,
+    `PosteriorPolicy` in Gauge has no field for a setting only GLINT knows (`glint_nfe`,
     `y_obs_already_filtered`, ...): it can send one in `extra` alone.
     """
     policy = stream_c.get("policy") or {}
@@ -439,7 +439,7 @@ def effective_policy(stream_c: dict[str, Any]) -> dict[str, Any]:
 
 
 def is_precision_weighted_anisotropy(manifest: dict[str, Any]) -> bool:
-    """Detect Kerf `pack --holdout` files storing additive natural-parameter `G = sum(w J^T J)`."""
+    """Detect Gauge `pack --holdout` files storing additive natural-parameter `G = sum(w J^T J)`."""
     if manifest.get("cross_time_holdout") is not None:
         return True
     extra = manifest.get("extra")
@@ -450,7 +450,7 @@ def normalize_anisotropy_by_precision(
     anisotropy: torch.Tensor | None,
     precision: torch.Tensor | None,
 ) -> torch.Tensor | None:
-    """Normalize additive Kerf `G = sum(w J^T J)` by `precision = sum(w)` into weighted-mean `J^T J`."""
+    """Normalize additive Gauge `G = sum(w J^T J)` by `precision = sum(w)` into weighted-mean `J^T J`."""
     if anisotropy is None or precision is None:
         return anisotropy
     prec = torch.clamp(torch.nan_to_num(precision, nan=0.0, posinf=1e6, neginf=0.0), min=0.0)
@@ -459,12 +459,12 @@ def normalize_anisotropy_by_precision(
     return torch.where(valid, anisotropy * inv_p, torch.zeros_like(anisotropy))
 
 
-class Kpb2SequenceDataset(Dataset):
-    """PyTorch Dataset reading `.kpb2` training sequences exported by Industrial Kerf.
+class Gpb2SequenceDataset(Dataset):
+    """PyTorch Dataset reading `.gpb2` training sequences exported by GAUGE.
 
-    Caches parsed `.kpb2` containers (bounded LRU) and verifies SHA-256 hashes once per file
+    Caches parsed `.gpb2` containers (bounded LRU) and verifies SHA-256 hashes once per file
     instead of re-reading and re-hashing entire containers on every training step. Automatically
-    normalizes Kerf `pack --holdout` additive `anisotropy = sum(w J^T J)` by `precision` and
+    normalizes Gauge `pack --holdout` additive `anisotropy = sum(w J^T J)` by `precision` and
     tracks per-frame `role` (`target` vs `anchor`).
     """
 
@@ -493,7 +493,7 @@ class Kpb2SequenceDataset(Dataset):
             already_verified = idx in self._verified
 
         raw = self.paths[idx].read_bytes()
-        container = kpb2.parse(raw, expected_kind="file")
+        container = gpb2.parse(raw, expected_kind="file")
         if not already_verified:
             container.verify_hashes()
 
@@ -506,11 +506,11 @@ class Kpb2SequenceDataset(Dataset):
         ref_slices: dict[str, tuple[str, bytes]] = {}
         for ref_row in container.references():
             for name, data in ref_row.items():
-                ref_slices[kpb2.sha256_hex(data)] = (name, data)
+                ref_slices[gpb2.sha256_hex(data)] = (name, data)
 
         loaded_arrays: dict[str, np.ndarray] = {}
         for ent in container.entries:
-            if kpb2.SPEC.get(ent["name"], {}).get("stream") == "reference":
+            if gpb2.SPEC.get(ent["name"], {}).get("stream") == "reference":
                 continue
             loaded_arrays[ent["name"]] = container.array(ent["name"])
 
@@ -534,11 +534,11 @@ class Kpb2SequenceDataset(Dataset):
                 ckey = (rgb_sha, xyz_sha, mask_sha, rw, rh, eid_val)
                 cached_ref = decoded_refs_cache.get(ckey)
                 if cached_ref is None:
-                    rgb_arr = kpb2.unpack_array("f16", ref_slices[rgb_sha][1], [1, rh, rw, 3]).astype(np.float32)
-                    xyz_arr = kpb2.unpack_array("f32", ref_slices[xyz_sha][1], [1, rh, rw, 3]).astype(np.float32)
+                    rgb_arr = gpb2.unpack_array("f16", ref_slices[rgb_sha][1], [1, rh, rw, 3]).astype(np.float32)
+                    xyz_arr = gpb2.unpack_array("f32", ref_slices[xyz_sha][1], [1, rh, rw, 3]).astype(np.float32)
                     mask_t = None
                     if mask_sha and mask_sha in ref_slices:
-                        m_arr = kpb2.unpack_array("u8", ref_slices[mask_sha][1], [1, rh, rw, 1])
+                        m_arr = gpb2.unpack_array("u8", ref_slices[mask_sha][1], [1, rh, rw, 1])
                         mask_t = (
                             torch.from_numpy(m_arr.astype(np.float32) / 255.0)
                             .permute(0, 3, 1, 2)
@@ -583,7 +583,7 @@ class Kpb2SequenceDataset(Dataset):
         """
         known = self._frames.get(idx)
         if known is None:
-            manifest = kpb2.read_manifest(self.paths[idx])
+            manifest = gpb2.read_manifest(self.paths[idx])
             n_frames, said = int(manifest["frames"]), manifest["stream_c"]
             targets = [
                 t
@@ -628,7 +628,7 @@ class Kpb2SequenceDataset(Dataset):
         continuity = str((sc.get("clock") or {}).get("continuity", "continuous"))
         disocclusion = frame_tensor("disocclusion")
         if disocclusion is not None and continuity in ("cut", "seek"):
-            # Kerf says all of such a frame is newly uncovered. The memory is dropped whole there
+            # Gauge says all of such a frame is newly uncovered. The memory is dropped whole there
             # by `continuity`, and the net is told 0, as every other source of frames has it: else
             # files of one frame would teach it that everything is always new.
             disocclusion = torch.zeros_like(disocclusion)
@@ -1595,7 +1595,7 @@ class RealHdrSelfSupervisedDataset(Dataset):
         sub_m = ((proj_axis >= t1) & (proj_axis < t2)).view(1, 1, height, width)
         unobs_m = (proj_axis >= t2).view(1, 1, height, width)
 
-        # Add Kerf-style block holdout patches (16px or proportional blocks) for realistic hole completion.
+        # Add Gauge-style block holdout patches (16px or proportional blocks) for realistic hole completion.
         patch_side = max(4, min(16, min(height, width) // 4))
         gh = max(1, (height + patch_side - 1) // patch_side)
         gw = max(1, (width + patch_side - 1) // patch_side)
