@@ -146,6 +146,9 @@ def test_pyproject_license_matches_spec() -> None:
     pyproject_path = REPO_ROOT / "pyproject.toml"
     assert _read_pyproject_license(pyproject_path) == GLINT_NONCOMMERCIAL_LICENSE
     assert "Apache-2.0" not in pyproject_path.read_text(encoding="utf-8")
+    license_file = REPO_ROOT / "LICENSE"
+    assert license_file.is_file(), "root PolyForm-Noncommercial-1.0.0 LICENSE file missing"
+    assert "PolyForm Noncommercial License 1.0.0" in license_file.read_text(encoding="utf-8")
 
 
 def test_kerf_repo_dir_env_override(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

@@ -20,6 +20,7 @@ from glint.spec import (
     GLINT_MODEL_FAMILY,
     GLINT_MODEL_GENERATION,
     GLINT_MODEL_VERSION,
+    GLINT_NONCOMMERCIAL_LICENSE,
     GlintConfig,
 )
 
@@ -89,6 +90,7 @@ def export_glint_to_kmdl(
         "param_count": str(sum(p.numel() for p in module.parameters())),
         "dtype": dtype,
         "modality": "optical",
+        "license": GLINT_NONCOMMERCIAL_LICENSE,
     }
     if extra_metadata:
         metadata.update({str(k): str(v) for k, v in extra_metadata.items()})

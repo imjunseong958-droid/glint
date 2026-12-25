@@ -210,10 +210,12 @@ def test_kmdl_export_and_reload_exact_parity(tmp_path: Path) -> None:
     info = export_glint_to_kmdl(m1.net, cfg, kmdl_file, dtype="f32")
     assert info["manifest"]["family"] == GLINT_MODEL_FAMILY
     assert info["manifest"]["version"] == GLINT_MODEL_VERSION
+    assert info["manifest"]["metadata"]["license"] == "PolyForm-Noncommercial-1.0.0"
 
     cfg2, sd2, manifest2 = load_glint_from_kmdl(kmdl_file)
     assert cfg2 == cfg
     assert manifest2["family"] == GLINT_MODEL_FAMILY
+    assert manifest2["metadata"]["license"] == "PolyForm-Noncommercial-1.0.0"
     m2 = GlintFlowMatcher(cfg2)
     m2.net.load_state_dict(sd2, strict=True)
 
