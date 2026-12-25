@@ -11,6 +11,22 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  lean-formal:
+    name: Lean 4 Formal Verification (GlintProofs)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: leanprover/lean-action@v1
+        with:
+          lake-package-directory: lean
+          use-mathlib-cache: false
+          build: true
+          test: true
+          lint: false
+          leanchecker: true
+          leanchecker-args: GlintProofs
+
   zero-torch-spec:
     name: Pure-Python Spec, Rust Mirror & KPB2 Codec (zero-torch)
     runs-on: ubuntu-latest
