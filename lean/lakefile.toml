@@ -1,0 +1,12 @@
+name = "glint_proofs"
+version = "0.1.0"
+defaultTargets = ["GlintProofs"]
+testDriver = "audit"
+
+[[lean_lib]]
+name = "GlintProofs"
+
+[[lean_exe]]
+name = "audit"
+root = "Audit"
+supportInterpreter = true

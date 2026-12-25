@@ -23,7 +23,7 @@ In Industrial Kerf, the deterministic `ZeroModel` core (Discrete Exterior Calcul
 3. **Canonical-Space 3D Reference Cross-Attention + Resolution-Agnostic Factorized Group-AFNO:**
    Consumes Posterior v2 `paired_refs` (`ref_rgb`, `ref_canonical_xyz`, `ref_mask`) at `1/4` scale in $O(HW \cdot M)$, mixes global context at `1/8` scale via Factorized Group-AFNO in $O(HW \log(H + W))$ across arbitrary resolutions (`64²` to `4K`, trained at `256×256` on CUDA so all 16 Base spectral modes receive full gradients), and zero-initializes `out_proj` for bit-exact step-0 homotopy (`E_obs = 0`).
 
-> **Formal Verification Note**: Established theorems cited (Sherman–Morrison–Woodbury identity, RKHS Representer Theorem, Perturb-and-MAP covariance) require no proof. Newly derived/combined claims (Strang–Fix parity-balanced EWA passband bound, Symmetry-Adaptive Mirror-DCT / Zero-Padded Fisher–Spectral Dual Woodbury preconditioner, post-ODE Gauss–Newton retraction curvature bound) are numerically verified in tests and currently **unverified** by a theorem prover (Lean 4 is not installed in this environment).
+> **Formal Verification Note**: Machine-checked in Lean 4 under `lean/` (`(cd lean && lake build && lake test)` with `0 sorry`, `0` custom axioms): Dual Woodbury inverse & SPD (`H^{-1} = W - W A^T S^{-1} A W`), Perturb-and-MAP covariance identity, Gauss–Newton retraction exact linear landing & orthogonality to `ker(A)`, 4-quadrant Symmetry-Adaptive embedding Gram identity `E_\alpha^T E_\alpha = (1 + 3\alpha^2) I` and spectral preconditioner SPD, 1D/2D Strang–Fix parity-balanced EWA non-negativity / unit sum / exact Nyquist zeros / unit passband / gather–scatter adjointness, 2D Haar Parseval identity, signed log-radiance bijection, Relative-Exposure Fisher invariance, surface-light share bounds & exact log-change identity, Itakura–Saito Bregman mean-optimality, step-0 residual-flow homotopy, `projects_once` linearity, and exact 2D `trust_in` box-QP global optimality. Nonlinear curvature-drift magnitudes and spectral PCG iteration counts remain empirically verified in tests and benchmarks.
 
 ## Model Family (`GLINT 0003`)
 
@@ -67,6 +67,9 @@ glint bench --kmdl glint_research.kmdl --kmdl glint_scaled.kmdl --held-dir held 
 ```bash
 pip install -e ".[dev]"
 pytest -v
+
+# Machine-checked Lean 4 proofs & kernel axiom audit (0 sorry, 0 custom axioms)
+(cd lean && lake build && lake test)
 
 # Verify Rust schema mirror stays byte-exact with Industrial Kerf (`crates/compute/kerf-glint/src/generated/schema.rs`)
 python3 -m glint.export_rust_mirror --check
