@@ -135,7 +135,19 @@ def cli_main(argv: list[str] | None = None) -> int:
     st.add_argument("--device", default="cpu")
     st.add_argument("--out", default=None, help="Where the whole study is written, as JSON")
 
+    from glint.kaggle import add_kaggle_arguments
+
+    kg = sub.add_parser(
+        "kaggle",
+        help="Run the unified Kaggle console pipeline (data sort, DDP train, .gmdl verify, bench)",
+    )
+    add_kaggle_arguments(kg)
+
     args = parser.parse_args(argv)
+    if args.cmd == "kaggle":
+        from glint.kaggle import run_from_args
+
+        return run_from_args(args)
     if args.cmd == "study":
         from glint.study import study
         from glint.train import TrainConfig
