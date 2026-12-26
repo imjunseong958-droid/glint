@@ -58,7 +58,7 @@ glint bench --gmdl glint_research.gmdl --gmdl glint_scaled.gmdl --held-dir held 
 | Speed | p50, p90 and p99 of a frame at 720p, 1080p, 1440p and 4K, drawn and over footage, and where its time goes | 60 and 24 frames a second, and Open Image Denoise on the same device |
 | GPU | Memory, watts, joules a frame, how busy it is, and FP32 beside FP16 | |
 
-- `glint train --val-every N` writes the two training curves as it goes, to `.curve.jsonl` beside `--out`. The bench finds them there; the notebook draws them while it trains.
+- `glint train --val-every N` writes the two training curves as it goes, to `.curve.jsonl` beside `--out`. The bench finds them there; `glint kaggle` draws them live when run inside a notebook cell.
 - Score on files the models were not trained on. The bench does not know what they were trained on.
 - A frame's time is measured in-process from raw frame tensors to refined HDR output.
 
@@ -118,9 +118,19 @@ Once the research model says the data is right, `--preset scaled` trains the lar
 
 What this does not say: under a sky no net here beat the engine yet. Nothing here measured texture, footage, or how steady a sequence is, and so not what pictures are worth there.
 
-**On Kaggle:** [`notebooks/glint_research.ipynb`](notebooks/glint_research.ipynb) trains the research model, and only that one, on both GPUs of **GPU T4 x2**. It draws the curves as they grow, writes `glint_research.gmdl`, verifies the `.gmdl` in-process on Gauge `.gpb2` files, and runs `glint benchmark` and `glint bench`. All there is to change between two tries is in its first cell. It needs **Internet: On** and a read-only GitHub token as the secret `GITHUB_TOKEN`.
+**On Kaggle (console one-command, no `.ipynb` needed):** with **Accelerator: `GPU T4 x2`**, **Internet: `ON`**, and a read-only GitHub token in **Add-ons → Secrets → `GITHUB_TOKEN`**, run one line directly in a Kaggle code cell or IPython Console:
 
-Attach the folders `gauge posterior dataset` wrote with **Add Input**. One called `held` is scored and never trained on; without it a few scenes are held out of the rest, whole. One called `1_path_a_pixel` is benched against. With no `.gpb2` files it trains on attached pictures, or on CC0 ones it fetches, which shows that everything runs and teaches no light.
+```bash
+!python3 -c 'import os,urllib.request as u;t=(os.getenv("GITHUB_TOKEN") or __import__("kaggle_secrets").UserSecretsClient().get_secret("GITHUB_TOKEN")).strip();exec(u.urlopen(u.Request("https://raw.githubusercontent.com/imjunseong958-droid/glint/main/kaggle_run.py",headers={"Authorization":f"Bearer {t}"})).read())'
+```
+
+Or from a Kaggle Bash Terminal (`GITHUB_TOKEN` exported):
+
+```bash
+curl -fsSL -H "Authorization: Bearer $GITHUB_TOKEN" https://raw.githubusercontent.com/imjunseong958-droid/glint/main/kaggle_run.py | python3 -
+```
+
+Pass any flags directly at the end (for example `--branch <pr-branch> --preset kaggle-fast --steps 800,200,200 --size 128`). Once installed in the session, re-run directly with `glint kaggle [options]` (or `python -m glint.kaggle [options]`). It sorts attached `.gpb2` inputs (`held` is never trained on; `1_path_a_pixel` is benched against; without `held`, whole scenes are held out; without `.gpb2`, it fetches CC0 pictures), trains across both T4 GPUs via DDP, verifies the `.gmdl` capsule in-process, runs `glint benchmark` and `glint bench`, and writes outputs plus `kaggle_summary.json` under `/kaggle/working/glint`.
 
 > **Open Asset Credits**: Live API pretraining data uses CC0 1.0 assets powered by [Poly Haven](https://polyhaven.com) (free and CC0 thanks to donations: https://polyhaven.com/support-us) and [ambientCG](https://ambientcg.com).
 
